@@ -2126,6 +2126,11 @@ def _word_awaits_receipt(batch: dict) -> bool:
     return batch.get("wordAwaitingReceipt") is True and batch.get("status") != "void"
 
 
+def _same_word_submission(batch: dict, word_submission: dict | None, message: str) -> bool:
+    """A retry repeats both the selected Word material and the reviewer's message."""
+    return batch.get("wordSubmission") == word_submission and handoff_user_message(batch) == message
+
+
 def _retained_handoffs(items: list[dict]) -> list[dict]:
     """Keep older Word work accessible until its receiver and reviewer have finished with it."""
     older = [
@@ -2327,8 +2332,20 @@ def _in_flight_ids(items: list[dict[str, Any]], notes: list[dict[str, Any]]) -> 
 
 
 def _word_batch_summary(item: dict[str, Any]) -> dict[str, Any]:
-    """The shared review history needs only the Word handoff's identity, status and timestamps."""
-    fields = ("seq", "status", "at", "by", "openCount", "claimedAt", "claimedBy", "doneAt", "doneBy", "withdrawnAt")
+    """The shared review history shows the Word handoff's identity, status, timestamps and the receiver's summary."""
+    fields = (
+        "seq",
+        "status",
+        "at",
+        "by",
+        "openCount",
+        "claimedAt",
+        "claimedBy",
+        "doneAt",
+        "doneBy",
+        "withdrawnAt",
+        "summary",
+    )
     return {key: item[key] for key in fields if key in item}
 
 
@@ -2514,14 +2531,18 @@ def handoff_submit(
             None,
         )
         if existing is not None and (word_submission is not None or "wordSubmission" in existing):
-            if existing.get("wordSubmission") != word_submission:
-                raise HandoffError("送审标识已用于其他选区", code="word-submission-changed")
+            if not _same_word_submission(existing, word_submission, message):
+                raise HandoffError("提交标识已用于其他选区或附言", code="word-submission-changed")
             return doc, existing, True
         if word_submission is not None:
             # A recreated pane may have lost the response as well as its in-memory request ID.
             # Only an identical, still-unacknowledged submission to this receiver is a retry.
             previous = next(
-                (i for i in reversed(items) if _word_awaits_receipt(i) and i.get("wordSubmission") == word_submission),
+                (
+                    i
+                    for i in reversed(items)
+                    if _word_awaits_receipt(i) and _same_word_submission(i, word_submission, message)
+                ),
                 None,
             )
             if previous is not None:
@@ -2840,7 +2861,7 @@ def handoff_done(
         n_seq = int(item["seq"])
         if "wordSubmission" in item:
             raise HandoffError(
-                f"第 {n_seq} 批由绑定接收方领取后用 word_context.py return 交回建议。无建议时输入空数组 []。",
+                f"第 {n_seq} 批由绑定接收方领取后用 word_context.py return 交回说明或建议。无建议时可只交回说明或空数组 []。",
                 code="word-return-required",
                 seq=n_seq,
             )

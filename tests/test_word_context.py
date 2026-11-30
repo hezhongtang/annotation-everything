@@ -86,8 +86,8 @@ class WordContextTests(unittest.TestCase):
         )
         for document_key, text, pid, refusal in (
             ("another-file", original, p["paraId"], "同一文档"),
-            ("original-file", "样机编号。", p["paraId"], "原段落及送审选区"),
-            ("original-file", original, p["paraId"], "原段落及送审选区"),
+            ("original-file", "样机编号。", p["paraId"], "原段落及提交的选区"),
+            ("original-file", original, p["paraId"], "原段落及提交的选区"),
             ("original-file", original, None, "段落标识"),
         ):
             with self.subTest(document_key=document_key, text=text, para_id=pid):
@@ -192,6 +192,84 @@ class WordContextTests(unittest.TestCase):
         self.assertEqual(batch["wordSuggestions"][0]["status"], "withdrawn")
         self.assertEqual(batch["wordSubmission"]["paragraphs"], [self.para])
 
+    def test_reviewer_message_reaches_the_receiver_verbatim_or_falls_back_to_the_default(self):
+        message = "  这里的格式对吗？\n请只看加粗。  "
+        seq = word_context.submit(
+            self.review, self.receiver, self.fp, [self.para], "with-message", lambda: None, "a", message=message
+        )
+        self.assertEqual(notes_store.handoff_claim(self.review, seq=seq)["userMessage"], message)
+        blank = word_context.submit(self.review, self.receiver, self.fp, [self.para], "blank", lambda: None, "a")
+        self.assertEqual(notes_store.handoff_claim(self.review, seq=blank)["userMessage"], word_context.DEFAULT_MESSAGE)
+        self.assertNotIn("讨论", word_context.DEFAULT_MESSAGE)
+        # The same selection with a different message is a new submission, not a retry of the waiting one.
+        first = word_context.submit(self.review, self.receiver, self.fp, [self.para], "m1", lambda: None, "b")
+        second = word_context.submit(
+            self.review, self.receiver, self.fp, [self.para], "m2", lambda: None, "b", message="另一句附言"
+        )
+        self.assertNotEqual(first, second)
+        with self.assertRaises(notes_store.HandoffError) as changed:
+            word_context.submit(
+                self.review, self.receiver, self.fp, [self.para], "m1", lambda: None, "b", message="改过的附言"
+            )
+        self.assertEqual(changed.exception.code, "word-submission-changed")
+
+    def test_receiver_can_return_an_explanation_with_or_without_suggestions(self):
+        change = {"n": 3, "from": "编号", "to": "序号", "reason": "与清单一致。"}
+        explanation = "文字不用改，但全文加粗不统一。"
+        caller = ("Codex", "synthetic-session")
+        cases = [
+            ({"summary": explanation}, explanation, 0),
+            ({"summary": explanation, "suggestions": [change]}, explanation, 1),
+            ({"suggestions": [change]}, "", 1),
+            ([change], "", 1),
+            ([], "", 0),
+        ]
+        for i, (payload, summary, count) in enumerate(cases):
+            with self.subTest(payload=payload):
+                seq = word_context.submit(
+                    self.review, self.receiver, self.fp, [self.para], f"s{i}", lambda: None, f"s{i}"
+                )
+                notes_store.handoff_claim(self.review, seq=seq)
+                entries = word_context.return_suggestions(self.review, seq, payload, *caller)
+                self.assertEqual(len(entries), count)
+                self.assertEqual(word_context.return_suggestions(self.review, seq, payload, *caller), entries)
+                batch = next(b for b in notes_store.handoff_load(self.review)["items"] if b["seq"] == seq)
+                self.assertEqual((batch["status"], batch.get("summary", "")), ("done", summary))
+                history = next(h for h in notes_store.handoff_state(self.review)["history"] if h["seq"] == seq)
+                self.assertEqual(history.get("summary", ""), summary)
+        invalid_cases = ({}, {"summary": "  "}, {"summary": 1}, {"summary": "x", "extra": []}, {"suggestions": {}})
+        for i, invalid in enumerate(invalid_cases):
+            with self.subTest(invalid=invalid):
+                seq = word_context.submit(
+                    self.review, self.receiver, self.fp, [self.para], f"b{i}", lambda: None, f"b{i}"
+                )
+                notes_store.handoff_claim(self.review, seq=seq)
+                with self.assertRaises(word_context.ContextError):
+                    word_context.return_suggestions(self.review, seq, invalid, *caller)
+        code, output, err = self.notes_command("batches")
+        self.assertEqual(code, 0, err)
+        self.assertIn(explanation, output)
+        source = self.review / "answer.json"
+        source.write_text(json.dumps({"summary": explanation}, ensure_ascii=False), encoding="utf-8")
+        seq = word_context.submit(self.review, self.receiver, self.fp, [self.para], "cli", lambda: None, "cli")
+        notes_store.handoff_claim(self.review, seq=seq)
+        result = io.StringIO()
+        with redirect_stdout(result):
+            code = word_context.main(
+                ["return", str(self.review), "--batch", str(seq), "--input", str(source), "--harness", caller[0]]
+                + ["--session", caller[1]]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(result.getvalue()), {"batch": seq, "suggestions": [], "summary": explanation})
+
+    def test_wakeup_prompt_asks_for_an_explanation_and_the_reviewer_message(self):
+        seq = word_context.submit(self.review, self.receiver, self.fp, [self.para], "prompt", lambda: None)
+        binding = {**wakeup.load_binding(self.review), "reviewDir": str(self.review)}
+        text = wakeup.prompt(binding, "handoff", seq, "synthetic-message")
+        for expected in ("userMessage", '"summary"', '"suggestions"', "word_context.py"):
+            self.assertIn(expected, text)
+        self.assertNotIn("discussion", text)
+
     def test_changed_receiver_cannot_collect_previously_selected_material(self):
         seq = word_context.submit(self.review, self.receiver, self.fp, [self.para], "word-rebind", lambda: None)
         wakeup.bind_wait(self.review, "Codex", "synthetic-other", replace=True)
@@ -257,9 +335,14 @@ class WordContextTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(output)["wordSubmission"]["paragraphs"], [paragraph])
         check_state(notes_store.handoff_state(self.review), "claimed")
-        [suggestion] = word_context.return_suggestions(self.review, seq, [change], "Codex", "synthetic-session")
+        explanation = "合成说明：样机命名沿用附表。"
+        [suggestion] = word_context.return_suggestions(
+            self.review, seq, {"summary": explanation, "suggestions": [change]}, "Codex", "synthetic-session"
+        )
         self.assertEqual(suggestion["reason"], change["reason"])
         check_state(notes_store.handoff_state(self.review, full=False), "done")
+        # The receiver's explanation is the batch summary, shown in the browser history as for any batch.
+        self.assertEqual(notes_store.handoff_state(self.review)["history"][0]["summary"], explanation)
         for cmd in (("show", "--json"), ("show", "--batch", str(seq), "--json"), ("batches", "--json")):
             with self.subTest(cmd=cmd):
                 code, output, err = self.notes_command(*cmd)
@@ -335,7 +418,9 @@ class WordContextTests(unittest.TestCase):
         ):
             for key in ("original", "recovered-before-recall"):
                 with self.assertRaisesRegex(word_context.ContextError, "word-batch-recalled"):
-                    word_context.handle(bound, "/api/word/submit", {"submitId": key, "paragraphs": [self.para]})
+                    word_context.handle(
+                        bound, "/api/word/submit", {"submitId": key, "paragraphs": [self.para], "message": ""}
+                    )
             delivery.assert_not_called()
         with self.assertRaisesRegex(word_context.ContextError, "word-batch-recalled"):
             word_context.acknowledge(bound, "file", original)

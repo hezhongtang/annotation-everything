@@ -59,6 +59,9 @@ class TaskpaneInteractionTests(unittest.TestCase):
     def test_revision_receipt_survives_a_validated_file_alias_but_not_a_same_named_copy(self):
         self.exercise_pane("aliases")
 
+    def test_batch_cards_follow_the_submission_with_its_message_and_the_receiver_explanation(self):
+        self.exercise_pane("cards")
+
     def test_rebind_and_repreview_retry_only_the_approved_selection(self):
         self.exercise_pane("resubmit")
 
@@ -308,7 +311,7 @@ class TaskpaneTests(unittest.TestCase):
                 }
             ],
         }
-        submission = {**identity, "submitId": "test-word-selection", "paragraphs": [paragraph]}
+        submission = {**identity, "submitId": "test-word-selection", "paragraphs": [paragraph], "message": ""}
         self.assertEqual(self.request("/api/word/submit", submission), (200, {"batch": 1, "delivery": "waiting"}))
         self.assertEqual(self.request("/api/word/submit", submission)[1]["batch"], 1)
         self.assertEqual(self.request("/api/word/submit", {**submission, "submitId": "new-preview"})[1]["batch"], 1)
@@ -335,6 +338,100 @@ class TaskpaneTests(unittest.TestCase):
         self.assertEqual(self.request("/api/word/withdraw", {**identity, "id": item["id"]})[0], 200)
         self.assertEqual(self.request("/api/suggestion", {**identity, "id": item["id"]})[0], 404)
         self.assertEqual(source.read_bytes(), original_package)
+
+    def test_pane_lists_batch_cards_only_for_word_batches_from_the_bound_document(self):
+        import word_context
+        import word_taskpane
+
+        review, source, rid, _ = self.review_fixture("d", session="card-reviewer")
+        self.server = word_taskpane.TaskpaneServer(review, source, self.tls, port=0)
+        self.start(self.server)
+        identity = {"documentKey": self.key(source), "reviewId": rid}
+        receiver = self.server.binding.receiver_id
+        paragraph = {
+            "n": 8,
+            "paraId": "1A000002",
+            "digest": hashlib.sha256("应于五日内回复".encode()).hexdigest(),
+            "original": "五日",
+            "current": "五日",
+            "revisions": [],
+            "threads": [],
+        }
+        notes_store.handoff_submit(review, "浏览器里的意见")
+        message = "这里的格式对吗？"
+        submit = {**identity, "submitId": "card-1", "paragraphs": [paragraph], "message": message}
+        self.assertEqual(self.request("/api/word/submit", submit)[1]["batch"], 2)
+        self.assertEqual(self.request("/api/word/ack", {**identity, "batch": 2}), (200, {}))
+        notes_store.handoff_claim(review, seq=2)
+        explanation = "文字不用改，但全文加粗不统一。"
+        word_context.return_suggestions(review, 2, {"summary": explanation}, "Codex", "card-reviewer")
+        empty = {**submit, "submitId": "card-2", "message": "", "paragraphs": [{**paragraph, "n": 9}]}
+        self.assertEqual(self.request("/api/word/submit", empty)[1]["batch"], 3)
+        self.assertEqual(self.request("/api/word/ack", {**identity, "batch": 3}), (200, {}))
+        notes_store.handoff_claim(review, seq=3)
+        word_context.return_suggestions(review, 3, [], "Codex", "card-reviewer")
+        word_context.submit(
+            review, receiver, self.server.binding.fingerprint, [paragraph], "elsewhere", lambda: None, "x"
+        )
+        recalled = {**submit, "submitId": "card-3", "message": "收回的附言"}
+        self.assertEqual(self.request("/api/word/submit", recalled)[1]["batch"], 5)
+        self.assertEqual(self.request("/api/word/recall", {**identity, "batch": 5})[0], 200)
+        waiting = {**submit, "submitId": "card-4", "message": "等待中的附言"}
+        self.assertEqual(self.request("/api/word/submit", waiting)[1]["batch"], 6)
+        # A recalled browser batch and an older default message stored before the wording changed.
+        notes_store.handoff_submit(review, "已收回的浏览器批次")
+        handoff = review / notes_store.HANDOFF_FILE
+        doc = json.loads(handoff.read_text(encoding="utf-8"))
+        doc["items"][-1]["status"] = "void"
+        for item in doc["items"]:
+            if item["seq"] == 3:
+                item["userMessage"] = item["message"] = word_context.LEGACY_DEFAULT_MESSAGES[0]
+        handoff.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        status, listed = self.request("/api/word/list", identity)
+        self.assertEqual(status, 200, listed)
+        self.assertEqual(listed["browserBatches"], 1)
+        cards = listed["batches"]
+        self.assertEqual([card["seq"] for card in cards], [6, 3, 2])
+        self.assertEqual(
+            [(c["status"], c["userMessage"], c["summary"], c["returned"], c["suggestionCount"]) for c in cards],
+            [
+                ("pending", "等待中的附言", "", False, 0),
+                ("done", "", "", True, 0),
+                ("done", message, explanation, True, 0),
+            ],
+        )
+        self.assertEqual(cards[0]["selection"], [{"n": 8, "text": "五日"}])
+        self.assertTrue(all(card["at"] for card in cards))
+        self.assertNotIn("pendingBatches", listed)
+
+    def test_word_comment_operations_are_retired_and_an_existing_journal_is_kept(self):
+        journal = self.review / "word-comments.json"
+        journal.write_text('{"reviewId": "synthetic", "operations": [{"id": "old"}]}', encoding="utf-8")
+        before = journal.read_bytes()
+        identity = {"reviewId": self.rid, "documentKey": self.key(self.file)}
+        for action in ("list", "begin", "cancel", "confirm"):
+            self.assertEqual(self.request("/api/comment-operations/" + action, identity), (404, {"error": "not-found"}))
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertFalse((self.review / ".word-comments.lock").exists())
+
+    def test_pane_uses_the_glossary_terms_and_offers_no_word_comment_actions(self):
+        import word_taskpane
+
+        page = word_taskpane.index_page().decode()
+        self.assertIn("交给 Agent", page)
+        for retired in (
+            "送审",
+            "交给接收会话",
+            "讨论",
+            "评论",
+            "线程",
+            "发为 Word 批注",
+            "回复此线程",
+            "insertComment",
+        ):
+            self.assertNotIn(retired, page)
+        self.assertNotIn(".reply(", page)
+        self.assertNotIn(".resolved =", page)
 
     def test_receiver_transfer_invalidates_the_open_pane(self):
         import word_taskpane
@@ -418,7 +515,7 @@ class TaskpaneTests(unittest.TestCase):
             )
             changes.append({"n": para.n, "from": old, "to": new, "reason": "核对交接用词。"})
         status, result = self.request(
-            "/api/word/submit", {**identity, "submitId": "before-save", "paragraphs": selections}
+            "/api/word/submit", {**identity, "submitId": "before-save", "paragraphs": selections, "message": ""}
         )
         self.assertEqual(status, 200, result)
         seq = result["batch"]
@@ -546,38 +643,6 @@ class TaskpaneTests(unittest.TestCase):
         )
         self.assertEqual(self.request(route + "plan", dict(identity, items=[self.nid]))[0], 409)
 
-    def test_comment_journal_requests_stay_with_the_bound_document(self):
-        identity = {"reviewId": self.rid, "documentKey": self.key(self.file)}
-        intent = dict(identity, kind="publish", target="", location="a" * 64, bodyHash="b" * 64, preview="合成意见")
-        route = "/api/comment-operations/begin"
-        self.assertEqual(self.request(route, dict(intent, documentKey=self.key(self.other_file)))[0], 409)
-        self.assertEqual(self.request(route, dict(intent, reviewId=self.other_id))[0], 409)
-        self.assertEqual(self.request(route, dict(intent, kind="private"))[0], 400)
-        self.assertEqual(self.request("/api/comment-operations/list", identity), (200, {"operations": []}))
-        status, first = self.request(route, intent)
-        self.assertEqual(status, 200)
-        self.assertTrue(first["mayWrite"])
-        self.assertEqual(self.request(route, intent), (200, {"mayWrite": False, "id": first["id"]}))
-        permit = "e1" * 16
-        op_id = hashlib.sha256(permit.encode("ascii")).hexdigest()
-        another = dict(intent, bodyHash="c" * 64, permitHash=op_id)
-        self.assertEqual(self.request(route, another), (200, {"mayWrite": True, "id": op_id}))
-        cancel = "/api/comment-operations/cancel"
-        proof = dict(identity, id=op_id, permit=permit)
-        self.assertEqual(self.request(cancel, dict(proof, documentKey=self.key(self.other_file)))[0], 409)
-        self.assertEqual(self.request(cancel, dict(proof, reviewId=self.other_id))[0], 409)
-        self.assertEqual(self.request(cancel, dict(proof, permit="f" * 32))[0], 409)
-        self.assertEqual(self.request(cancel, proof), (200, {"id": op_id}))
-        self.assertEqual(self.request(route, another), (200, {"mayWrite": False, "id": op_id}))
-        retry_id = hashlib.sha256(b"f" * 32).hexdigest()
-        self.assertEqual(
-            self.request(route, dict(another, permitHash=retry_id)), (200, {"mayWrite": True, "id": retry_id})
-        )
-        operations = self.request("/api/comment-operations/list", identity)[1]["operations"]
-        self.assertEqual([op["id"] for op in operations], [first["id"], retry_id])
-        for resource in ("/comments.pane.html", "/word-comments.json"):
-            self.assertEqual(self.request(resource, {}, method="GET")[0], 404)
-
     def test_reserved_port_is_left_available_for_its_existing_owner(self):
         import word_taskpane
 
@@ -617,6 +682,6 @@ class TaskpaneTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(response.getheader("Referrer-Policy"), "same-origin")
         html = response.read()
-        for expected in (b"appsforoffice.microsoft.com", b"function selectedPassage(", b'id="comment-post"'):
+        for expected in (b"appsforoffice.microsoft.com", b"function selectedPassage(", b"function readWordComments("):
             self.assertIn(expected, html)
         self.assertNotIn(b"<!-- AE-PANE-FRAGMENTS -->", html)

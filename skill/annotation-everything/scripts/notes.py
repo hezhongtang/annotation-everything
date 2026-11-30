@@ -2934,7 +2934,10 @@ def wait(
             print(json.dumps({"batch": item["seq"], "status": item["status"]}))
             return 0
         print(json.dumps(handoff_claim_payload(d, item), ensure_ascii=False))
-        print("Return suggestions with word_context.py return REVIEW --batch N --input suggestions.json")
+        print(
+            'Return {"summary": TEXT, "suggestions": [...]} with word_context.py return REVIEW --batch N '
+            "--input receipt.json; either key may be omitted"
+        )
         return 0
     manifest = load_manifest(d)
     _refuse_newer_format(manifest)

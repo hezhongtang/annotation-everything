@@ -19,8 +19,17 @@
     ul { padding: 0; list-style: none; }
     li { padding: .7rem 0; border-top: 1px solid #9999; overflow-wrap: anywhere; }
     li p { margin: .25rem 0; }
-    .note, #reviewId { font-size: .88rem; }
-    textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; font-size: .82rem; }
+    .note { font-size: .88rem; }
+    textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; font: inherit; font-size: .82rem; }
+    .bar { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; }
+    .bar button { margin-left: auto; }
+    details.card { border: 1px solid #9999; border-radius: 6px; padding: .4rem .7rem; margin: .6rem 0; }
+    details.card > summary { cursor: pointer; font-weight: 600; }
+    .card .status, .card .agent { margin: .3rem 0; }
+    button.minor { border: 0; background: none; padding: .2rem 0; margin-left: .6rem; text-decoration: underline; font-size: .85rem; }
+    #word-compose label { margin-top: .6rem; }
+    #diagnostics { margin-top: 1.2rem; }
+    #diagnostics > summary { cursor: pointer; }
   </style>
   <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
 </head>
@@ -36,31 +45,42 @@
     <div id="revision-disconnected"></div>
     <p id="fallback" class="note">需要浏览器对照页时，打开 AE 启动这份审阅时给出的专属地址。</p>
     <section id="review" hidden>
-      <h2 id="title"></h2>
-      <p id="documentName"></p>
-      <p id="reviewId"></p>
-      <p id="batch"></p>
-      <p id="receiver"></p>
-      <button id="refresh" type="button">刷新连接状态</button>
-      <button id="disconnect" type="button">重新选择审阅</button>
-      <p><a id="browser" target="_blank" rel="noopener noreferrer">打开浏览器对照页</a></p>
-      <p>在 Word「审阅」中打开「修订」，选择「所有标记」，再应用建议。已有批注覆盖目标或紧邻其边界时，窗格会保留建议，保护原讨论。</p>
-      <button id="enable-tracking" type="button">启用 Word 修订跟踪</button>
-      <button id="write-selected" type="button">将所选建议写为修订</button>
-      <ul id="suggestions" aria-label="文字建议"></ul>
+      <div id="topbar" class="bar">
+        <strong id="documentName"></strong>
+        <span id="receiver"></span>
+        <button id="refresh" type="button">刷新</button>
+      </div>
+      <p id="elsewhere" class="note" hidden><span id="elsewhereCount"></span><a id="browserBatches" target="_blank" rel="noopener noreferrer">打开浏览器对照页</a></p>
       <section id="wordSubmission">
-        <h2>送审当前选区</h2>
-        <button id="word-preview" type="button">预览所选文字与讨论</button>
+        <h2>提交当前选区</h2>
+        <p class="note">在 Word 中选中要问的文字，预览后可以勾选要附上的 Word 批注并写附言。</p>
+        <button id="word-preview" type="button">预览当前选区</button>
         <div id="word-selection"></div>
-        <button id="word-submit" type="button" hidden>将预览内容交给接收会话</button>
-        <div id="word-pending"></div>
+        <div id="word-compose" hidden>
+          <label for="word-message">附言（可留空）</label>
+          <textarea id="word-message" rows="3" maxlength="4000"></textarea>
+          <button id="word-submit" type="button">交给 Agent</button>
+        </div>
+        <p id="word-status" class="note" role="status"></p>
       </section>
-      <button id="inspect" type="button">读取选区与正文修订</button>
-      <p class="note">可在 Word 中选中已有修订的整段，再读取原文、改后文字和作者。读数只显示在本窗格。</p>
-      <details id="evidence" hidden>
-        <summary>Word API 回读</summary>
+      <section id="batches">
+        <h2>批次</h2>
+        <p id="batches-status" class="note" role="status"></p>
+        <div id="batch-cards"></div>
+      </section>
+      <details id="diagnostics">
+        <summary>连接详情与诊断</summary>
+        <p id="title"></p>
+        <p id="documentPath"></p>
+        <p id="reviewId"></p>
+        <p id="receiverDetail"></p>
+        <p><a id="browser" target="_blank" rel="noopener noreferrer">打开浏览器对照页</a></p>
+        <button id="inspect" type="button">读取选区与正文修订</button>
+        <p class="note">可在 Word 中选中已有修订的整段，再读取原文、改后文字和作者。读数只显示在本窗格。</p>
+        <p id="diagnostic-status" class="note" role="status"></p>
         <textarea id="output" rows="14" readonly aria-label="Word API 回读 JSON"></textarea>
         <button id="copy" type="button">复制回读</button>
+        <button id="disconnect" type="button">重新选择审阅</button>
       </details>
     </section>
   </main>
@@ -72,39 +92,51 @@
     let busy = false;
     let binding = null;
     const attempted = new Set();
+    // Each action reports in its own block: "top" is the connection line, "card:N" a batch card.
+    let feedback = "top";
+    const notices = new Map();
+    const noticeNodes = new Map([["submit", "word-status"], ["batches", "batches-status"], ["diagnostics", "diagnostic-status"]]);
 
-    function message(text) {
-      byId("status").textContent = text;
+    function message(text, key = feedback) {
+      if (key === "top" || !binding) {
+        byId("status").textContent = text;
+        return;
+      }
+      notices.set(key, text);
+      const node = noticeNodes.get(key);
+      if (node) (typeof node === "string" ? byId(node) : node).textContent = text;
     }
 
     function refreshControls() {
       byId("bind").disabled = !wordReady || busy || Boolean(binding);
       byId("token").disabled = byId("bind").disabled;
-      byId("inspect").disabled = busy || !binding;
-      byId("refresh").disabled = busy || !binding;
-      byId("disconnect").disabled = busy || !binding;
-      byId("write-selected").disabled = busy || !binding?.selected?.size;
-      for (const input of byId("suggestions").querySelectorAll("input")) {
+      for (const id of ["inspect", "refresh", "disconnect", "word-preview", "word-submit"]) byId(id).disabled = busy || !binding;
+      const cards = byId("batch-cards");
+      for (const input of cards.querySelectorAll("input")) {
         const op = binding?.operations?.get(input.dataset.id);
-        input.disabled = busy || Boolean(op && op.status !== "unexecuted");
+        input.disabled = busy || Boolean(op && op.status !== "unexecuted") ||
+          attempted.has(binding?.canonicalKey + "/" + binding?.reviewId + "/" + input.dataset.id);
       }
-      for (const button of byId("suggestions").querySelectorAll("button")) {
-        const op = binding?.operations?.get(button.dataset.id);
-        const submitted = Boolean(op && op.status !== "unexecuted") ||
-          attempted.has(binding?.canonicalKey + "/" + binding?.reviewId + "/" + button.dataset.id);
-        button.disabled = busy || (button.dataset.write === "true" && submitted);
+      for (const button of cards.querySelectorAll("button")) button.disabled = busy;
+      for (const {button, ids} of binding?.cardButtons || []) {
+        const count = ids.filter(id => binding.selected?.has(id)).length;
+        button.textContent = "写入所选（" + count + "）";
+        button.disabled = busy || !count;
       }
     }
 
-    async function run(action) {
+    async function run(action, key = "top") {
       if (busy) return;
       busy = true;
+      const previous = feedback;
+      feedback = key;
       refreshControls();
       try {
         await action();
       } catch (error) {
-        message(error.message || String(error));
+        message(error.message || String(error), binding ? key : "top");
       } finally {
+        feedback = previous;
         busy = false;
         refreshControls();
       }
@@ -151,7 +183,7 @@
         });
       } catch {
         disconnect(true);
-        throw new Error("审阅服务已断开。请核对专属服务并重新连接，或从 AE 打开浏览器对照页。");
+        throw new Error("已断开。审阅服务无法连接，请核对专属服务并重新连接，或从 AE 打开浏览器对照页。");
       }
       const result = await response.json();
       if (!response.ok) {
@@ -159,10 +191,10 @@
           "bad-binding": "未绑定。请核对 Word 文件的位置、审阅和本次启动的绑定码。",
           "wrong-document": "当前文档位置已改变。请重新选择原件或为副本建立独立审阅。",
           "document-changed": "文档需核对。请确认保存后的原件，让 AE 重建对照页、重启窗格服务，再输入新绑定码。",
-          "receiver-changed": "接收方已改绑。请核对新会话，重启专属服务及窗格服务，再重新绑定。",
-          "receiver-unsupported": "专属服务缺少接收方身份信息。请更新并重启 AE，或使用浏览器对照页。",
-          "receiver-unavailable": "接收方身份无法核对。请在 AE 检查接收方绑定。",
-          "review-unavailable": "专属审阅已停止或服务已更换。请从 AE 确认审阅并重新连接。"
+          "receiver-changed": "已断开。接收会话已改绑，请核对新会话，重启专属服务及窗格服务，再重新绑定。",
+          "receiver-unsupported": "已断开。专属服务缺少接收会话的身份信息，请更新并重启 AE，或使用浏览器对照页。",
+          "receiver-unavailable": "已断开。接收会话的身份无法核对，请在 AE 检查接收方绑定。",
+          "review-unavailable": "已断开。专属审阅已停止或服务已更换，请从 AE 确认审阅并重新连接。"
         };
         if (Object.prototype.hasOwnProperty.call(reasons, result.error)) {
           disconnect(true);
@@ -202,36 +234,37 @@
         }
       }
       binding = null;
+      notices.clear();
       byId("token").value = "";
       byId("review").hidden = true;
       byId("connect").hidden = false;
       byId("fallback").hidden = false;
-      byId("evidence").hidden = true;
+      byId("diagnostics").open = false;
       byId("output").value = "";
-      byId("suggestions").replaceChildren();
+      byId("word-message").value = "";
+      byId("batch-cards").replaceChildren();
+      for (const id of noticeNodes.values()) if (typeof id === "string") byId(id).textContent = "";
       clearWordPreview();
-      byId("word-pending").replaceChildren();
       byId("browser").removeAttribute("href");
+      byId("browserBatches").removeAttribute("href");
       refreshControls();
     }
 
-    const stages = {pending: "等待接收", claimed: "初改中", drafted: "已初改", review: "等待复核",
-                    reviewing: "复核中", done: "已定稿", void: "已作废"};
-    const receiverStates = {idle: "未在等待", event: "事件接收", processing: "处理中", waiting: "等待中"};
+    const receiverStates = {idle: "未等待", event: "等待中", waiting: "等待中", processing: "处理中"};
 
     function displayStatus(result) {
       binding.sourceTailId = result.sourceTailId;
-      byId("title").textContent = result.title;
-      byId("documentName").textContent = "当前文档 " + result.documentName + " · " + binding.path;
+      byId("documentName").textContent = result.documentName;
+      byId("title").textContent = "审阅 " + result.title;
+      byId("documentPath").textContent = "文件位置 " + binding.path;
       byId("reviewId").textContent = "审阅标识 " + result.reviewId;
-      byId("batch").textContent = result.batch
-        ? "当前批次 #" + result.batch.seq + " · " + (stages[result.batch.status] || result.batch.status)
-        : "尚无提交批次";
       const receiver = result.receiver;
       binding.receiver = receiver;
-      byId("receiver").textContent = receiver.state === "unconfigured" ? "接收方未绑定"
-        : "接收方 " + receiver.harness + " · " + receiver.sessionId + " · " + receiverStates[receiver.state];
+      const configured = receiver.state !== "unconfigured";
+      byId("receiver").textContent = configured ? "接收会话 " + (receiverStates[receiver.state] || receiver.state) : "未绑定接收会话";
+      byId("receiverDetail").textContent = configured ? "接收会话 " + receiver.harness + " · " + receiver.sessionId : "接收会话未绑定";
       byId("browser").href = result.browserUrl;
+      byId("browserBatches").href = result.browserUrl;
     }
 
     async function refreshConnection() {
@@ -240,6 +273,7 @@
       await checkDocument();
       displayStatus(result);
       await refreshWordList();
+      message("已连接", "top");
     }
 
     byId("disconnect").addEventListener("click", () => {
@@ -250,7 +284,19 @@
     // Refresh on return to the pane; every explicit action also checks the current identity.
     window.addEventListener("focus", () => { if (binding) run(refreshConnection); });
 
-
+    // Word reports Off, TrackAll or TrackMineOnly. An unreadable mode shows no prompt.
+    async function readTracking() {
+      const bound = binding;
+      let mode = null;
+      try {
+        mode = await Word.run(async context => {
+          context.document.load("changeTrackingMode");
+          await context.sync();
+          return context.document.changeTrackingMode;
+        });
+      } catch { /* Writing checks the mode again before every change. */ }
+      if (bound && bound === binding) bound.tracking = mode;
+    }
 
     function describe(item) {
       if (Number.isInteger(item.table)) {
@@ -259,50 +305,144 @@
       return "正文第 " + (item.bodyParagraph + 1) + " 段";
     }
 
+    function paragraph(text, className) {
+      const node = document.createElement("p");
+      node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function actionButton(label, onClick, key, className) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      if (className) button.className = className;
+      button.addEventListener("click", () => run(onClick, key));
+      return button;
+    }
+
+    function notice(key) {
+      const node = paragraph(notices.get(key) || "", "note");
+      node.setAttribute?.("role", "status");
+      noticeNodes.set(key, node);
+      return node;
+    }
+
+    const clip = (text, limit) => text.length > limit ? text.slice(0, limit) + "…" : text;
+    const batchStates = {pending: "等待接收", claimed: "处理中", done: "已交回"};
+
+    function cardShell(key, heading, open) {
+      const card = document.createElement("details");
+      card.className = "card";
+      card.dataset.card = key;
+      card.open = binding.openCards.has(key) ? binding.openCards.get(key) : open;
+      card.addEventListener("toggle", () => binding?.openCards.set(key, card.open));
+      const summary = document.createElement("summary");
+      summary.textContent = heading;
+      card.append(summary);
+      return card;
+    }
+
+    function suggestionRow(item, key) {
+      const entry = document.createElement("li");
+      const location = document.createElement("strong");
+      const op = binding.operations?.get(item.id);
+      if (op?.status === "written") location.textContent = "写入位置 · " + describe(op.item);
+      else if (item.status === "needs-relocation") location.textContent = "需重新定位 · 第 " + (item.n + 1) + " 段";
+      else location.textContent = describe(item);
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.dataset.id = item.id;
+      input.checked = binding.selected.has(item.id);
+      input.addEventListener("change", () => {
+        if (input.checked) binding.selected.add(item.id);
+        else binding.selected.delete(item.id);
+        refreshControls();
+      });
+      label.append(input, location);
+      entry.append(label, paragraph(item.from + " → " + item.to));
+      if (item.sourceBatch && key === "card:others") entry.append(paragraph("来自第 " + item.sourceBatch + " 批"));
+      if (item.reason) entry.append(paragraph("理由：" + item.reason));
+      entry.append(paragraph(op && op.status !== "unexecuted" ? revisionLabels[op.status]
+        : binding.revisionErrors?.get(item.id) || item.writeRestriction || (op ? revisionLabels[op.status] : "待处理")));
+      addWordSuggestionControls(entry, item, key);
+      return entry;
+    }
+
+    function appendSuggestions(card, key, items) {
+      if (!items.length) return;
+      const list = document.createElement("ul");
+      for (const item of items) list.append(suggestionRow(item, key));
+      card.append(list);
+      if (binding.tracking === "Off") {
+        card.append(paragraph("Word 修订跟踪已关闭。写入前请先启用。", "status"),
+                    actionButton("启用 Word 修订跟踪", () => window.aeWordRevisions.enableTracking(), key));
+      }
+      const write = document.createElement("button");
+      write.type = "button";
+      write.dataset.write = "card";
+      write.addEventListener("click", () => run(() => writeSelected(items.filter(i => binding.selected.has(i.id))), key));
+      binding.cardButtons.push({button: write, ids: items.map(i => i.id)});
+      card.append(write);
+    }
+
+    function batchCard(batch, items, open) {
+      const key = "card:" + batch.seq;
+      const card = cardShell(String(batch.seq), "第 " + batch.seq + " 批 · " + (batchStates[batch.status] || batch.status), open);
+      card.append(paragraph("提交于 " + String(batch.at || "").slice(0, 16).replace("T", " ")),
+                  paragraph(batch.userMessage ? "附言：" + batch.userMessage : "未填写附言"),
+                  paragraph("选区 " + batch.selection.map(p => "第 " + (p.n + 1) + " 段「" + clip(p.text, 40) + "」").join("；")));
+      let answer = "";
+      if (batch.summary) answer = "Agent 说明：" + batch.summary;
+      else if (batch.returned && !batch.suggestionCount) answer = "已交回，无建议";
+      else if (batch.returned && !items.length) answer = "本批建议均已撤回。";
+      else if (!batch.returned) answer = batch.status === "pending" ? "等待接收会话领取。" : "接收会话正在处理。";
+      if (answer) card.append(paragraph(answer, "agent"));
+      appendSuggestions(card, key, items);
+      if (batch.status === "pending") card.append(actionButton("收回", () => recallWordBatch(batch.seq), "batches"));
+      card.append(notice(key));
+      return card;
+    }
+
+    // AE annotation rewrites from the browser viewer, and suggestions whose batch has no card here.
+    function otherCard(key, heading, items, open, note) {
+      const card = cardShell(key, heading, open);
+      if (note) card.append(paragraph(note, "note"));
+      appendSuggestions(card, "card:" + key, items);
+      card.append(notice("card:" + key));
+      return card;
+    }
+
     function displaySuggestions(items) {
       binding.items = items;
-      if (!binding.selected) binding.selected = new Set();
-      byId("suggestions").replaceChildren();
       for (const item of items) {
-        const entry = document.createElement("li");
-        const location = document.createElement("strong");
         const op = binding.operations?.get(item.id);
-        if (op?.status === "written") {
-          location.textContent = "写入位置 · " + describe(op.item);
-        } else if (item.status === "needs-relocation") {
-          location.textContent = "需重新定位 · 第 " + (item.n + 1) + " 段";
-        } else {
-          location.textContent = describe(item);
+        const unexecuted = !op || op.status === "unexecuted";
+        // A writable suggestion starts selected the first time its card shows it.
+        if (!binding.seen.has(item.id)) {
+          binding.seen.add(item.id);
+          if (unexecuted && !item.writeRestriction && item.status !== "needs-relocation") binding.selected.add(item.id);
         }
-        const text = document.createElement("p");
-        text.textContent = item.from + " → " + item.to;
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = "写为修订";
-        button.dataset.id = item.id;
-        button.dataset.write = "true";
-        button.addEventListener("click", () => run(() => apply(item)));
-        const label = document.createElement("label");
-        const input = document.createElement("input");
-        input.type = "checkbox";
-        input.dataset.id = item.id;
-        if (op && op.status !== "unexecuted") binding.selected.delete(item.id);
-        input.checked = binding.selected.has(item.id);
-        input.addEventListener("change", () => {
-          if (input.checked) binding.selected.add(item.id);
-          else binding.selected.delete(item.id);
-          refreshControls();
-        });
-        label.append(input, location);
-        entry.append(label, text);
-        const detail = document.createElement("p");
-        detail.textContent = op && op.status !== "unexecuted" ? revisionLabels[op.status]
-          : binding.revisionErrors?.get(item.id) || item.writeRestriction || (op ? revisionLabels[op.status] : "待处理");
-        entry.append(detail);
-        addWordSuggestionControls(entry, item);
-        entry.append(button);
-        byId("suggestions").append(entry);
+        if (!unexecuted) binding.selected.delete(item.id);
       }
+      const batches = binding.batches || [];
+      const listed = new Set(batches.map(batch => batch.seq));
+      const container = byId("batch-cards");
+      binding.cardButtons = [];
+      for (const key of [...noticeNodes.keys()]) if (key.startsWith("card:")) noticeNodes.delete(key);
+      // Open the newest batch and the newest answered one, so a reply is visible while a later batch waits.
+      const answered = batches.find(batch => batch.returned);
+      const cards = batches.map((batch, i) =>
+        batchCard(batch, items.filter(item => item.sourceBatch === batch.seq), i === 0 || batch === answered));
+      const notes = items.filter(item => !item.sourceBatch);
+      const unlisted = items.filter(item => item.sourceBatch && !listed.has(item.sourceBatch));
+      if (notes.length) cards.push(otherCard("notes", "浏览器批注的改写", notes,
+        !cards.length || notes.some(item => binding.selected.has(item.id)), "来自浏览器对照页中带改写的 AE 批注。"));
+      if (unlisted.length) cards.push(otherCard("others", "其他建议", unlisted, false,
+        "这些建议所属的批次不在本文档的批次中。"));
+      container.replaceChildren(...(cards.length ? cards : [paragraph("尚无从本文档提交的批次。", "note")]));
+      refreshControls();
     }
 
     byId("connect").addEventListener("submit", event => {
@@ -315,15 +455,17 @@
         const documentKeys = new Set(result.documentKeys || [key]);
         if (!documentKeys.has(key) || !documentKeys.has(await documentKey())) throw new Error("绑定期间文档已更换。请重新绑定。");
         byId("revision-disconnected").replaceChildren();
-        binding = { token, key, path, reviewId: result.reviewId, documentKeys, canonicalKey: result.canonicalDocumentKey || key };
+        binding = { token, key, path, reviewId: result.reviewId, documentKeys, canonicalKey: result.canonicalDocumentKey || key,
+                    items: result.suggestions, selected: new Set(), seen: new Set(), openCards: new Map(), cardButtons: [] };
         byId("token").value = "";
         byId("connect").hidden = true;
         byId("fallback").hidden = true;
+        byId("diagnostics").open = false;
+        clearWordPreview();
         displayStatus(result);
-        displaySuggestions(result.suggestions);
         byId("review").hidden = false;
         await refreshWordList();
-        message("已绑定当前文档。");
+        message("已连接", "top");
       });
     });
 
@@ -377,20 +519,18 @@
         host: { name: host.host, platform: host.platform, version: host.version },
         ...data
       }, null, 2);
-      byId("evidence").hidden = false;
-      byId("evidence").open = true;
     }
 
     byId("copy").addEventListener("click", async () => {
       const output = byId("output");
-      if (!output.value) return;
+      if (!output.value) return message("请先读取选区与正文修订。", "diagnostics");
       output.focus();
       output.select();
       try {
         if (!document.execCommand("copy")) await navigator.clipboard.writeText(output.value);
-        message("已将完整回读复制到本机剪贴板。");
+        message("已将完整回读复制到本机剪贴板。", "diagnostics");
       } catch {
-        message("已选中完整回读。请按 ⌘C 复制。");
+        message("已选中完整回读。请按 ⌘C 复制。", "diagnostics");
       }
     });
 
@@ -410,9 +550,9 @@
           touchesThread = positions.some(position => !["Before", "After", "Unrelated"].includes(position.value));
         }
       } catch {
-        throw new Error("Word 无法核对目标文字与原批注的位置。未写入修订，建议已保留。");
+        throw new Error("Word 无法核对目标文字与原有 Word 批注的位置。未写入修订，建议已保留。");
       }
-      if (touchesThread) throw new Error("此处已有 Word 批注。接受或拒绝替换可能移除原批注及回复。未写入修订，建议已保留。");
+      if (touchesThread) throw new Error("此处已有 Word 批注。接受或拒绝替换可能移除这条 Word 批注及回复。未写入修订，建议已保留。");
     }
 
     async function checkRevisionPermission(context) {
@@ -424,10 +564,6 @@
       if (context.document.isReadOnly !== false || context.document.protectionType !== "NoProtection") {
         throw new Error("文档只读或已受保护，建议已保留。");
       }
-    }
-
-    async function apply(item) {
-      await writeSelected([item]);
     }
 
     byId("inspect").addEventListener("click", () => run(async () => {
@@ -460,7 +596,7 @@
         showEvidence(evidence);
         message("已读取当前选区和正文修订。请在 Word 原页核对实际显示。");
       });
-    }));
+    }, "diagnostics"));
 
     if (window.Office) {
       const waiting = setTimeout(() => message("Word 尚未就绪。请检查桌面宿主、网络和 Office.js 加载状态。"), 12000);

@@ -117,7 +117,7 @@
     const offset = prefix.text.length;
     if (item.selection && item.from) {
       const at = item.selection.indexOf(item.from);
-      ensure(at >= 0, "建议超出送审选区。");
+      ensure(at >= 0, "建议超出提交的选区。");
       // For a partial selection, require the submitted surrounding words at the target.
       if (item.selection !== item.paragraph && !previousPlans.length) {
         let inside = false;
@@ -126,7 +126,7 @@
             inside = true; break;
           }
         }
-        ensure(inside, "目标与送审选区的上下文不符，请核对原选区。");
+        ensure(inside, "目标与提交的选区上下文不符，请核对原选区。");
       }
     }
     const start = offset + (!item.from && item.edge === "End" ? needle.length : 0);
@@ -138,7 +138,7 @@
 
   async function prepare(context, item, previousPlans, anchor) {
     await checkRevisionPermission(context);
-    ensure(tracked(context.document), "跟踪已关闭。请点击「启用 Word 修订跟踪」，再写入建议。");
+    ensure(tracked(context.document), "Word 修订跟踪已关闭。请先启用，再写入建议。");
     const resolved = await resolve(context, item, previousPlans, false, anchor);
     if (anchor) {
       const prior = previousPlans.filter(p => p.paragraphKey === resolved.plan.paragraphKey);
@@ -260,7 +260,7 @@
   async function applyOne(item, {beforeWrite, previousPlans = [], anchor} = {}) {
     await latest(item);
     const key = identity(item);
-    ensure(!attempted.has(key), "本次已向 Word 提交此建议，请先核对修订。");
+    ensure(!attempted.has(key), "本次已向 Word 写入此建议，请先核对修订。");
     return Word.run(async context => {
       const {target, plan} = await prepare(context, item, previousPlans, anchor);
       target.select();
@@ -305,7 +305,7 @@
     });
   }
 
-  byId("enable-tracking").addEventListener("click", () => run(async () => {
+  async function enableTracking() {
     await refreshConnection();
     await Word.run(async context => {
       await checkRevisionPermission(context);
@@ -319,8 +319,10 @@
         ensure(tracked(context.document), "Word 未启用跟踪，建议已保留。");
       }
     });
-    message("修订跟踪已启用。请选中建议后写入，并在「审阅」中选择「所有标记」。");
-  }));
-  window.aeWordRevisions = {preflight, applyOne, readback, reconcile, paragraphKey, locate: item => point(item, false), relocate: item => point(item, true)};
+    await readTracking();
+    displaySuggestions(binding.items);
+    message("修订跟踪已启用。写入后请在「审阅」中选择「所有标记」核对。");
+  }
+  window.aeWordRevisions = {preflight, applyOne, enableTracking, readback, reconcile, paragraphKey, locate: item => point(item, false), relocate: item => point(item, true)};
 })();
 </script>
