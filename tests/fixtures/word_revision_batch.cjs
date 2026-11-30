@@ -16,7 +16,7 @@ function revisionService(items, options = {}) {
       case "/api/bind": return reply({...state, suggestions: items, ...options.documentIdentity});
       case "/api/status": return reply(state);
       case "/api/suggestion": return reply({reviewId: "A", suggestion: items.find(i => i.id === body.id)});
-      case "/api/word/list": return reply({suggestions: items, pendingBatches: [], revisionOperations: operations});
+      case "/api/word/list": return reply({suggestions: items, batches: [], browserBatches: 0, revisionOperations: operations});
       case "/api/revision-operations/plan": {
         const batch = String(operations.length + 1);
         for (const id of body.items) {
@@ -193,31 +193,36 @@ async function batchScenario(scenario, openPane) {
   const service = revisionService(items, options);
   const reopen = () => openPane(Word, service.fetch, files);
   let nodes = await reopen();
+  const cards = () => nodes["batch-cards"].children;
+  const status = () => [nodes.status.textContent, ...cards().flatMap(c => c.querySelectorAll("p"))
+    .filter(p => p.className === "note").map(p => p.textContent)].join(" ");
   function row(id) {
-    const line = nodes.suggestions.children.find(li => li.querySelectorAll("input").some(i => i.dataset.id === id));
-    assert.ok(line, "Suggestion row for " + id + ": " + nodes.status.textContent);
+    const line = nodes["batch-cards"].querySelectorAll("li").find(li => li.querySelectorAll("input").some(i => i.dataset.id === id));
+    assert.ok(line, "Suggestion row for " + id + ": " + status());
     return {
       location: line.querySelectorAll("strong")[0].textContent,
       text: line.querySelectorAll("p").map(p => p.textContent).join(" "),
-      choice: line.querySelectorAll("input").find(i => i.dataset.id === id && i.type === "checkbox"),
-      write: line.querySelectorAll("button").find(b => b.dataset.write === "true")
+      choice: line.querySelectorAll("input").find(i => i.dataset.id === id && i.type === "checkbox")
     };
   }
+  // Select exactly these suggestions; writable ones start selected when their card first shows them.
   async function write(ids) {
-    for (const id of ids) {
-      const box = row(id).choice;
-      assert.ok(box && !box.disabled, "An unexecuted suggestion can be selected: " + id);
-      box.checked = true;
+    for (const box of nodes["batch-cards"].querySelectorAll("input")) {
+      if (box.checked === ids.includes(box.dataset.id)) continue;
+      assert.ok(!box.disabled || !ids.includes(box.dataset.id), "An unexecuted suggestion can be selected: " + box.dataset.id);
+      if (box.disabled) continue;
+      box.checked = ids.includes(box.dataset.id);
       await box.events.change({target: box});
     }
-    const button = nodes["write-selected"];
+    const button = nodes["batch-cards"].querySelectorAll("button").find(b => b.dataset.write === "card");
     assert.ok(button && !button.disabled, "The selected suggestions can be written as a batch.");
+    assert.equal(button.textContent, "写入所选（" + ids.length + "）");
     await button.events.click();
   }
   function expectLocked(id, state) {
     assert.match(row(id).text, state);
     assert.equal(row(id).choice.disabled, true, id);
-    assert.equal(row(id).write.disabled, true, id);
+    assert.equal(row(id).choice.checked, false, id);
   }
   if (scenario === "aliases") {
     await write(["days"]);
@@ -229,7 +234,7 @@ async function batchScenario(scenario, openPane) {
     expectLocked("days", /已写入/);
     files.url = "/tmp/synthetic/B/contract.docx";
     await nodes.refresh.events.click();
-    assert.match(nodes.status.textContent, /当前文档与绑定时不同/);
+    assert.match(status(), /当前文档与绑定时不同/);
     assert.deepEqual(word.writes, [["五日", "十个工作日"]]);
     return;
   }
@@ -237,8 +242,8 @@ async function batchScenario(scenario, openPane) {
     await write(["days"]);
     const expected = scenario === "concurrent-written" ? /已写入/ : /需核对/;
     expectLocked("days", expected);
-    assert.match(nodes.status.textContent, expected);
-    assert.doesNotMatch(nodes.status.textContent, /未执行/);
+    assert.match(status(), expected);
+    assert.doesNotMatch(status(), /未执行/);
     assert.equal(word.writes.length, scenario === "concurrent-unknown" ? 0 : 1);
     nodes = await reopen();
     expectLocked("days", expected);
@@ -316,7 +321,7 @@ async function batchScenario(scenario, openPane) {
     assert.equal(row("copy").location, "写入位置 · 表 1，第 1 行，第 2 列");
     return;
   }
-  assert.equal(body.current, "须在十个工作日内通知乙方。", nodes.status.textContent);
+  assert.equal(body.current, "须在十个工作日内通知乙方。", status());
   assert.equal(cell.current, "保留原件。");
   assert.deepEqual(body.revisions, [
     ["Deleted", "五日", "乙"], ["Added", "十个工作日", "乙"],
