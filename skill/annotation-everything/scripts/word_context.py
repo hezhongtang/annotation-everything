@@ -16,13 +16,16 @@ import word_revisions
 
 API = "/api/word/"
 REQUEST_FIELDS = {
-    API + "submit": {"submitId", "paragraphs"},
+    API + "submit": {"submitId", "paragraphs", "message"},
     API + "ack": {"batch"},
     API + "list": set(),
     API + "withdraw": {"id"},
     API + "recall": {"batch"},
 }
 MAX_BYTES = 256 * 1024
+SELECTION_PREVIEW = 80
+# Keep the default stable so a retry can recover a batch created by an older pane.
+DEFAULT_MESSAGE = "请根据所选 Word 原文、改后文字及讨论返回建议。保留需核对的修订。"
 
 
 class ContextError(ValueError):
@@ -81,15 +84,16 @@ def validate_paragraphs(paragraphs):
         require(p["original"] or p["current"] or p["revisions"] or p["threads"])
 
 
-def submit(review, receiver_id, fingerprint, paragraphs, submit_id, authorize, document_key=None):
+def submit(review, receiver_id, fingerprint, paragraphs, submit_id, authorize, document_key=None, *, message=""):
     require(receiver_id and string(submit_id, 64) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", submit_id))
+    require(string(message, store.MAX_MSG), "invalid-word-message")
     validate_paragraphs(paragraphs)
     snap = {"bindingId": receiver_id, "fingerprint": fingerprint, "paragraphs": paragraphs}
     if document_key is not None:
         snap["documentKey"] = document_key
     _, item, _ = store.handoff_submit(
         review,
-        "请根据所选 Word 原文、改后文字及讨论返回建议。保留需核对的修订。",
+        message if message.strip() else DEFAULT_MESSAGE,
         by="word",
         authorize=authorize,
         submit_id=submit_id,
@@ -123,15 +127,30 @@ def acknowledge(binding, document_key, seq):
             store._handoff_commit(binding.review, doc, {"op": "word-ack", "seq": seq})
 
 
-def return_suggestions(review, seq, suggestions, harness=None, session=None):
-    require(type(seq) is int and isinstance(suggestions, list) and len(suggestions) <= 100, "invalid-word-suggestions")
+def parse_receipt(receipt):
+    """Accept the legacy suggestion array or {summary?, suggestions?} with at least one of them."""
+    if isinstance(receipt, list):
+        return "", receipt
+    require(
+        isinstance(receipt, dict) and receipt and set(receipt) <= {"summary", "suggestions"}, "invalid-word-receipt"
+    )
+    summary = receipt.get("summary", "")
+    require(string(summary, store.MAX_MSG) and ("summary" not in receipt or summary.strip()), "invalid-word-summary")
+    suggestions = receipt.get("suggestions", [])
+    require(isinstance(suggestions, list), "invalid-word-suggestions")
+    return summary.strip(), suggestions
+
+
+def return_suggestions(review, seq, receipt, harness=None, session=None):
+    summary, suggestions = parse_receipt(receipt)
+    require(type(seq) is int and len(suggestions) <= 100, "invalid-word-suggestions")
     with store.locked(review):
         review_stop.assert_accepts_work(review)
         doc = store.handoff_load(review)
         batch = find_batch(doc, seq)
         snap = batch["wordSubmission"]
         wakeup.assert_claim_owner(review, harness, session, expected_binding=snap["bindingId"])
-        if batch.get("wordReceipt") == suggestions:
+        if batch.get("wordReceipt") == receipt:
             return batch["wordSuggestions"]
         require(batch["status"] == "claimed" and "wordReceipt" not in batch, "word-batch-not-claimed")
         selected = {p["n"]: p for p in snap["paragraphs"]}
@@ -158,8 +177,9 @@ def return_suggestions(review, seq, suggestions, harness=None, session=None):
                     "selection": p["current"],
                 }
             )
-        batch.update(wordSuggestions=entries, wordReceipt=suggestions)
-        store._finish(batch, None, doc["items"], by=wakeup.caller_identity(harness, session)["harness"], summary="")
+        batch.update(wordSuggestions=entries, wordReceipt=receipt)
+        by = wakeup.caller_identity(harness, session)["harness"]
+        store._finish(batch, None, doc["items"], by=by, summary=store.fix_text(summary))
         store._handoff_commit(review, doc, {"op": "word-return", "seq": seq, "count": len(entries)})
         return entries
 
@@ -198,11 +218,13 @@ def _unique_offset(text, quote):
     return start if quote and start >= 0 and start == text.rfind(quote) else None
 
 
-def suggestions(binding):
+def suggestions(binding, batches=None):
     # paragraph_locations exposes paraId only if it is unique in the entire saved document.
     by_id = {loc["paraId"]: n for n, loc in binding.locations.items() if "paraId" in loc}
     result = []
-    for batch in store.handoff_load(binding.review)["items"]:
+    if batches is None:
+        batches = store.handoff_load(binding.review)["items"]
+    for batch in batches:
         document_key = batch.get("wordSubmission", {}).get("documentKey")
         for item in batch.get("wordSuggestions", []):
             if item["status"] == "withdrawn":
@@ -215,15 +237,15 @@ def suggestions(binding):
             needle = item["from"] or item["selection"]
             view = {**item, **location, "n": n if n is not None else item["n"], "paragraph": paragraph}
             if (rebuilt and not document_key) or (document_key and document_key != binding.canonical_document_key):
-                view["writeRestriction"] = "无法确认建议来自同一文档，请重新送审。"
+                view["writeRestriction"] = "无法确认建议来自同一文档，请重新提交。"
             elif not item.get("paraId") or item["paraId"] != location.get("paraId"):
-                view["writeRestriction"] = "无法核对送审选区与原文的段落标识，请在 Word 原页处理。"
+                view["writeRestriction"] = "无法核对提交的选区与原文的段落标识，请在 Word 原页处理。"
             elif binding.restrictions.get(n, set()) - {"revision"}:
                 view["writeRestriction"] = "原段落包含不支持的结构，请在 Word 原页处理。"
             elif rebuilt:
                 selection_start = _unique_offset(paragraph, item["selection"])
                 if not digest_matches or selection_start is None:
-                    view["writeRestriction"] = "重建后无法核对原段落及送审选区，请重新送审。"
+                    view["writeRestriction"] = "重建后无法核对原段落及提交的选区，请重新提交。"
                 else:
                     # Keep the submitted snapshot intact. Use today's coordinates and fingerprint for this write.
                     view["fp"] = binding.fingerprint
@@ -241,6 +263,31 @@ def suggestions(binding):
     return result
 
 
+def batch_cards(items, document_key):
+    """Cards for Word batches sent from this document, newest first. Recalled batches are left out.
+
+    Batches from before the document key was recorded came from this review's only registered DOCX."""
+    cards = []
+    for batch in reversed(items):
+        snap = batch.get("wordSubmission")
+        if not snap or batch["status"] == "void" or snap.get("documentKey", document_key) != document_key:
+            continue
+        message = store.handoff_user_message(batch)
+        cards.append(
+            {
+                "seq": batch["seq"],
+                "at": batch.get("at", ""),
+                "status": batch["status"],
+                "userMessage": "" if message == DEFAULT_MESSAGE else message,
+                "summary": batch.get("summary", ""),
+                "returned": "wordReceipt" in batch,
+                "suggestionCount": len(batch.get("wordSuggestions", [])),
+                "selection": [{"n": p["n"], "text": p["current"][:SELECTION_PREVIEW]} for p in snap["paragraphs"]],
+            }
+        )
+    return cards
+
+
 def handle(binding, path, body):
     if path == API + "submit":
         seq = submit(
@@ -251,6 +298,7 @@ def handle(binding, path, body):
             body["submitId"],
             binding.authorize_receiver,
             binding.canonical_document_key,
+            message=body["message"],
         )
         active = wakeup.load_binding(binding.review)
         delivery = "waiting"
@@ -268,15 +316,13 @@ def handle(binding, path, body):
         receipt["recalledSubmitIds"] = recall(binding.review, body["batch"], binding.authorize_receiver)
     if path == API + "withdraw":
         withdraw(binding.review, body["id"], binding.authorize_receiver)
+    items = store.handoff_load(binding.review)["items"]
     return {
         **receipt,
-        "suggestions": binding.suggestions(),
+        "suggestions": binding.suggestions(word_batches=items),
         "revisionOperations": word_revisions.operations(binding),
-        "pendingBatches": [
-            b["seq"]
-            for b in store.handoff_load(binding.review)["items"]
-            if b["status"] == "pending" and "wordSubmission" in b
-        ],
+        "batches": batch_cards(items, binding.canonical_document_key),
+        "browserBatches": sum("wordSubmission" not in b and b["status"] != "void" for b in items),
     }
 
 
@@ -286,7 +332,11 @@ def main(argv=None):
     parser.add_argument("review", type=Path)
     parser.add_argument("--batch", type=int, required=True)
     parser.add_argument(
-        "--input", type=Path, required=True, help="JSON array of {n, from, to, reason}; insertion adds edge"
+        "--input",
+        type=Path,
+        required=True,
+        help='{"summary": TEXT, "suggestions": [{n, from, to, reason}]} with either key, or a legacy array; '
+        "insertion adds edge",
     )
     parser.add_argument("--harness")
     parser.add_argument("--session")
@@ -295,8 +345,12 @@ def main(argv=None):
         with args.input.open("rb") as source:
             data = source.read(MAX_BYTES + 1)
         require(len(data) <= MAX_BYTES)
-        entries = return_suggestions(args.review, args.batch, json.loads(data), args.harness, args.session)
-        print(json.dumps({"batch": args.batch, "suggestions": [e["id"] for e in entries]}))
+        receipt = json.loads(data)
+        entries = return_suggestions(args.review, args.batch, receipt, args.harness, args.session)
+        result = {"batch": args.batch, "suggestions": [e["id"] for e in entries]}
+        if summary := parse_receipt(receipt)[0]:
+            result["summary"] = summary
+        print(json.dumps(result))
         return 0
     except (ValueError, OSError, TypeError, KeyError, RecursionError) as exc:
         print(str(exc), file=sys.stderr)

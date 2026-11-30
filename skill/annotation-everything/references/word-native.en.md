@@ -21,15 +21,13 @@ Use a saved local DOCX, desktop Microsoft Word with WordApi 1.6, and its running
    In Windows PowerShell, set the same path variables and run `py -3 "$S/word_taskpane.py" "$REVIEW" --document "$DOCX" --cert "$CERT" --key "$KEY" --open-word`. Omit `--open-word` to open the original yourself in Word.
 
 4. **Open the pane.** Choose **Home → 打开审阅**. Choose **Reload** from the pane menu when needed. Word can auto-open a designated pane when the document carries an auto-open setting, the add-in is already installed, and the distribution channel supports the feature. AE provides the ribbon button and leaves the setting out of delivery documents. Recipients can open the documents normally in Word. [Auto-open conditions](https://learn.microsoft.com/en-us/office/dev/add-ins/develop/automatically-open-a-task-pane-with-a-document)
-5. **Verify the connection.** Enter the code, select **绑定当前文档**, and check the displayed file path, review name and ID, current batch and receiver. Use **刷新连接状态** to see a new batch. Opening and reconnecting read the document. Applying a suggestion is a separate reviewer action.
+5. **Verify the connection.** Enter the code and select **绑定当前文档**. The top line shows the connection state (已连接, 已断开 or 文档需核对), the document name, the receiver state (等待中, 处理中 or 未等待) and the only **刷新** button. **刷新** updates the connection, batches and suggestions; returning to the pane also refreshes. The full path, review name and ID, receiver session ID and browser link are in **连接详情与诊断**, which is collapsed by default. Opening and reconnecting read the document. Applying a suggestion is a separate reviewer action.
 
-## Post and manage native Word comments
+## Native Word comments
 
-Select the intended text directly in Word. If “五日” appears in both the body and a table, select it at the intended occurrence. Type in **批注或回复内容** and choose **发为 Word 批注**. Word can post comments with Track Changes off when the document permits comments. Private AE notes and point or box annotations stay in AE.
+The pane does not post, reply to, resolve or reopen Word comments. Use **Review → Comments** in Word. When you submit a selection, the pane lists the Word comments in it so you can attach them. An attached comment keeps its quoted text, authors, replies and resolution state in the batch. Put notes meant only for the agent in the message; they never enter the DOCX.
 
-Choose **刷新 Word 讨论** to see the original comment, authors, replies and thread state. Choose **回复此线程**, **解决此线程** or **重开此线程** on the intended thread. Refresh after changing the thread in Word. Comments, tracked revisions and AE batch status have independent lifecycles. Once the pane confirms the change in the current document, save in Word. A recipient can continue the discussion directly in Word.
-
-The service records each intent in `word-comments.json` inside the review directory before Word can act. If the selection changes before the pane calls Word, select the intended text again and retry. If the pane has already called Word and loses the receipt, it retains the record and blocks a duplicate. On reconnection, expand **本次审阅的批注操作**. If an entry says **需核对**, check the selected text, authors and reply relationship in Word. An undo or a moved anchor can also affect this check. Keep this file with the review directory when moving the review.
+A `word-comments.json` file left in the review directory by an earlier pane stays as it is. The pane no longer reads it or adds records.
 
 ## After saving, switching files or stopping
 
@@ -37,32 +35,35 @@ The service records each intent in `word-comments.json` inside the review direct
 - **Save As or switch to a file with the same name.** Select **重新选择审阅**. Return to the bound original or select a review with its own directory and the copy’s full source path. The pane origin serves one review at a time. To switch, stop your own pane service with Ctrl+C, start it with the other review and source path, and check its new code. Both dedicated browser services can remain open.
 - **Review stopped, port changed hands or receiver transferred.** Start the dedicated service again for the intended review ID. Restart the pane service for that identity and enter its new code. If the service or Word API is unavailable or the file exceeds 16 MiB, open the browser URL from the dedicated service. Existing batches and paragraph annotations stay in their review directory.
 
-## Submit a selection and receive suggestions
+## Submit a selection and read the agent's explanation
 
-Select text in one or more consecutive paragraphs in Word. Choose **预览所选文字与讨论** to check original and current wording, changes and authors. Select the threads to include, then choose **将预览内容交给接收会话**. The pane displays the source batch number. Selected threads retain their quoted text, authors, available timestamps, replies and resolution state. Uncertain change attribution is marked for verification.
+Select text in one or more consecutive paragraphs in Word. Choose **预览当前选区** to check original and current wording, earlier changes and their authors, and select the Word comments to attach. After the preview, a message box and **交给 Agent** appear. The message is for the agent and may be left blank; a blank message uses the default. Each **交给 Agent** creates batch N, numbered in the same sequence as the browser viewer. Uncertain change attribution is marked for verification in the pane and in the claim.
 
-The bound receiver uses its existing `notes.py claim` or `notes.py wait` workflow. Use the selected passages in `wordSubmission.paragraphs` to prepare a UTF-8 JSON array. Copy the zero-based paragraph number `n`. The reason can quote a selected reply. Replacement and deletion require `from` to occur in the selected current text. Use an empty `to` for deletion. For an insertion, set `from` to an empty string and set `edge` to `Start` or `End` of the selected passage. An empty array completes a batch with no suggestions.
+The bound receiver uses its existing `notes.py claim` or `notes.py wait` workflow. The claim's `userMessage` is the reviewer's message. Use the selected passages in `wordSubmission.paragraphs` and return a UTF-8 JSON object. `summary` is an explanation for the reviewer: answer the message or report findings that are not text replacements, such as formatting. `suggestions` holds text suggestions. Either key may be omitted. Copy the zero-based paragraph number `n`. Replacement and deletion require `from` to occur in the selected current text. Use an empty `to` for deletion. For an insertion, set `from` to an empty string and set `edge` to `Start` or `End` of the selected passage. A legacy suggestion array is still accepted and leaves the summary empty.
 
 ```json
-[{"n":8,"from":"五日","to":"七日","reason":"Allow two additional days for the inspection requested in the reply."}]
+{"summary":"The wording is fine, but bold formatting is inconsistent.","suggestions":[{"n":8,"from":"五日","to":"七日","reason":"Allow two additional days for the inspection requested in the reply."}]}
 ```
 
 ```sh
-python3 "$S/word_context.py" return "$REVIEW" --batch 1 --input suggestions.json --harness "$HARNESS" --session "$SESSION"
+python3 "$S/word_context.py" return "$REVIEW" --batch 1 --input receipt.json --harness "$HARNESS" --session "$SESSION"
 ```
 
-Refresh the connection to see the original wording, suggestion, reason and source batch. Choose **在 Word 定位** to select the passage in Word. A reviewer can recall a pending batch or withdraw a suggestion before its write is attempted. After saving the same original and explicitly rebuilding the review, you can continue with a suggestion if the paragraph ID is still unique, the paragraph text matches, and the submitted selection occurs once in that paragraph. If the pane requests a fresh submission, verify and reselect the original passage in Word.
+The explanation becomes the batch summary. `notes.py batches` and the browser viewer's processing history show the same text.
 
+The pane shows one card per batch submitted from the current document, newest first: batch number, submission time, message, selection summary, state (等待接收, 处理中 or 已交回), the agent's explanation and the batch's suggestions. A batch returned with no suggestions and no explanation shows **已交回，无建议**. A pending batch can be recalled from its card with **收回**. Batches submitted from the browser viewer have no card; the pane shows their count and a link to the viewer. AE annotations with a rewrite form a separate **浏览器批注的改写** card. Suggestions whose batch has no card for this document, such as one submitted from a copy, appear in an **其他建议** card.
+
+Choose **在 Word 定位** to select the passage in Word. A suggestion whose write has not been attempted can be withdrawn with **撤回建议** at the end of its entry. After saving the same original and explicitly rebuilding the review, you can continue with a suggestion if the paragraph ID is still unique, the paragraph text matches, and the submitted selection occurs once in that paragraph. If the pane requests a fresh submission, verify and reselect the original passage in Word.
 
 ## Write a suggestion as a Word revision
 
-Use **Locate in Word** to inspect the source. To disambiguate a match, select the exact original words in the same paragraph or cell, then choose **Relocate to current selection**. For an insertion, select the submitted quotation. The suggestion specifies its start or end.
+Use **在 Word 定位** to inspect the source. **用当前选区重新定位** appears only when a suggestion needs relocation: select the exact original words in the same paragraph or cell, then choose it. For an insertion, select the submitted quotation. The suggestion specifies its start or end.
 
-**Write as revision** checks document protection, tracking, the paragraph and the selection. Native revision writes require WordApiDesktop 1.4. When tracking is off, choose **Enable Word change tracking** first. Suggestions touching an existing comment, revision or its boundary stay pending for review in Word. Existing revisions elsewhere in the paragraph can remain independent.
+When a card opens, its writable suggestions are selected. **写入所选（N）** at the bottom of the card writes the selected ones. Before writing, Word checks document protection, tracking, the paragraph and the selection; native revision writes require WordApiDesktop 1.4. Only when the pane reads that tracking is off does it show a notice and **启用 Word 修订跟踪** next to the write button. Suggestions touching an existing Word comment, revision or its boundary stay pending in the card for review in Word. Existing revisions elsewhere in the paragraph can remain independent.
 
-The pane reports a write to the open Word document after reading the revised text, the recoverable original and the native author at that location. Use **Review → All Markup** to inspect line and page breaks, then save in Word. If the result needs checking, inspect the original page and read back the revisions. Word reports the save state.
+The pane preflights the entire selection. Resolve each reported conflict by clearing its checkbox or relocating it. If someone edits a target during the batch, the pane stops and shows the remaining items as **未执行**. Each result appears in the card where you acted.
 
-Select one or more suggestions and choose **将所选建议写为修订**. The pane preflights the entire selection. Resolve each reported conflict by clearing its checkbox or relocating it. If someone edits a target during the batch, the pane stops and shows the remaining items as **未执行**.
+The pane reports a write to the open Word document after reading the revised text, the recoverable original and the native author at that location. Use **Review → All Markup** to inspect line and page breaks, then save in Word. If the result needs checking, inspect the original page and read back the revisions in **连接详情与诊断**. Word reports the save state.
 
 The review directory keeps write intents and native readbacks in `word-revisions.json`. Reconnect to compare attempts with Word’s current revisions and authors. If the first receipt was lost, the pane also checks the Word author recorded before the write. An uncertain attribution remains marked **需核对**. Items confirmed in Word show the paragraph or table cell where they were written. Items marked **未执行** can be selected and checked again. Inspect items marked **需核对** in the document. Undo, acceptance and rejection can all change the native evidence. Word reports whether the document has been saved.
 

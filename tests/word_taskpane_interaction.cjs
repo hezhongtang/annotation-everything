@@ -70,6 +70,7 @@ function element(tag) {
 }
 
 const {revisionService, batchScenario} = require("./fixtures/word_revision_batch.cjs");
+const {cardsScenario} = require("./fixtures/word_batch_cards.cjs");
 
 async function openPane(Word, fetch, files = {url: "/synthetic/A/contract.docx"}) {
   const nodes = Object.fromEntries(
@@ -176,21 +177,30 @@ async function applyInWord({ incompleteCell = false, outsideOnly = false, fileCh
   const service = revisionService([item], {sourceTailId: tailId});
   const nodes = await openPane(Word, service.fetch, {get url() { return file; }});
   if (fileChanged) file = "/synthetic/B/contract.docx";
-  const writeButton = () => nodes.suggestions.querySelectorAll("button").find(button => button.dataset.write === "true");
+  const cardButtons = () => nodes["batch-cards"].querySelectorAll("button");
+  const choice = () => nodes["batch-cards"].querySelectorAll("input").find(input => input.dataset.id === item.id);
+  const cardStatus = () => [nodes.status.textContent, ...nodes["batch-cards"].querySelectorAll("p")
+    .filter(p => p.className === "note").map(p => p.textContent)].join(" ");
   if (enable) {
-    await nodes["enable-tracking"].events.click();
+    await cardButtons().find(button => button.textContent === "启用 Word 修订跟踪").events.click();
     assert.deepEqual(writes, [], "enabling tracking never writes a suggestion");
   }
   if (manual) {
     selected = target;
-    const relocate = nodes.suggestions.querySelectorAll("button").find(button => button.textContent === "用当前选区重新定位");
+    const relocate = cardButtons().find(button => button.textContent === "用当前选区重新定位");
+    assert.ok(relocate, "Only a suggestion that needs relocation offers the current selection.");
     await relocate.events.click();
     assert.deepEqual(writes, [], "reselecting the target never writes a suggestion");
   }
-  const button = writeButton();
-  assert.ok(button, nodes.status.textContent);
+  assert.equal(choice().checked, item.status !== "needs-relocation", "Writable suggestions start selected.");
+  if (!choice().checked) {
+    choice().checked = true;
+    await choice().events.change();
+  }
+  const button = cardButtons().find(button => button.dataset.write === "card");
+  assert.ok(button && !button.disabled, cardStatus());
   await button.events.click();
-  return {writes, status: nodes.status.textContent, disabled: writeButton()?.disabled};
+  return {writes, status: cardStatus(), disabled: choice()?.disabled};
 }
 
 async function resubmitAfterReconnect() {
@@ -205,7 +215,7 @@ async function resubmitAfterReconnect() {
     return {getRange: edge => edge === "Start" ? start : range,
       parentTableCellOrNullObject: empty, parentContentControlOrNullObject: empty};
   }
-  const comment = {id: "T", content: "未勾选的讨论", authorName: "甲", replies: collection([]),
+  const comment = {id: "T", content: "请核对字数。", authorName: "甲", resolved: false, replies: collection([]),
     getRange: () => ({text: "日", load() {return this;}})};
   const first = paragraph("五日", [comment]);
   const outside = paragraph("仅在本机的未选文字");
@@ -222,7 +232,7 @@ async function resubmitAfterReconnect() {
       }}
   }};
   const Word = {run: action => action(context)};
-  const receiver = {state: "waiting", bindingId: "receiver-A", sessionId: "s", harness: "Codex"};
+  let receiver = {state: "waiting", bindingId: "receiver-A", sessionId: "s", harness: "Codex"};
   const attempts = [];
   const batches = new Map(), recalled = new Set(), acknowledged = [];
   let lose = true;
@@ -244,7 +254,9 @@ async function resubmitAfterReconnect() {
       return reply({});
     }
     if (path === "/api/word/list") {
-      return reply({suggestions: [], revisionOperations: [], pendingBatches: [...batches.values()].filter(n => !recalled.has(n))});
+      const cards = [...new Set(batches.values())].filter(n => !recalled.has(n) && !acknowledged.includes(n)).reverse()
+        .map(seq => ({seq, at: "", status: "pending", userMessage: "", summary: "", returned: false, suggestionCount: 0, selection: []}));
+      return reply({suggestions: [], revisionOperations: [], batches: cards, browserBatches: 0});
     }
     if (path === "/api/word/recall") {
       const {batch} = JSON.parse(request.body);
@@ -254,6 +266,8 @@ async function resubmitAfterReconnect() {
     return other.fetch(path, request);
   };
   const nodes = await openPane(Word, fetch);
+  const submitStatus = () => nodes.status.textContent + " " + nodes["word-status"].textContent + " " +
+    nodes["batches-status"].textContent;
   const reconnect = async () => {
     nodes.token.value = "synthetic";
     await nodes.connect.events.submit({preventDefault() {}});
@@ -262,13 +276,26 @@ async function resubmitAfterReconnect() {
     await nodes["word-preview"].events.click();
     await nodes["word-submit"].events.click();
   };
-  await submit();
-  assert.match(nodes.status.textContent, /已断开/);
+  const message = "  只看措辞。\n请保留换行。  ";
+  const attachment = () => nodes["word-selection"].querySelectorAll("input")[0];
+  const previewWithMessage = async () => {
+    await nodes["word-preview"].events.click();
+    nodes["word-message"].value = message;
+    attachment().checked = true;
+  };
+  await previewWithMessage();
+  await nodes["word-submit"].events.click();
+  assert.match(submitStatus(), /已断开/);
   await reconnect();
-  await submit();
+  await nodes["word-preview"].events.click();
+  assert.equal(nodes["word-message"].value, message, "A lost receipt preserves the exact message for retry.");
+  assert.equal(attachment().checked, true, "Retry restores the approved Word comment.");
+  await nodes["word-submit"].events.click();
   await submit();
   assert.equal(attempts.length, 3);
   assert.deepEqual(attempts[0], attempts[1], "Rebinding and recreating the preview retry the same approved selection.");
+  assert.equal(attempts[0].message, message);
+  assert.equal(attempts[2].message, "", "A received batch clears the message for the next submission.");
   assert.notEqual(attempts[2].submitId, attempts[0].submitId, "A new explicit submission after receipt has its own ID.");
   assert.equal(bodyReads, 3, "One full body snapshot serves all selected paragraphs in each preview.");
 
@@ -277,28 +304,38 @@ async function resubmitAfterReconnect() {
     lose = true;
     await submit();
     const lostId = lastId(), batch = batches.get(lostId);
-    assert.match(nodes.status.textContent, /已断开/);
+    assert.match(submitStatus(), /已断开/);
     if (!localRecall) recalled.add(batch);   // Another pane received the recall receipt.
     await reconnect();
     if (localRecall) {
-      const button = nodes["word-pending"].children.find(b => b.textContent === "收回待接收的第 " + batch + " 批");
+      const card = nodes["batch-cards"].children.find(c => c.dataset.card === String(batch));
+      const button = card.querySelectorAll("button").find(b => b.textContent === "收回");
       assert.ok(button);
       await button.events.click();
-      assert.match(nodes.status.textContent, /已收回/);
+      assert.match(submitStatus(), /已收回第 \d+ 批/);
     } else {
       await submit();
       assert.equal(lastId(), lostId);
-      assert.match(nodes.status.textContent, /已收回/);
-      assert.doesNotMatch(nodes.status.textContent, /已提交/);
+      assert.match(submitStatus(), /已收回/);
+      assert.doesNotMatch(submitStatus(), /已提交/);
     }
     assert.ok(!acknowledged.includes(batch));
     await submit();
     assert.notEqual(lastId(), lostId, "After recall, previewing again submits a fresh batch.");
-    assert.equal(nodes.status.textContent, "已提交第 " + batches.get(lastId()) + " 批。");
+    assert.equal(nodes["word-status"].textContent, "已提交第 " + batches.get(lastId()) + " 批。");
   }
+  lose = true;
+  await previewWithMessage();
+  await nodes["word-submit"].events.click();
+  receiver = {...receiver, bindingId: "receiver-B"};
+  await reconnect();
+  await nodes["word-preview"].events.click();
+  assert.equal(nodes["word-message"].value, "", "A different receiver cannot restore the earlier draft.");
+  assert.equal(attachment().checked, false);
+
   for (const attempt of attempts) {
-    assert.deepEqual(attempt.paragraphs.map(p => [p.n, p.paraId, p.current, p.threads]), [
-      [0, "1A000006", "五日", []], [2, "1A000001", "五日", []]
+    assert.deepEqual(attempt.paragraphs.map(p => [p.n, p.paraId, p.current, p.threads.map(t => t.id)]), [
+      [0, "1A000006", "五日", attempt.message === message ? ["T"] : []], [2, "1A000001", "五日", []]
     ]);
     assert.ok(!JSON.stringify(attempt).includes("仅在本机"));
   }
@@ -306,6 +343,7 @@ async function resubmitAfterReconnect() {
 
 (async () => {
   if (process.argv[2] === "resubmit") return resubmitAfterReconnect();
+  if (process.argv[2] === "cards") return cardsScenario(openPane, page);
   if (process.argv[2]) return batchScenario(process.argv[2], openPane);
   const recoveredCell = await applyInWord({table: true, incompleteCell: true});
   assert.match(recoveredCell.status, /已写入当前 Word 文档/);
@@ -326,7 +364,7 @@ async function resubmitAfterReconnect() {
       assert.match(result.status, /段落/);
     }
     for (const liveParaId of ["1A00000F", null]) {
-      const moved = await applyInWord({table, liveParaId, manual: true});
+      const moved = await applyInWord({table, liveParaId, manual: true, replacement: {status: "needs-relocation"}});
       assert.deepEqual(moved.writes, [], "An identical paragraph at the former index must never receive the edit.");
       assert.match(moved.status, /段落标识/);
     }

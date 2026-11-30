@@ -53,6 +53,7 @@ function earlierPlans(item) {
 
 async function writeSelected(items) {
   if (!items.length) return message("请先勾选要写为修订的建议。");
+  await readTracking();
   const revisions = window.aeWordRevisions;
   const errors = new Map();
   const plans = new Map();
@@ -63,6 +64,7 @@ async function writeSelected(items) {
       plans.set(item.id, await revisions.preflight(item, {previousPlans: earlierPlans(item)}));
     } catch (error) {
       if (!binding) throw error;
+      if (error.code === "word-relocation-required") binding.relocatable.add(item.id);
       errors.set(item.id, error.message);
     }
   }
@@ -129,7 +131,4 @@ async function writeSelected(items) {
   if (observed && observed.status !== "unexecuted") lastMessage = interruptedItem + " · " + revisionLabels[observed.status];
   message(lastMessage);
 }
-
-byId("write-selected").addEventListener("click", () => run(() =>
-  writeSelected(binding.items.filter(item => binding.selected?.has(item.id)))));
 </script>
