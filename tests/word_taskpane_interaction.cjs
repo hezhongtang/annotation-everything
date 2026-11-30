@@ -215,7 +215,7 @@ async function resubmitAfterReconnect() {
     return {getRange: edge => edge === "Start" ? start : range,
       parentTableCellOrNullObject: empty, parentContentControlOrNullObject: empty};
   }
-  const comment = {id: "T", content: "未勾选的讨论", authorName: "甲", replies: collection([]),
+  const comment = {id: "T", content: "请核对字数。", authorName: "甲", resolved: false, replies: collection([]),
     getRange: () => ({text: "日", load() {return this;}})};
   const first = paragraph("五日", [comment]);
   const outside = paragraph("仅在本机的未选文字");
@@ -232,7 +232,7 @@ async function resubmitAfterReconnect() {
       }}
   }};
   const Word = {run: action => action(context)};
-  const receiver = {state: "waiting", bindingId: "receiver-A", sessionId: "s", harness: "Codex"};
+  let receiver = {state: "waiting", bindingId: "receiver-A", sessionId: "s", harness: "Codex"};
   const attempts = [];
   const batches = new Map(), recalled = new Set(), acknowledged = [];
   let lose = true;
@@ -276,13 +276,26 @@ async function resubmitAfterReconnect() {
     await nodes["word-preview"].events.click();
     await nodes["word-submit"].events.click();
   };
-  await submit();
+  const message = "  只看措辞。\n请保留换行。  ";
+  const attachment = () => nodes["word-selection"].querySelectorAll("input")[0];
+  const previewWithMessage = async () => {
+    await nodes["word-preview"].events.click();
+    nodes["word-message"].value = message;
+    attachment().checked = true;
+  };
+  await previewWithMessage();
+  await nodes["word-submit"].events.click();
   assert.match(submitStatus(), /已断开/);
   await reconnect();
-  await submit();
+  await nodes["word-preview"].events.click();
+  assert.equal(nodes["word-message"].value, message, "A lost receipt preserves the exact message for retry.");
+  assert.equal(attachment().checked, true, "Retry restores the approved Word comment.");
+  await nodes["word-submit"].events.click();
   await submit();
   assert.equal(attempts.length, 3);
   assert.deepEqual(attempts[0], attempts[1], "Rebinding and recreating the preview retry the same approved selection.");
+  assert.equal(attempts[0].message, message);
+  assert.equal(attempts[2].message, "", "A received batch clears the message for the next submission.");
   assert.notEqual(attempts[2].submitId, attempts[0].submitId, "A new explicit submission after receipt has its own ID.");
   assert.equal(bodyReads, 3, "One full body snapshot serves all selected paragraphs in each preview.");
 
@@ -311,9 +324,18 @@ async function resubmitAfterReconnect() {
     assert.notEqual(lastId(), lostId, "After recall, previewing again submits a fresh batch.");
     assert.equal(nodes["word-status"].textContent, "已提交第 " + batches.get(lastId()) + " 批。");
   }
+  lose = true;
+  await previewWithMessage();
+  await nodes["word-submit"].events.click();
+  receiver = {...receiver, bindingId: "receiver-B"};
+  await reconnect();
+  await nodes["word-preview"].events.click();
+  assert.equal(nodes["word-message"].value, "", "A different receiver cannot restore the earlier draft.");
+  assert.equal(attachment().checked, false);
+
   for (const attempt of attempts) {
-    assert.deepEqual(attempt.paragraphs.map(p => [p.n, p.paraId, p.current, p.threads]), [
-      [0, "1A000006", "五日", []], [2, "1A000001", "五日", []]
+    assert.deepEqual(attempt.paragraphs.map(p => [p.n, p.paraId, p.current, p.threads.map(t => t.id)]), [
+      [0, "1A000006", "五日", attempt.message === message ? ["T"] : []], [2, "1A000001", "五日", []]
     ]);
     assert.ok(!JSON.stringify(attempt).includes("仅在本机"));
   }

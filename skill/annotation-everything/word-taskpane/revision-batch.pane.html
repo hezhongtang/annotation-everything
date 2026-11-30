@@ -64,6 +64,7 @@ async function writeSelected(items) {
       plans.set(item.id, await revisions.preflight(item, {previousPlans: earlierPlans(item)}));
     } catch (error) {
       if (!binding) throw error;
+      if (error.code === "word-relocation-required") binding.relocatable.add(item.id);
       errors.set(item.id, error.message);
     }
   }

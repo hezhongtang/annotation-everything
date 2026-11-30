@@ -5723,6 +5723,9 @@ def docx_review_checks(browser, tmp: Path):
     """
     sys.path.insert(0, str(ROOT / "fixtures" / "docx"))
     import make_sample as ms
+    import notes_store
+    import wakeup
+    import word_context
 
     d = tmp / "docx_review"
     d.mkdir()
@@ -6055,6 +6058,42 @@ store.handoff_done(d, seq=seq)
             "旧服务阻断顶栏处理记录的直接写接口",
         )
         old.locator("#batches [data-close]").click()
+
+        receiver = wakeup.bind_wait(sd, "Codex", "synthetic-word-receiver")
+        manifest = json.loads((sd / "review.json").read_text(encoding="utf-8"))
+        passage = {
+            "n": first_para["n"],
+            "paraId": first_para["pid"],
+            "digest": hashlib.sha256(first_para["text"].encode()).hexdigest(),
+            "original": first_para["text"],
+            "current": first_para["text"],
+            "revisions": [],
+            "threads": [],
+        }
+        private_message = "只给接收会话的合成附言"
+        seq = word_context.submit(
+            sd,
+            receiver["bindingId"],
+            manifest["docx"]["fingerprint"],
+            [passage],
+            "word-browser-history",
+            lambda: None,
+            message=private_message,
+        )
+        notes_store.handoff_claim(sd, seq=seq)
+        explanation = "合成 Word 说明：保持原文，统一标题格式。"
+        word_context.return_suggestions(sd, seq, {"summary": explanation}, "Codex", "synthetic-word-receiver")
+        spage.click("#historyBtn")
+        received = wait_batches(spage, f"第 {seq} 批", condition="浏览器处理记录读到交回的 Word 批次")
+        if received:
+            spage.locator("#currentTaskToggle").check()
+        ok(
+            received
+            and explanation in spage.inner_text("#batchList")
+            and private_message not in spage.inner_text("#batchList"),
+            "浏览器处理记录显示 Word 批次的 Agent 说明，隐藏附言",
+        )
+
         old.once("dialog", lambda dialog: dialog.accept())
         old.click("header #stopReviewBtn")
         ok(

@@ -277,6 +277,7 @@
     }
 
     byId("disconnect").addEventListener("click", () => {
+      retryWordDraft = null;
       disconnect();
       message("未绑定。请选择目标文档及对应的绑定码。");
     });
@@ -348,8 +349,9 @@
       const location = document.createElement("strong");
       const op = binding.operations?.get(item.id);
       if (op?.status === "written") location.textContent = "写入位置 · " + describe(op.item);
-      else if (item.status === "needs-relocation") location.textContent = "需重新定位 · 第 " + (item.n + 1) + " 段";
-      else location.textContent = describe(item);
+      else if (item.status === "needs-relocation")
+        location.textContent = (item.writeRestriction ? "" : "需重新定位 · ") + "第 " + (item.n + 1) + " 段";
+      else location.textContent = (binding.relocatable.has(item.id) ? "需重新定位 · " : "") + describe(item);
       const label = document.createElement("label");
       const input = document.createElement("input");
       input.type = "checkbox";
@@ -400,7 +402,7 @@
       else if (!batch.returned) answer = batch.status === "pending" ? "等待接收会话领取。" : "接收会话正在处理。";
       if (answer) card.append(paragraph(answer, "agent"));
       appendSuggestions(card, key, items);
-      if (batch.status === "pending") card.append(actionButton("收回", () => recallWordBatch(batch.seq), "batches"));
+      if (batch.status === "pending") card.append(actionButton("收回", () => recallWordBatch(batch.seq), key));
       card.append(notice(key));
       return card;
     }
@@ -456,7 +458,8 @@
         if (!documentKeys.has(key) || !documentKeys.has(await documentKey())) throw new Error("绑定期间文档已更换。请重新绑定。");
         byId("revision-disconnected").replaceChildren();
         binding = { token, key, path, reviewId: result.reviewId, documentKeys, canonicalKey: result.canonicalDocumentKey || key,
-                    items: result.suggestions, selected: new Set(), seen: new Set(), openCards: new Map(), cardButtons: [] };
+                    items: result.suggestions, selected: new Set(), seen: new Set(), relocatable: new Set(),
+                    openCards: new Map(), cardButtons: [] };
         byId("token").value = "";
         byId("connect").hidden = true;
         byId("fallback").hidden = true;

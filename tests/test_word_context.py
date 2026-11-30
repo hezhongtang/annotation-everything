@@ -200,7 +200,18 @@ class WordContextTests(unittest.TestCase):
         self.assertEqual(notes_store.handoff_claim(self.review, seq=seq)["userMessage"], message)
         blank = word_context.submit(self.review, self.receiver, self.fp, [self.para], "blank", lambda: None, "a")
         self.assertEqual(notes_store.handoff_claim(self.review, seq=blank)["userMessage"], word_context.DEFAULT_MESSAGE)
-        self.assertNotIn("讨论", word_context.DEFAULT_MESSAGE)
+        # A lost response from an older pane must still be a retry with a blank message.
+        _, legacy, _ = notes_store.handoff_submit(
+            self.review,
+            "请根据所选 Word 原文、改后文字及讨论返回建议。保留需核对的修订。",
+            by="word",
+            submit_id="legacy-pane",
+            word_submission={"bindingId": self.receiver, "fingerprint": self.fp, "paragraphs": [self.para]},
+        )
+        self.assertEqual(
+            word_context.submit(self.review, self.receiver, self.fp, [self.para], "recreated-pane", lambda: None),
+            legacy["seq"],
+        )
         # The same selection with a different message is a new submission, not a retry of the waiting one.
         first = word_context.submit(self.review, self.receiver, self.fp, [self.para], "m1", lambda: None, "b")
         second = word_context.submit(
@@ -253,14 +264,15 @@ class WordContextTests(unittest.TestCase):
         source.write_text(json.dumps({"summary": explanation}, ensure_ascii=False), encoding="utf-8")
         seq = word_context.submit(self.review, self.receiver, self.fp, [self.para], "cli", lambda: None, "cli")
         notes_store.handoff_claim(self.review, seq=seq)
-        result = io.StringIO()
-        with redirect_stdout(result):
-            code = word_context.main(
-                ["return", str(self.review), "--batch", str(seq), "--input", str(source), "--harness", caller[0]]
-                + ["--session", caller[1]]
-            )
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(result.getvalue()), {"batch": seq, "suggestions": [], "summary": explanation})
+        result, errors = io.BytesIO(), io.StringIO()
+        with io.TextIOWrapper(result, encoding="cp1252", write_through=True) as stdout:
+            with redirect_stdout(stdout), redirect_stderr(errors):
+                code = word_context.main(
+                    ["return", str(self.review), "--batch", str(seq), "--input", str(source), "--harness", caller[0]]
+                    + ["--session", caller[1]]
+                )
+            self.assertEqual(code, 0, errors.getvalue())
+            self.assertEqual(json.loads(result.getvalue()), {"batch": seq, "suggestions": [], "summary": explanation})
 
     def test_wakeup_prompt_asks_for_an_explanation_and_the_reviewer_message(self):
         seq = word_context.submit(self.review, self.receiver, self.fp, [self.para], "prompt", lambda: None)

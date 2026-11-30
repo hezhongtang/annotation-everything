@@ -378,17 +378,28 @@ class TaskpaneTests(unittest.TestCase):
         self.assertEqual(self.request("/api/word/recall", {**identity, "batch": 5})[0], 200)
         waiting = {**submit, "submitId": "card-4", "message": "等待中的附言"}
         self.assertEqual(self.request("/api/word/submit", waiting)[1]["batch"], 6)
-        # A recalled browser batch and an older default message stored before the wording changed.
+        # A recalled browser batch and an older batch that only stored message.
         notes_store.handoff_submit(review, "已收回的浏览器批次")
         handoff = review / notes_store.HANDOFF_FILE
         doc = json.loads(handoff.read_text(encoding="utf-8"))
         doc["items"][-1]["status"] = "void"
         for item in doc["items"]:
             if item["seq"] == 3:
-                item["userMessage"] = item["message"] = word_context.LEGACY_DEFAULT_MESSAGES[0]
+                item.pop("userMessage")
         handoff.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-        status, listed = self.request("/api/word/list", identity)
+        read_suggestions = self.server.binding.suggestions
+
+        def return_during_list(**kwargs):
+            notes_store.handoff_claim(review, seq=6)
+            word_context.return_suggestions(
+                review, 6, [{"n": 8, "from": "五日", "to": "七日", "reason": "合成说明"}], "Codex", "card-reviewer"
+            )
+            return read_suggestions(**kwargs)
+
+        with patch.object(self.server.binding, "suggestions", side_effect=return_during_list):
+            status, listed = self.request("/api/word/list", identity)
         self.assertEqual(status, 200, listed)
+        self.assertFalse(any(s.get("sourceBatch") == 6 for s in listed["suggestions"]))
         self.assertEqual(listed["browserBatches"], 1)
         cards = listed["batches"]
         self.assertEqual([card["seq"] for card in cards], [6, 3, 2])
@@ -403,6 +414,9 @@ class TaskpaneTests(unittest.TestCase):
         self.assertEqual(cards[0]["selection"], [{"n": 8, "text": "五日"}])
         self.assertTrue(all(card["at"] for card in cards))
         self.assertNotIn("pendingBatches", listed)
+        _, updated = self.request("/api/word/list", identity)
+        self.assertEqual((updated["batches"][0]["status"], updated["batches"][0]["suggestionCount"]), ("done", 1))
+        self.assertTrue(any(s.get("sourceBatch") == 6 for s in updated["suggestions"]))
 
     def test_word_comment_operations_are_retired_and_an_existing_journal_is_kept(self):
         journal = self.review / "word-comments.json"

@@ -75,6 +75,7 @@ function reviewService() {
       case "/api/bind": return reply({...state, suggestions});
       case "/api/status": return reply(state);
       case "/api/word/list": return reply({suggestions, revisionOperations: [], batches: cards, browserBatches: 2});
+      case "/api/suggestion": throw Error("Synthetic connection lost while locating a suggestion");
       case "/api/word/submit": return reply({batch: 8, delivery: "waiting"});
       case "/api/word/ack": {
         cards = [{seq: 8, at: "2026-11-30T10:10:00+08:00", status: "pending", userMessage: body.batch === 8 ? "只看加粗" : "",
@@ -123,6 +124,7 @@ async function cardsScenario(openPane, page) {
   assert.deepEqual(card("notes").querySelectorAll("input").map(i => i.dataset.id), ["note-1"]);
   assert.equal(card("others").children[0].textContent, "其他建议");
   assert.match(text(card("others")), /第 9 批/);
+  assert.ok(!named(card("others"), "用当前选区重新定位"), "Relocation cannot grant a write for a different document.");
   assert.match(text(card(7)), /第 7 批/);
   assert.match(text(card(7)), /等待接收/);
   assert.match(text(card(7)), /附言：格式对吗？/);
@@ -185,6 +187,9 @@ async function cardsScenario(openPane, page) {
   const before = service.requests.length;
   await nodes.refresh.events.click();
   assert.deepEqual(service.requests.slice(before).map(([path]) => path), ["/api/status", "/api/word/list"]);
+
+  await named(card(3), "在 Word 定位").events.click();
+  assert.match(nodes.status.textContent, /已断开。审阅服务无法连接/);
 }
 
 module.exports = {cardsScenario};

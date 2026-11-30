@@ -9,6 +9,9 @@
     ? ["cell", item.table, item.row, item.column].join("/") : "body/" + item.bodyParagraph;
   const tracked = doc => ["TrackAll", "TrackMineOnly"].includes(doc.changeTrackingMode);
   const ensure = (condition, message) => { if (!condition) throw new Error(message); };
+  const requireLocation = (condition, message) => {
+    if (!condition) throw Object.assign(new Error(message), {code: "word-relocation-required"});
+  };
 
   async function latest(item) {
     await checkDocument();
@@ -109,9 +112,9 @@
     await context.sync();
     const options = candidates.filter(c => before.current.slice(c.prefix.text.length, c.prefix.text.length + needle.length) === needle &&
       (manual ? c.relation.value === "Equal" : baseline.offset === undefined || baseline.offset === c.prefix.text.length));
-    ensure(options.length === 1, "原词未能唯一定位。请在原段选中引用的原词，再重新定位。");
+    requireLocation(options.length === 1, "原词未能唯一定位。请在原段选中引用的原词，再重新定位。");
     const {match, prefix} = options[0];
-    if (!manual) ensure(before.current === baseline.current &&
+    if (!manual) requireLocation(before.current === baseline.current &&
       (item.status !== "needs-relocation" || baseline.offset !== undefined),
       "原段或上下文已改变。请在原段核对原文并重新定位。");
     const offset = prefix.text.length;
@@ -126,7 +129,7 @@
             inside = true; break;
           }
         }
-        ensure(inside, "目标与提交的选区上下文不符，请核对原选区。");
+        requireLocation(inside, "目标与提交的选区上下文不符，请核对原选区。");
       }
     }
     const start = offset + (!item.from && item.edge === "End" ? needle.length : 0);

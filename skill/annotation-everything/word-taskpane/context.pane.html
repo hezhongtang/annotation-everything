@@ -2,12 +2,21 @@
 "use strict";
 
 let wordPreview = null;
-// A disconnected preview retains only the digest of its approved payload and the request ID.
+// Keep request IDs by approved payload. The last unconfirmed draft keeps only the message and chosen comment IDs.
 const unconfirmedWordKeys = new Map();
+let retryWordDraft = null;
 const recalledWordNotice = "这批已收回。再次提交时请重新预览当前选区。";
 const wordApi = (method, body = {}) => request("/api/word/" + method, binding.token, {
   documentKey: binding.key, reviewId: binding.reviewId, ...body
 });
+const wordCommentKey = (n, id) => JSON.stringify([n, id]);
+const wordSubmissionKey = (paragraphs, message) => documentKey(JSON.stringify([
+  binding.reviewId, binding.canonicalKey, binding.receiver.bindingId, paragraphs, message
+]));
+
+function withAttachedWordComments(paragraphs, attached) {
+  return paragraphs.map(p => ({...p, threads: p.threads.filter(t => attached.has(wordCommentKey(p.n, t.id)))}));
+}
 
 // Word comments are read only to attach them to a submission; the pane never posts or changes them.
 async function readWordComments(context, scope) {
@@ -196,9 +205,10 @@ async function captureWordSelection(context) {
 
 const changeTypes = {Added: "新增", Deleted: "删除"};
 
-function showWordPreview(paragraphs) {
+function showWordPreview(paragraphs, draft) {
   clearWordPreview();
   wordPreview = {paragraphs, binding};
+  if (draft) byId("word-message").value = draft.message;
   const container = byId("word-selection");
   for (const p of paragraphs) {
     container.append(paragraph("第 " + (p.n + 1) + " 段 · 原文「" + p.original + "」 · 改后「" + p.current + "」"));
@@ -210,8 +220,8 @@ function showWordPreview(paragraphs) {
       const label = document.createElement("label");
       const input = document.createElement("input");
       input.type = "checkbox";
-      input.dataset.thread = thread.id;
-      input.dataset.paragraph = String(p.n);
+      input.value = wordCommentKey(p.n, thread.id);
+      input.checked = Boolean(draft?.attached.has(input.value));
       const history = [thread, ...thread.replies].map(c => c.authorName + "：" + c.content).join(" / ");
       label.append(input, document.createTextNode(" 附上 Word 批注（" + (thread.resolved ? "已解决" : "未解决") + "）「" +
         thread.range.text + "」 " + history));
@@ -226,7 +236,9 @@ byId("word-preview").addEventListener("click", () => run(async () => {
   await refreshConnection();
   const paragraphs = await Word.run(captureWordSelection);
   await checkDocument();
-  showWordPreview(paragraphs);
+  const draft = !wordPreview && retryWordDraft;
+  const key = draft && await wordSubmissionKey(withAttachedWordComments(paragraphs, draft.attached), draft.message);
+  showWordPreview(paragraphs, draft && key === draft.key ? draft : null);
   const comments = paragraphs.some(p => p.threads.length);
   message("请核对选中文字" + (comments ? "，勾选要附上的 Word 批注" : "") + "，再按「交给 Agent」。");
 }, "submit"));
@@ -234,22 +246,25 @@ byId("word-preview").addEventListener("click", () => run(async () => {
 byId("word-submit").addEventListener("click", () => run(async () => {
   if (!wordPreview || wordPreview.binding !== binding) throw new Error("请重新预览当前选区。");
   const checked = Array.from(byId("word-selection").querySelectorAll("input")).filter(input => input.checked);
-  const paragraphs = wordPreview.paragraphs.map(p => ({...p, threads: p.threads.filter(
-    t => checked.some(el => el.dataset.thread === t.id && el.dataset.paragraph === String(p.n)))}));
+  const attached = new Set(checked.map(input => input.value));
+  const paragraphs = withAttachedWordComments(wordPreview.paragraphs, attached);
   const note = byId("word-message").value;
   await checkDocument();
-  const key = await documentKey(JSON.stringify([binding.reviewId, binding.key, binding.receiver.bindingId, paragraphs, note]));
+  const key = await wordSubmissionKey(paragraphs, note);
   const submitId = unconfirmedWordKeys.get(key) || crypto.randomUUID();
   unconfirmedWordKeys.set(key, submitId);
+  retryWordDraft = {key, message: note, attached};
   let result;
   try { result = await wordApi("submit", {submitId, paragraphs, message: note}); }
   catch (error) {
     if (error.code !== "word-batch-recalled") throw error;
     unconfirmedWordKeys.delete(key);
+    retryWordDraft = null;
     clearWordPreview();
     return message(recalledWordNotice);
   }
   unconfirmedWordKeys.delete(key);
+  retryWordDraft = null;
   clearWordPreview();
   byId("word-message").value = "";
   // The receipt is visible even if the follow-up acknowledgement or refresh loses its connection.
@@ -279,25 +294,29 @@ async function recallWordBatch(batch) {
   const receipt = await wordApi("recall", {batch});
   const recalled = new Set(receipt.recalledSubmitIds);
   for (const [key, id] of unconfirmedWordKeys) {
-    if (recalled.has(id)) unconfirmedWordKeys.delete(key);
+    if (recalled.has(id)) {
+      unconfirmedWordKeys.delete(key);
+      if (retryWordDraft?.key === key) retryWordDraft = null;
+    }
   }
   clearWordPreview();
   await refreshConnection();
-  message("已收回第 " + batch + " 批。");
+  message("已收回第 " + batch + " 批。", "batches");
 }
 
 function addWordSuggestionControls(entry, item, key) {
   entry.append(actionButton("在 Word 定位", async () => {
     try { await window.aeWordRevisions.locate(item); }
     catch (error) {
-      binding.relocatable = binding.relocatable || new Set();
-      binding.relocatable.add(item.id);
-      displaySuggestions(binding.items);
-      throw new Error("需重新定位 · " + item.id + "。" + error.message);
+      if (binding && error.code === "word-relocation-required") {
+        binding.relocatable.add(item.id);
+        displaySuggestions(binding.items);
+      }
+      throw error;
     }
     message("已定位到建议引用处。");
   }, key));
-  if (item.status === "needs-relocation" || binding.relocatable?.has(item.id)) {
+  if (!item.writeRestriction && (item.status === "needs-relocation" || binding.relocatable.has(item.id))) {
     entry.append(actionButton("用当前选区重新定位", async () => {
       await window.aeWordRevisions.relocate(item);
       message("已核对新选区。勾选后按「写入所选」才会修改文字。");

@@ -185,7 +185,7 @@ class Binding:
             "browserUrl": f"http://127.0.0.1:{self.port}/",
         }
 
-    def suggestions(self):
+    def suggestions(self, *, word_batches=None):
         result = []
         for note in notes_store.load(self.review)["notes"]:
             needs_selection = False
@@ -210,7 +210,7 @@ class Binding:
                 # Word reports offsets in UTF-16 code units, while locate_edit returns code points.
                 item["sourceOffset"] = len(p.text[:start].encode("utf-16-le")) // 2
             result.append(item)
-        return result + word_context.suggestions(self)
+        return result + word_context.suggestions(self, word_batches)
 
 
 def index_page():

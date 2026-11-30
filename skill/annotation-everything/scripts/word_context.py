@@ -24,9 +24,8 @@ REQUEST_FIELDS = {
 }
 MAX_BYTES = 256 * 1024
 SELECTION_PREVIEW = 80
-DEFAULT_MESSAGE = "请根据所选 Word 原文、改后文字及附上的 Word 批注返回建议。保留需核对的修订。"
-# Earlier batches stored this default; cards show both as "no message".
-LEGACY_DEFAULT_MESSAGES = ("请根据所选 Word 原文、改后文字及讨论返回建议。保留需核对的修订。",)
+# Keep the default stable so a retry can recover a batch created by an older pane.
+DEFAULT_MESSAGE = "请根据所选 Word 原文、改后文字及讨论返回建议。保留需核对的修订。"
 
 
 class ContextError(ValueError):
@@ -219,11 +218,13 @@ def _unique_offset(text, quote):
     return start if quote and start >= 0 and start == text.rfind(quote) else None
 
 
-def suggestions(binding):
+def suggestions(binding, batches=None):
     # paragraph_locations exposes paraId only if it is unique in the entire saved document.
     by_id = {loc["paraId"]: n for n, loc in binding.locations.items() if "paraId" in loc}
     result = []
-    for batch in store.handoff_load(binding.review)["items"]:
+    if batches is None:
+        batches = store.handoff_load(binding.review)["items"]
+    for batch in batches:
         document_key = batch.get("wordSubmission", {}).get("documentKey")
         for item in batch.get("wordSuggestions", []):
             if item["status"] == "withdrawn":
@@ -277,7 +278,7 @@ def batch_cards(items, document_key):
                 "seq": batch["seq"],
                 "at": batch.get("at", ""),
                 "status": batch["status"],
-                "userMessage": "" if message in (DEFAULT_MESSAGE, *LEGACY_DEFAULT_MESSAGES) else message,
+                "userMessage": "" if message == DEFAULT_MESSAGE else message,
                 "summary": batch.get("summary", ""),
                 "returned": "wordReceipt" in batch,
                 "suggestionCount": len(batch.get("wordSuggestions", [])),
@@ -318,7 +319,7 @@ def handle(binding, path, body):
     items = store.handoff_load(binding.review)["items"]
     return {
         **receipt,
-        "suggestions": binding.suggestions(),
+        "suggestions": binding.suggestions(word_batches=items),
         "revisionOperations": word_revisions.operations(binding),
         "batches": batch_cards(items, binding.canonical_document_key),
         "browserBatches": sum("wordSubmission" not in b and b["status"] != "void" for b in items),
@@ -349,7 +350,7 @@ def main(argv=None):
         result = {"batch": args.batch, "suggestions": [e["id"] for e in entries]}
         if summary := parse_receipt(receipt)[0]:
             result["summary"] = summary
-        print(json.dumps(result, ensure_ascii=False))
+        print(json.dumps(result))
         return 0
     except (ValueError, OSError, TypeError, KeyError, RecursionError) as exc:
         print(str(exc), file=sys.stderr)
