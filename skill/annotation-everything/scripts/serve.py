@@ -3277,6 +3277,18 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _unattended_command(review_dir: Path) -> str:
+    """有提交没人接时提示的命令：等待型绑定由绑定会话运行带绑定身份的 ensure-wait（参数与启动报告相同），其余仍是 wait。"""
+    try:
+        binding = wakeup.load_binding(review_dir)
+    except (OSError, ValueError, KeyError):
+        binding = None
+    if binding and binding.get("adapter") == "wait":
+        return _ensure_wait_cli(review_dir, binding)
+    notes_py = str(Path(__file__).resolve().with_name("notes.py"))
+    return f"{fsutil.python_cli()} {fsutil.join_cli([notes_py, 'wait', str(review_dir)])}"
+
+
 def _state_label(r: dict[str, Any]) -> str:
     """状态的人读文案；判定值本身不随语言变。"""
     if r["state_id"] == "missing":
@@ -3343,9 +3355,7 @@ def list_reviews(under: Path | None, as_json: bool, locale: str | None = None) -
         print(T("serve.msg.reviewLine", port=r["port"] or T("serve.msg.noPort"), state=state, sub=sub, who=who))
         print(T("serve.msg.reviewDir", dir=r["dir"]))
         if r["unattended"]:
-            notes_py = fsutil.quote_cli(str(Path(__file__).resolve().with_name("notes.py")))
-            review_arg = fsutil.quote_cli(str(r["dir"]))
-            print(T("serve.msg.unattended", command=f"{fsutil.python_cli()} {notes_py} wait {review_arg}"))
+            print(T("serve.msg.unattended", command=_unattended_command(Path(r["dir"]))))
         print()
     stale = [r for r in rows if r["state_id"] in ("missing", "mismatch")]
     if stale:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -432,6 +432,14 @@ class ListenerTests(unittest.TestCase):
         )
         self.assertEqual(review_overview.wait_command(rid, hook=False, receiver=None), "notes.py wait 22222222")
         self.assertIsNone(review_overview.wait_command(rid, hook=True, receiver={"adapter": "wait"}))
+
+    def test_list_offers_the_bound_sessions_ensure_wait(self):
+        ledger.register("2" * 16, self.review)
+        store.handoff_submit(self.review, "synthetic unattended")
+        with redirect_stdout(io.StringIO()) as out:
+            serve.list_reviews(self.review.parent, False)
+        hint = next(line for line in out.getvalue().splitlines() if "notes.py" in line)
+        self.assertTrue(hint.endswith(self.printed_command()), hint)  # the same command as the start report
 
     # ---------- work reaches the bound session ----------
     def test_backlog_is_received_by_the_foreground_listener(self):
