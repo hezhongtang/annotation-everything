@@ -39,3 +39,15 @@ After creating or changing a binding, restart this review service, refresh the p
 - **Unknown receiver / binding error / service disconnected**: the current receiver cannot be confirmed. Upgrade, check the binding or restore the service as indicated; do not guess another harness.
 
 After the user explicitly chooses a new receiver, add `--replace` to its `bind` command. To switch to Codex desktop, use its event binding procedure for the target chat. Use `wakeup.py unbind REVIEW_DIR` to unbind. Finish and `done` any claimed drafting or reviewing batches first; transfer and unbinding are refused while they are active. Unclaimed batches remain available. Old waiters exit after detecting the binding change and never take it back automatically. Finally restart this review service and refresh the page.
+
+## Listener restore
+
+When the review service is started or continued, `serve.py` checks whether the bound session has a live `notes.py wait`. You can also run `notes.py ensure-wait REVIEW_DIR` in the bound session. There is one proof of life: a wait mark whose bindingId, harness and session id match the binding, whose `expiresAt` has not passed, and whose process is still running. A pid file, a successful launch or an online service does not count. States are alive, stale (mark expired but process present), exited (process gone; the mark is cleaned up) and missing.
+
+- A missing, stale or exited listener is restored; an alive one is never duplicated.
+- A stopped review is not restored. Only an explicit start or continue resumes it.
+- An unbound or invalid binding, or a caller identity that differs from the binding, is not taken over and only reports the reason. Codex desktop event receivers need no waiter.
+- Claimed or in-progress batches and analysis rounds are not preempted, and nothing is restored while they run.
+- By default `ensure-wait` makes the current process the listener (it runs `wait` in the foreground and prints the claimed work to the calling session; run it as a background task in a host that supports background notification to get the wake-up). `--detach` restores a detached process whose output goes to a private log in the review directory, so the host is not notified. With a backlog it returns `backlog-pending` instead of swallowing the batch. `restored` is reported only after a fresh valid mark appears; otherwise the result is `launch-unverified`.
+- Exit codes: 0 alive or restored, 2 unbound or mismatched, 4 stopped, 5 in progress, 6 launch unverified or unsupported, 7 backlog pending.
+- Takeover through a real host's background notification depends on the host and has not been verified in the sandbox.

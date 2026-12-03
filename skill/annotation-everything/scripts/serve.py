@@ -73,6 +73,7 @@ import review_stop  # noqa: E402
 import video_review  # noqa: E402
 import video_source  # noqa: E402
 import wakeup  # noqa: E402
+import listener  # noqa: E402
 
 APP = "annotation-everything"
 VERSION = "0.12.1"
@@ -2998,12 +2999,15 @@ def _serve_locked(
         if rid and not resume_running_review(review_dir, rid, running_port, found):
             print(T("serve.err.resumeFailed"), file=sys.stderr)
             return 6
+        _restore_listener(review_dir)
         if claim and f":{claim}/" not in running_url:
             print(T("serve.port.claimButRunning", port=claim), file=sys.stderr)
         print(T("serve.serve.running", url=running_url) + (T("serve.serve.runningHookNote") if on_handoff else ""))
         if open_browser:
             webbrowser.open(running_url)
         return 0
+    if rid:
+        _restore_listener(review_dir)
     server.log("info", f"启动 {APP} {VERSION}：{url} 托管 {review_dir}（pid {os.getpid()}）")
     print(
         T("serve.serve.ready", url=url, path=review_dir / store.NOTES_FILE)
@@ -3109,6 +3113,7 @@ def status(review_dir: Path, locale: str | None = None) -> int:
         else T("serve.status.portForeign")
     )
     out["agent_waiting"] = read_wait(review_dir)
+    out["listener"] = listener.public_status(review_dir)
     out["agentDelivery"] = wakeup.public_status(review_dir)
     log = review_dir / LOG_FILE
     if log.exists():
@@ -3127,6 +3132,19 @@ def status(review_dir: Path, locale: str | None = None) -> int:
 
 
 # ---------- 审阅台账：list / forget ----------
+def _restore_listener(review_dir: Path) -> None:
+    """启动或续接审阅时，为绑定会话补回缺失的 wait 监听；绑定不符、已停止、处理中都不接管。"""
+    try:
+        result = listener.ensure(review_dir)
+    except Exception as exc:  # 监听恢复失败不能拖垮服务启动
+        result = {"state": "unsupported", "reason": type(exc).__name__}
+    if result["state"] not in ("unbound", "event-adapter", "alive"):
+        print(
+            json.dumps({"listener": result["state"], "reason": result.get("reason")}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+
+
 def read_wait(review_dir: Path) -> list[str]:
     """正在 notes.py wait 这份审阅的代理所等的阶段（draft / review / any）；标记过期（进程已退出）的不算。"""
     stages: list[str] = []

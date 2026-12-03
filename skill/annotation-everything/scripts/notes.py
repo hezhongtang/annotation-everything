@@ -50,6 +50,7 @@ import review_stop  # noqa: E402
 import video_review  # noqa: E402
 import video_source  # noqa: E402
 import wakeup  # noqa: E402
+import listener  # noqa: E402
 import analysis_store  # noqa: E402
 from build_viewer import (
     BuildError,
@@ -254,6 +255,7 @@ ACTION_KEY = {
 STAGE_KEY = {"draft": "cli.batch.stageName.draft", "review": "cli.batch.stageName.review"}
 # 人读命令遵循同一语言优先级；claim 的原始 JSON 与技能设置另有归属。
 LOCALIZED_CMDS = (
+    "ensure-wait",
     "show",
     "wait",
     "batches",
@@ -1336,6 +1338,10 @@ def _main_locked(argv: list[str] | None = None) -> int:
     w.add_argument("--by", default=default_agent(), help=t("cli.notes.help.wait.by"))
     w.add_argument("--stage", choices=("any", "draft", "review"), default="any", help=t("cli.notes.help.wait.stage"))
     w.add_argument("--events", choices=("analysis",), default=None, help=t("cli.notes.help.wait.events"))
+    ew = sub.add_parser("ensure-wait", help=t("cli.notes.help.command.ensureWait"))
+    ew.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
+    ew.add_argument("--detach", action="store_true", help=t("cli.notes.help.ensureWait.detach"))
+    ew.add_argument("--timeout", type=float, default=5.0, help=t("cli.notes.help.ensureWait.timeout"))
     sk = sub.add_parser("skills", help=t("cli.notes.help.command.skills"))
     sk.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
     sk.add_argument(
@@ -1468,6 +1474,7 @@ def _main_locked(argv: list[str] | None = None) -> int:
     for name, parser in sub.choices.items():
         if name in (
             "wait",
+            "ensure-wait",
             "claim",
             "resolve",
             "reopen",
@@ -1715,6 +1722,26 @@ def _main_locked(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(body)
         return 0
+    if a.cmd == "ensure-wait":
+        result = listener.ensure(d, a.harness, a.session, spawn=a.detach, timeout=a.timeout)
+        code = listener.EXIT_CODES.get(result["state"])
+        if code is None and not a.detach:  # restorable: this process becomes the listener
+            print(json.dumps({**result, "state": "restoring"}, ensure_ascii=False), file=sys.stderr)
+            identity = wakeup.binding_identity(wakeup.load_binding(d))
+            return wait(
+                d,
+                0,
+                1.0,
+                claim=True,
+                by=default_agent(),
+                lang=lang,
+                harness=identity["harness"],
+                session=identity["sessionId"],
+                manifest=manifest,
+                events="analysis",
+            )
+        print(json.dumps(result, ensure_ascii=False))
+        return code if code is not None else 6
     if a.cmd == "wait":
         return wait(
             d,
