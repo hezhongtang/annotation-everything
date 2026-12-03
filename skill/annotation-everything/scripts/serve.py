@@ -73,6 +73,7 @@ import review_stop  # noqa: E402
 import video_review  # noqa: E402
 import video_source  # noqa: E402
 import wakeup  # noqa: E402
+import listener  # noqa: E402
 
 APP = "annotation-everything"
 VERSION = "0.12.1"
@@ -289,7 +290,7 @@ class _RequestReads:
         return self._once("skills", lambda: store.skills_doc(self.server.review_dir))
 
     def waiting(self) -> Any:
-        """有没有这个绑定正在等的代理（读等待标记）；还没到读它那一步时返回 None。
+        """这个绑定的监听状态（wakeup.waiting_state：监听锁与等待标记）；还没到读它那一步时返回 None。
 
         None 的语义是「调用方确认还没到读等待标记那一步」：没有绑定（或读取失败）、有批次在
         处理中、codex-desktop 三种情况都在读标记之前返回。当前这样是安全的——receiver_status
@@ -2998,12 +2999,15 @@ def _serve_locked(
         if rid and not resume_running_review(review_dir, rid, running_port, found):
             print(T("serve.err.resumeFailed"), file=sys.stderr)
             return 6
+        _report_listener(review_dir)
         if claim and f":{claim}/" not in running_url:
             print(T("serve.port.claimButRunning", port=claim), file=sys.stderr)
         print(T("serve.serve.running", url=running_url) + (T("serve.serve.runningHookNote") if on_handoff else ""))
         if open_browser:
             webbrowser.open(running_url)
         return 0
+    if rid:
+        _report_listener(review_dir)
     server.log("info", f"启动 {APP} {VERSION}：{url} 托管 {review_dir}（pid {os.getpid()}）")
     print(
         T("serve.serve.ready", url=url, path=review_dir / store.NOTES_FILE)
@@ -3109,6 +3113,7 @@ def status(review_dir: Path, locale: str | None = None) -> int:
         else T("serve.status.portForeign")
     )
     out["agent_waiting"] = read_wait(review_dir)
+    out["listener"] = listener.public_status(review_dir)
     out["agentDelivery"] = wakeup.public_status(review_dir)
     log = review_dir / LOG_FILE
     if log.exists():
@@ -3124,6 +3129,51 @@ def status(review_dir: Path, locale: str | None = None) -> int:
         }
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return code
+
+
+# 启动或续接时的监听报告：状态 -> 提示消息
+LISTENER_NOTICE = {
+    "missing": "serve.listener.missing",
+    "exited": "serve.listener.exited",
+    "stale": "serve.listener.stale",
+    "unresponsive": "serve.listener.unresponsive",
+    "in-progress": "serve.listener.inProgress",
+}
+
+
+def _report_listener(review_dir: Path) -> None:
+    """启动或续接审阅时只报告绑定会话的监听状态，不在服务端拉起 wait。
+
+    服务进程拉起的 wait 唤不醒会话，还会把之后的提交认领进无人读取的输出；按技能流程，绑定会话的 Agent
+    在每次开始或继续服务后自己运行 `notes.py ensure-wait` 成为监听者。这里的报告给看得到 stderr 的人：
+    检查按绑定自身分类，不依赖服务进程的环境变量；提示的命令带上绑定的 harness 与会话标识，照原样即可
+    运行；有待接收的批次或分析轮次时一并说明。只读检查，不清理、不领取。
+    """
+    try:
+        result = listener.inspect(review_dir, check_caller=False)
+        if result.get("adapter") != "wait":
+            return
+        binding = wakeup.load_binding(review_dir)
+        command = _ensure_wait_cli(review_dir, binding)
+        # 只等批次或只等某一阶段的等待在跑：它接收一部分提交，分析轮次或另一阶段没人领
+        limited = result["state"] in listener.RESTORABLE and bool(result["limited"])
+    except Exception as exc:  # 监听检查失败不能拖垮服务启动，但要说明无法确认
+        print(T("serve.listener.checkFailed", reason=type(exc).__name__), file=sys.stderr)
+        return
+    key = "serve.listener.limited" if limited else LISTENER_NOTICE.get(result["state"])
+    if key:
+        pids = result["limited"] if limited else result["pids"]
+        print(T(key, command=command, pids=", ".join(str(p) for p in pids)), file=sys.stderr)
+        if result["batch"] == "pending" and result["state"] in listener.RESTORABLE:
+            print(T("serve.listener.backlog"), file=sys.stderr)
+    if result["limited"] and not limited:  # 监听进程之外，这些等待仍会抢先领取批次
+        print(T("serve.listener.limitedAlongside", pids=", ".join(str(p) for p in result["limited"])), file=sys.stderr)
+
+
+def _ensure_wait_cli(review_dir: Path, binding: dict[str, Any]) -> str:
+    """绑定会话照原样运行的 ensure-wait 命令。解释器写成 python3 / python：带空格的解释器路径要加引号，
+    放在行首时 PowerShell 会把它当成表达式，不能直接运行。"""
+    return f"{fsutil.python_cli()} {fsutil.join_cli(listener.ensure_command(review_dir, binding)[1:])}"
 
 
 # ---------- 审阅台账：list / forget ----------
@@ -3227,6 +3277,18 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _unattended_command(review_dir: Path) -> str:
+    """有提交没人接时提示的命令：等待型绑定由绑定会话运行带绑定身份的 ensure-wait（参数与启动报告相同），其余仍是 wait。"""
+    try:
+        binding = wakeup.load_binding(review_dir)
+    except (OSError, ValueError, KeyError):
+        binding = None
+    if binding and binding.get("adapter") == "wait":
+        return _ensure_wait_cli(review_dir, binding)
+    notes_py = str(Path(__file__).resolve().with_name("notes.py"))
+    return f"{fsutil.python_cli()} {fsutil.join_cli([notes_py, 'wait', str(review_dir)])}"
+
+
 def _state_label(r: dict[str, Any]) -> str:
     """状态的人读文案；判定值本身不随语言变。"""
     if r["state_id"] == "missing":
@@ -3293,9 +3355,7 @@ def list_reviews(under: Path | None, as_json: bool, locale: str | None = None) -
         print(T("serve.msg.reviewLine", port=r["port"] or T("serve.msg.noPort"), state=state, sub=sub, who=who))
         print(T("serve.msg.reviewDir", dir=r["dir"]))
         if r["unattended"]:
-            notes_py = fsutil.quote_cli(str(Path(__file__).resolve().with_name("notes.py")))
-            review_arg = fsutil.quote_cli(str(r["dir"]))
-            print(T("serve.msg.unattended", command=f"{fsutil.python_cli()} {notes_py} wait {review_arg}"))
+            print(T("serve.msg.unattended", command=_unattended_command(Path(r["dir"]))))
         print()
     stale = [r for r in rows if r["state_id"] in ("missing", "mismatch")]
     if stale:
