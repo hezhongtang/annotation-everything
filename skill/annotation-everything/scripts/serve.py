@@ -3131,33 +3131,38 @@ def status(review_dir: Path, locale: str | None = None) -> int:
     return code
 
 
-# ---------- 审阅台账：list / forget ----------
-def _restore_listener(review_dir: Path) -> None:
-    """启动或续接审阅时只报告绑定会话的监听状态，不在服务端后台拉起 wait。
+# 启动或续接时的监听报告：状态 -> 提示消息
+LISTENER_NOTICE = {
+    "missing": "serve.listener.missing",
+    "exited": "serve.listener.exited",
+    "stale": "serve.listener.stale",
+    "unresponsive": "serve.listener.unresponsive",
+}
 
-    后台 wait 会认领之后的提交并把批次写进无人读取的日志，所以恢复要由绑定会话自己执行
-    `notes.py ensure-wait`（前台）。这里用绑定自身的身份检查，不依赖服务进程的环境变量。
+
+def _restore_listener(review_dir: Path) -> None:
+    """启动或续接审阅时只报告绑定会话的监听状态，不在服务端拉起 wait。
+
+    服务进程拉起的 wait 唤不醒会话，还会把之后的提交认领进无人读取的输出，所以由绑定会话自己运行
+    提示里的 `notes.py ensure-wait` 成为监听者。检查用绑定自身的身份，不依赖服务进程的环境变量；
+    提示的命令带上绑定的 harness 与会话标识，照原样即可运行。只读检查，不清理、不领取。
     """
     try:
         binding = wakeup.load_binding(review_dir)
-        identity = wakeup.binding_identity(binding) if binding else {}
-        result = listener.ensure(review_dir, identity.get("harness"), identity.get("sessionId"), spawn=False)
-    except Exception as exc:  # 监听检查失败不能拖垮服务启动
-        result = {"state": "unsupported", "reason": type(exc).__name__}
-    if result["state"] in listener.RESTORABLE or result["state"] in ("unsupported", "backlog-pending"):
-        print(
-            json.dumps(
-                {
-                    "listener": result["state"],
-                    "reason": result.get("reason"),
-                    "action": f"{fsutil.join_cli([sys.executable, str(Path(listener.SCRIPT)), 'ensure-wait', str(review_dir)])}",
-                },
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-        )
+        if not binding or binding["adapter"] != "wait":
+            return
+        identity = wakeup.binding_identity(binding)
+        result = listener.inspect(review_dir, identity["harness"], identity["sessionId"])
+        command = fsutil.join_cli(listener.ensure_command(review_dir, binding))
+    except Exception as exc:  # 监听检查失败不能拖垮服务启动，但要说明无法确认
+        print(T("serve.listener.checkFailed", reason=type(exc).__name__), file=sys.stderr)
+        return
+    key = LISTENER_NOTICE.get(result["state"])
+    if key:
+        print(T(key, command=command, pids=", ".join(str(p) for p in result["pids"])), file=sys.stderr)
 
 
+# ---------- 审阅台账：list / forget ----------
 def read_wait(review_dir: Path) -> list[str]:
     """正在 notes.py wait 这份审阅的代理所等的阶段（draft / review / any）；标记过期（进程已退出）的不算。"""
     stages: list[str] = []

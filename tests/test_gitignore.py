@@ -30,6 +30,7 @@ MUST_IGNORE = (
     "work/review/.annotation-stop.json",
     "work/review/.annotation-stop.lock",
     "work/review/.annotation-stop-abc123.tmp",
+    "work/review/.annotation-listener.0123456789abcdef0123456789abcdef.lock",
     "work/report-record.json",
     ".env.local",
     "deploy.p8",

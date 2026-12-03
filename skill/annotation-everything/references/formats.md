@@ -441,6 +441,7 @@ JSON 与 Markdown 导出都不包含分析事件、问答、问题树或轮次�
 | `.annotation-server.json` | 服务 | 运行中的 pid、端口、地址、是否配了钩子；停止时删除 |
 | `.annotation-stop.json` | `serve.py stop` / 服务 | 审阅级停止标识、`stopping` / `stopped` / `incomplete` 状态与各组件确认；私有原子写入，显式启动才解除停止，不写入台账 |
 | `.annotation-wait.<pid>.json` | notes.py wait | 有代理在等这份审阅（pid、阶段 draft / review / any），每个 `wait` 进程一个；结束（含 Ctrl+C、SIGTERM）时删除，进程已退出的视为没有 |
+| `.annotation-listener.<绑定>.lock` | notes.py wait / ensure-wait | 绑定会话的监听锁（空文件）：认领型等待运行期间持有，进程退出即由系统释放，`ensure-wait` 据此判断监听是否存活；文件本身保留 |
 | `.notes.lock` | 服务 / notes.py | 文件锁 |
 
 这些文件都可能含被审阅材料的内容，跟材料一样对待：不进 git、不外发。工具新建的文件权限为 0600。

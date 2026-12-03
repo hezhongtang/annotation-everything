@@ -42,12 +42,25 @@ After the user explicitly chooses a new receiver, add `--replace` to its `bind` 
 
 ## Listener restore
 
-When the review service is started or continued, `serve.py` only reports whether the bound session has a live `notes.py wait` (using the binding's own identity, not the server's environment) and never spawns a listener, because a detached one would claim later submissions into a log nobody reads. Restore it by running `notes.py ensure-wait REVIEW_DIR` in the bound session. There is one proof of life: a wait mark whose bindingId, harness and session id match the binding, whose `expiresAt` has not passed, and whose process is still running. A pid file, a successful launch or an online service does not count. States are alive, stale (mark expired but process present), exited (process gone; the mark is cleaned up) and missing.
+When the review service is started or continued, `serve.py` only reports on stderr whether the bound session has a live waiter (using the binding's own identity, not the server's environment). It never starts `wait` itself: a waiter started by the service cannot wake the session and would claim later submissions into output nobody reads. The report includes a ready-to-run command; run it in the bound session:
 
-- A missing, stale or exited listener is restored; an alive one is never duplicated.
-- A stopped review is not restored. Only an explicit start or continue resumes it.
+```bash
+python3 "$S/notes.py" ensure-wait REVIEW_DIR --harness "<HARNESS>" --session CURRENT_SESSION_ID
+```
+
+`ensure-wait` returns at once when a live waiter exists. Otherwise the current process takes over as the claiming `wait` with `--events analysis` and prints the claimed batch or analysis round to the calling session. Run it as a background task in a host that supports background notification to get the wake-up; without that support, use a persistent terminal, `claim` or a bounded `wait` as described above.
+
+Proof of life: the bound session's claiming `wait` holds this binding's listener lock (`.annotation-listener.<binding>.lock` in the review directory) for its whole run. The OS releases it when the process exits, even when it is killed, and a reused pid cannot hold it. A wait mark whose bindingId, harness and session id match the binding, whose `expiresAt` has not passed and whose process is running also counts. A pid file, a successful launch or an online service does not.
+
+- **Alive**: a fresh mark, or the listener lock is held and no expired mark is left (starting up). Never duplicated.
+- **Unresponsive**: the listener lock is still held but the mark has expired (the process may be suspended). It is not replaced, to avoid a duplicate waiter; the pid is reported. Check and end that process, then run `ensure-wait`.
+- **Stale**: the mark has expired and its pid is in use, but no process holds the listener lock (for example a reused pid). Taken over.
+- **Exited**: only marks of exited processes remain; `ensure-wait` removes them. Taken over.
+- **Missing**: no mark. Taken over.
+- A stopped review is not taken over. Only an explicit start or continue resumes it.
 - An unbound or invalid binding, or a caller identity that differs from the binding, is not taken over and only reports the reason. Codex desktop event receivers need no waiter.
-- Claimed or in-progress batches and analysis rounds are not preempted, and nothing is restored while they run.
-- By default `ensure-wait` makes the current process the listener (it runs `wait` in the foreground and prints the claimed work to the calling session; run it as a background task in a host that supports background notification to get the wake-up). `--detach` restores a detached process whose output goes to a private log in the review directory, so the host is not notified. With a backlog it returns `backlog-pending` instead of swallowing the batch. `restored` is reported only after a fresh valid mark appears; otherwise the result is `launch-unverified`.
-- Exit codes: 0 alive or restored, 2 unbound or mismatched, 4 stopped, 5 in progress, 6 launch unverified or unsupported, 7 backlog pending.
+- Claimed or in-progress batches and analysis rounds are not preempted, and nothing is taken over while they run.
+- When several `ensure-wait` commands run at once, only one becomes the waiter; the others report alive and return.
+- Without a takeover it prints one JSON result. Exit codes: 0 alive or event delivery, 2 unbound, invalid or mismatched binding, 4 stopped, 5 in progress, 6 unresponsive. After a takeover the exit codes are those of `wait`.
+- A review service started from the overview home does not show this stderr report; use the receiver state on the page.
 - Takeover through a real host's background notification depends on the host and has not been verified in the sandbox.

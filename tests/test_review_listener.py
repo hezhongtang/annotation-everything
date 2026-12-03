@@ -1,7 +1,9 @@
-"""Bound-session listener restore through real `notes.py wait` processes; synthetic reviews only."""
+"""Bound-session listener restore through real `notes.py` processes; synthetic reviews only."""
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -18,10 +20,14 @@ SCRIPTS = ROOT / "skill/annotation-everything/scripts"
 sys.path.insert(0, str(SCRIPTS))
 os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")  # 测试不碰用户真实的审阅台账
 
+import analysis_store  # noqa: E402
+import fsutil  # noqa: E402
 import ledger  # noqa: E402
 import listener  # noqa: E402
+import notes as notes_cli  # noqa: E402
 import notes_store as store  # noqa: E402
 import review_stop  # noqa: E402
+import serve  # noqa: E402
 import wakeup  # noqa: E402
 
 sys.path.insert(0, str(ROOT))
@@ -31,6 +37,8 @@ host_isolation.require_for_module(__name__)
 
 HARNESS, SESSION = "Claude Code", "session-a"
 _POSIX = os.name != "nt"
+# 子进程只从参数拿身份：清掉可能来自宿主的接收方环境变量
+CLEAN_ENV = {k: v for k, v in os.environ.items() if k not in ("AE_HARNESS", "AE_SESSION_ID", "CODEX_THREAD_ID")}
 
 
 class ListenerTests(unittest.TestCase):
@@ -43,15 +51,43 @@ class ListenerTests(unittest.TestCase):
         self.procs = []
         self.addCleanup(self.reap)
         self.binding = wakeup.bind_wait(self.review, HARNESS, SESSION)
+        review_stop.start(self.review)
 
     def reap(self):
-        for pid in self.live_pids(any_mark=True):
-            with_kill(pid)
         for proc in self.procs:
-            with_wait(proc)
+            if proc.poll() is None:
+                with_kill(proc.pid)
+            try:
+                proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, ValueError):
+                pass
 
-    def ensure(self, **kwargs):
-        return listener.ensure(self.review, HARNESS, SESSION, **kwargs)
+    # ---------- helpers ----------
+    def argv(self, harness=HARNESS, session=SESSION):
+        return [sys.executable, str(SCRIPTS / "notes.py"), "ensure-wait", str(self.review)] + (
+            ["--harness", harness, "--session", session] if harness else []
+        )
+
+    def cli(self, **kwargs):
+        run = subprocess.run(self.argv(**kwargs), capture_output=True, text=True, env=CLEAN_ENV, timeout=30)
+        return run.returncode, (json.loads(run.stdout) if run.stdout.strip().startswith("{") else run.stdout)
+
+    def spawn(self, argv=None):
+        proc = subprocess.Popen(
+            argv or self.argv(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=CLEAN_ENV
+        )
+        self.procs.append(proc)
+        return proc
+
+    def start_listener(self, argv=None):
+        """A foreground `ensure-wait` that became the listener: its own fresh mark is up."""
+        proc = self.spawn(argv)
+        deadline = time.monotonic() + 15
+        while proc.pid not in self.live_pids() and time.monotonic() < deadline:
+            self.assertIsNone(proc.poll(), "ensure-wait exited instead of becoming the listener")
+            time.sleep(0.05)
+        self.assertIn(proc.pid, self.live_pids())
+        return proc
 
     def marks(self):
         out = []
@@ -59,222 +95,210 @@ class ListenerTests(unittest.TestCase):
             out.append(json.loads(path.read_text(encoding="utf-8")))
         return out
 
-    def live_pids(self, any_mark=False):
-        return [m["pid"] for m in self.marks() if ledger.pid_alive(m["pid"])]
+    def live_pids(self):
+        return [m["pid"] for m in self.marks() if isinstance(m, dict) and ledger.pid_alive(m["pid"])]
 
-    def settle(self, pid):
-        deadline = time.monotonic() + 5
-        while ledger.pid_alive(pid) and time.monotonic() < deadline:
-            try:
-                os.waitpid(pid, os.WNOHANG)  # reap a killed child so it stops looking alive
-            except ChildProcessError:
-                pass
-            time.sleep(0.02)
+    def state(self):
+        return listener.listener_state(self.review, self.binding)[0]
 
-    def restore(self):
-        result = self.ensure()
-        self.assertEqual(result["state"], "restored", result)
-        return result
+    def fake_mark(self, pid, **fields):
+        mark = {
+            "version": 1,
+            "pid": pid,
+            **wakeup.binding_identity(self.binding),
+            "bindingId": self.binding["bindingId"],
+        }
+        path = ledger.wait_file(self.review, pid)
+        path.write_text(json.dumps({**mark, **fields}), encoding="utf-8")
+        return path
 
+    def server_notice(self):
+        err = io.StringIO()
+        with patch.dict(os.environ, {"AE_HARNESS": "Other", "AE_SESSION_ID": "elsewhere"}), redirect_stderr(err):
+            serve._restore_listener(self.review)
+        return err.getvalue()
+
+    # ---------- liveness states ----------
+    def test_states_are_distinct(self):
+        self.assertEqual(self.state(), "missing")
+        mark = self.fake_mark(os.getpid(), expiresAt=time.time() + 60)
+        self.assertEqual(self.state(), "alive")
+        self.fake_mark(os.getpid(), expiresAt=time.time() - 1)
+        self.assertEqual(self.state(), "stale")  # pid in use, but no listener holds the lock: e.g. a reused pid
+        self.fake_mark(os.getpid())  # no expiry: never alive
+        self.assertEqual(self.state(), "stale")
+        self.fake_mark(os.getpid(), bindingId="x", expiresAt=time.time() + 60)
+        self.assertEqual(self.state(), "missing")
+        with listener.hold(self.review, self.binding["bindingId"]) as held:
+            self.assertTrue(held)
+            self.assertEqual(self.state(), "alive")  # lock held, mark not published yet: starting up
+            self.fake_mark(os.getpid(), expiresAt=time.time() - 1)
+            self.assertEqual(self.state(), "unresponsive")  # lock held, mark expired: suspended or hung
+        mark.unlink()
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        stale_dead = self.fake_mark(dead.pid, expiresAt=time.time() + 60)
+        self.assertEqual(self.state(), "exited")
+        listener.listener_state(self.review, self.binding, clean=True)
+        self.assertFalse(stale_dead.exists())
+
+    def test_malformed_marks_are_ignored(self):
+        for pid, body in ((101, "[]"), (102, '"x"'), (103, '{"pid": "103"}'), (104, "{")):
+            ledger.wait_file(self.review, pid).write_text(body, encoding="utf-8")
+        self.assertEqual(self.state(), "missing")
+        self.assertEqual(listener.public_status(self.review), {"state": "missing"})
+        self.assertEqual(listener.inspect(self.review, HARNESS, SESSION)["state"], "missing")
+
+    # ---------- restore without duplicates ----------
     def test_restore_after_sigkill_has_current_identity_and_is_single(self):
-        first = self.restore()
-        pid = first["pids"][0]
-        mark = next(m for m in self.marks() if m["pid"] == pid)
+        first = self.start_listener()
+        mark = next(m for m in self.marks() if m["pid"] == first.pid)
         self.assertEqual(
             (mark["bindingId"], mark["harness"], mark["sessionId"]),
             (self.binding["bindingId"], HARNESS, SESSION),
         )
-        os.kill(pid, signal.SIGKILL if _POSIX else signal.SIGTERM)
-        self.settle(pid)
-        self.assertEqual(listener.listener_state(self.review, self.binding)[0], "exited")
-        second = self.restore()
-        self.assertNotEqual(second["pids"][0], pid)
-        self.assertEqual(len(self.live_pids()), 1)
-        self.assertEqual(len([m for m in self.marks() if ledger.pid_alive(m["pid"])]), 1)
+        os.kill(first.pid, signal.SIGKILL if _POSIX else signal.SIGTERM)
+        first.communicate(timeout=10)
+        self.assertEqual(self.state(), "exited")  # its mark is left behind, its lock is gone
+        second = self.start_listener()
+        self.assertEqual(self.live_pids(), [second.pid])
 
-    def test_repeated_ensure_spawns_no_duplicate(self):
-        pid = self.restore()["pids"][0]
+    def test_repeated_ensure_does_not_duplicate(self):
+        proc = self.start_listener()
         for _ in range(3):
-            again = self.ensure()
-            self.assertEqual(again["state"], "alive")
-            self.assertEqual(again["pids"], [pid])
-        self.assertEqual(self.live_pids(), [pid])
+            code, out = self.cli()
+            self.assertEqual(code, 0, out)
+            self.assertEqual((out["state"], out["pids"]), ("alive", [proc.pid]))
+        self.assertEqual(self.live_pids(), [proc.pid])
 
-    def test_states_are_distinct(self):
-        self.assertEqual(listener.listener_state(self.review, self.binding)[0], "missing")
-        mark = ledger.wait_file(self.review, os.getpid())
-        base = {"pid": os.getpid(), **wakeup.binding_identity(self.binding), "bindingId": self.binding["bindingId"]}
-        mark.write_text(json.dumps({**base, "expiresAt": time.time() + 60}), encoding="utf-8")
-        self.assertEqual(listener.listener_state(self.review, self.binding)[0], "alive")
-        mark.write_text(json.dumps({**base, "expiresAt": time.time() - 1}), encoding="utf-8")
-        self.assertEqual(listener.listener_state(self.review, self.binding)[0], "stale")
-        mark.write_text(json.dumps(base), encoding="utf-8")  # no expiry: never alive
-        self.assertEqual(listener.listener_state(self.review, self.binding)[0], "stale")
-        mark.write_text(json.dumps({**base, "bindingId": "x", "expiresAt": time.time() + 60}), encoding="utf-8")
-        self.assertEqual(listener.listener_state(self.review, self.binding)[0], "missing")
-        dead = subprocess.Popen([sys.executable, "-c", "pass"])
-        dead.wait()
-        ledger.wait_file(self.review, dead.pid).write_text(
-            json.dumps({**base, "pid": dead.pid, "expiresAt": time.time() + 60}), encoding="utf-8"
-        )
-        mark.unlink()
-        self.assertEqual(listener.listener_state(self.review, self.binding)[0], "exited")
-        listener.listener_state(self.review, self.binding, clean=True)
-        self.assertFalse(ledger.wait_file(self.review, dead.pid).exists())
+    def test_concurrent_ensure_wait_starts_a_single_listener(self):
+        procs = [self.spawn() for _ in range(3)]
+        deadline = time.monotonic() + 20
+        while sum(p.poll() is None for p in procs) > 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        running = [p for p in procs if p.poll() is None]
+        self.assertEqual(len(running), 1)
+        for proc in procs:
+            if proc is running[0]:
+                continue
+            out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(json.loads(out)["state"], "alive")
+        deadline = time.monotonic() + 10
+        while running[0].pid not in self.live_pids() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.live_pids(), [running[0].pid])
 
-    def test_spawn_without_mark_is_unverified(self):
-        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        self.procs.append(sleeper)
-        with patch.object(listener, "_spawn", return_value=sleeper):
-            result = self.ensure(timeout=0.3)
-        self.assertEqual(result["state"], "launch-unverified")
-        self.assertEqual(listener.listener_state(self.review, self.binding)[0], "missing")
+    @unittest.skipUnless(_POSIX, "SIGSTOP is POSIX-only")
+    def test_suspended_listener_is_reported_not_duplicated(self):
+        proc = self.start_listener()
+        os.kill(proc.pid, signal.SIGSTOP)
+        self.addCleanup(with_kill, proc.pid)
+        self.fake_mark(proc.pid, expiresAt=time.time() - 1, stage="any")  # the stopped process cannot refresh it
+        self.assertEqual(self.state(), "unresponsive")
+        code, out = self.cli()
+        self.assertEqual(code, 6, out)
+        self.assertEqual((out["state"], out["pids"]), ("unresponsive", [proc.pid]))
+        self.assertEqual(self.live_pids(), [proc.pid])
+        notice = self.server_notice()
+        self.assertIn(str(proc.pid), notice)
+        self.assertIn("ensure-wait", notice)
 
-    def test_spawn_failure_is_unsupported(self):
-        with patch.object(listener, "_spawn", side_effect=OSError("no spawn")):
-            self.assertEqual(self.ensure()["state"], "unsupported")
+    def test_stale_mark_of_a_reused_pid_is_restored(self):
+        reused = self.fake_mark(os.getpid(), expiresAt=time.time() - 1)
+        self.addCleanup(reused.unlink)
+        self.assertEqual(self.state(), "stale")
+        proc = self.start_listener()
+        self.assertEqual(listener.listener_state(self.review, self.binding), ("alive", [proc.pid]))
 
-    def foreground(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("AE_HARNESS", "AE_SESSION_ID", "CODEX_THREAD_ID")}
-        proc = subprocess.Popen(
-            [sys.executable, str(SCRIPTS / "notes.py"), "ensure-wait", str(self.review)]
-            + ["--harness", HARNESS, "--session", SESSION],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
-        self.procs.append(proc)
-        return proc
-
-    def test_detached_restore_does_not_swallow_backlog(self):
+    # ---------- work reaches the bound session ----------
+    def test_backlog_is_received_by_the_foreground_listener(self):
         store.handoff_submit(self.review, "synthetic backlog")
-        self.assertEqual(self.ensure()["state"], "backlog-pending")
-        self.assertEqual(self.marks(), [])
-        self.assertEqual(store.handoff_state(self.review, full=False).get("claimed", 0), 0)
-
-    def test_foreground_restore_receives_backlog_then_new_submit_wakes_next_listener(self):
-        store.handoff_submit(self.review, "synthetic backlog")
-        out, err = self.foreground().communicate(timeout=20)
+        code, out = self.cli()
+        self.assertEqual(code, 0)
         self.assertIn("synthetic backlog", out)
         self.assertEqual(store.handoff_state(self.review, full=False).get("claimed"), 1)
 
-    def test_new_submit_makes_foreground_wait_return(self):
-        proc = self.foreground()
-        deadline = time.monotonic() + 8
-        while not self.live_pids() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertEqual(len(self.live_pids()), 1)
-        self.assertEqual(self.ensure()["state"], "alive")  # a running foreground listener is not duplicated
+    def test_queued_analysis_round_is_received_not_swallowed(self):
+        _doc, note = store.add(self.review, {"page": 1, "text": "synthetic analysis question"})
+        analysis_store.start(self.review, note["id"])
+        self.assertEqual(listener.inspect(self.review, HARNESS, SESSION)["batch"], "pending")
+        code, out = self.cli()
+        self.assertEqual(code, 0)
+        self.assertIn("synthetic analysis question", out)
+        self.assertTrue(analysis_store.has_claimed_round(self.review))
+
+    def test_new_submit_makes_the_foreground_listener_return(self):
+        proc = self.start_listener()
         store.handoff_submit(self.review, "synthetic later")
-        out, _ = proc.communicate(timeout=20)
-        self.assertEqual(proc.returncode, 0)
+        out, err = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 0, err)
         self.assertIn("synthetic later", out)
 
-    def test_server_hook_reports_only_and_ignores_server_env(self):
-        import io
-        from contextlib import redirect_stderr
+    def test_ensure_wait_waits_with_the_callers_identity(self):
+        with patch.object(notes_cli, "wait", return_value=0) as wait, redirect_stderr(io.StringIO()):
+            code = notes_cli.main(["ensure-wait", str(self.review), "--harness", HARNESS, "--session", SESSION])
+        self.assertEqual(code, 0)
+        kwargs = wait.call_args.kwargs
+        self.assertEqual((kwargs["harness"], kwargs["session"], kwargs["listener_held"]), (HARNESS, SESSION, True))
+        self.assertEqual(self.state(), "missing")  # the listener lock is released with the listener
 
-        import serve
+    # ---------- service start / continue ----------
+    def test_server_notice_command_runs_as_printed(self):
+        notice = self.server_notice()  # the server's own identity env must not matter
+        command = listener.ensure_command(self.review, self.binding)
+        self.assertIn(fsutil.join_cli(command), notice)
+        self.assertEqual(command[-4:], ["--harness", HARNESS, "--session", SESSION])
+        self.assertEqual(self.marks(), [])  # the server only reports; it never starts a waiter
+        self.start_listener(command)  # copied as printed, without any identity env
 
-        err = io.StringIO()
-        with (
-            patch.dict(os.environ, {"AE_HARNESS": "Other", "AE_SESSION_ID": "elsewhere"}),
-            patch.object(listener, "_spawn") as spawn,
-            redirect_stderr(err),
-        ):
-            serve._restore_listener(self.review)
-        spawn.assert_not_called()  # a detached listener would claim later submissions into a log
-        self.assertEqual(self.marks(), [])
-        report = json.loads(err.getvalue())
-        self.assertEqual(report["listener"], "missing")  # not binding-mismatch
-        self.assertIn("ensure-wait", report["action"])
+    def test_server_notice_is_silent_when_listener_alive(self):
+        self.start_listener()
+        self.assertEqual(self.server_notice(), "")
 
-    def test_server_hook_is_silent_when_listener_alive(self):
-        import io
-        from contextlib import redirect_stderr
+    def test_server_notice_reports_a_failed_check(self):
+        with patch.object(listener, "inspect", side_effect=OSError("synthetic")):
+            notice = self.server_notice()
+        self.assertIn("OSError", notice)
 
-        import serve
-
-        self.restore()
-        err = io.StringIO()
-        with redirect_stderr(err):
-            serve._restore_listener(self.review)
-        self.assertEqual(err.getvalue(), "")
-
-    def test_inspect_only_does_not_spawn(self):
-        with patch.object(listener, "_spawn") as spawn:
-            self.assertEqual(self.ensure(spawn=False)["state"], "missing")
-        spawn.assert_not_called()
-
+    # ---------- refusals ----------
     def test_in_progress_batch_is_not_preempted(self):
         store.handoff_submit(self.review, "synthetic claimed")
         store.handoff_claim(self.review, by="synthetic")
-        result = self.ensure()
-        self.assertEqual(result["state"], "in-progress")
+        code, out = self.cli()
+        self.assertEqual((code, out["state"]), (5, "in-progress"))
         self.assertEqual(self.marks(), [])
 
     def test_mismatched_or_absent_binding_is_not_taken_over(self):
-        other = listener.ensure(self.review, HARNESS, "another-session")
-        self.assertEqual(other["state"], "binding-mismatch")
+        code, out = self.cli(session="another-session")
+        self.assertEqual((code, out["state"]), (2, "binding-mismatch"))
+        code, out = self.cli(harness=None)  # no identity at all
+        self.assertEqual((code, out["state"]), (2, "binding-mismatch"))
         self.assertEqual(self.marks(), [])
         (self.review / wakeup.BINDING_FILE).unlink()
-        self.assertEqual(self.ensure()["state"], "unbound")
+        code, out = self.cli()
+        self.assertEqual((code, out["state"]), (2, "unbound"))
         self.assertEqual(self.marks(), [])
 
-    def test_explicit_stop_keeps_stopped_and_start_resumes(self):
-        review_stop.start(self.review)
-        self.restore()
-        with patch.object(review_stop, "accepts_work", return_value=False):
-            self.assertEqual(self.ensure()["state"], "stopped")
-        stop_file = self.review / review_stop.STATE_FILE
-        state = review_stop._read(self.review)
-        state["state"] = "stopped"
-        stop_file.write_text(json.dumps(state), encoding="utf-8")
-        for pid in self.live_pids():
-            with_kill(pid)
-            self.settle(pid)
-        self.assertEqual(self.ensure()["state"], "stopped")
+    def test_explicit_stop_keeps_listener_stopped_until_start(self):
+        proc = self.start_listener()
+        review_stop.begin(self.review)  # what a stop request does first: the review stops accepting work
+        proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 4)
+        code, out = self.cli()
+        self.assertEqual((code, out["state"]), (4, "stopped"))
         self.assertEqual(self.live_pids(), [])
+        self.assertEqual(self.server_notice(), "")
         review_stop.start(self.review)
-        self.assertEqual(self.ensure()["state"], "restored")
-
-    def test_cli_exit_codes(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("AE_HARNESS", "AE_SESSION_ID", "CODEX_THREAD_ID")}
-        run = subprocess.run(
-            [sys.executable, str(SCRIPTS / "notes.py"), "ensure-wait", str(self.review), "--detach"]
-            + ["--harness", "Claude Code", "--session", "other"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=20,
-        )
-        self.assertEqual(run.returncode, 2, run.stderr)
-        self.assertEqual(json.loads(run.stdout)["state"], "binding-mismatch")
-        run = subprocess.run(
-            [sys.executable, str(SCRIPTS / "notes.py"), "ensure-wait", str(self.review), "--detach"]
-            + ["--harness", HARNESS, "--session", SESSION],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=20,
-        )
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(json.loads(run.stdout)["state"], "restored")
+        self.start_listener()
 
 
 def with_kill(pid):
     try:
+        if _POSIX:
+            os.kill(pid, signal.SIGCONT)
         os.kill(pid, signal.SIGKILL if _POSIX else signal.SIGTERM)
     except OSError:
-        pass
-
-
-def with_wait(proc):
-    with_kill(proc.pid)
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
         pass
 
 

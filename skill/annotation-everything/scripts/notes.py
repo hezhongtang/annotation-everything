@@ -1340,8 +1340,6 @@ def _main_locked(argv: list[str] | None = None) -> int:
     w.add_argument("--events", choices=("analysis",), default=None, help=t("cli.notes.help.wait.events"))
     ew = sub.add_parser("ensure-wait", help=t("cli.notes.help.command.ensureWait"))
     ew.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
-    ew.add_argument("--detach", action="store_true", help=t("cli.notes.help.ensureWait.detach"))
-    ew.add_argument("--timeout", type=float, default=5.0, help=t("cli.notes.help.ensureWait.timeout"))
     sk = sub.add_parser("skills", help=t("cli.notes.help.command.skills"))
     sk.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
     sk.add_argument(
@@ -1723,25 +1721,24 @@ def _main_locked(argv: list[str] | None = None) -> int:
             sys.stdout.write(body)
         return 0
     if a.cmd == "ensure-wait":
-        result = listener.ensure(d, a.harness, a.session, spawn=a.detach, timeout=a.timeout)
-        code = listener.EXIT_CODES.get(result["state"])
-        if code is None and not a.detach:  # restorable: this process becomes the listener
-            print(json.dumps({**result, "state": "restoring"}, ensure_ascii=False), file=sys.stderr)
-            identity = wakeup.binding_identity(wakeup.load_binding(d))
-            return wait(
-                d,
-                0,
-                1.0,
-                claim=True,
-                by=default_agent(),
-                lang=lang,
-                harness=identity["harness"],
-                session=identity["sessionId"],
-                manifest=manifest,
-                events="analysis",
-            )
+        with listener.ensure(d, a.harness, a.session) as result:
+            if result["state"] == "restoring":  # this process holds the listener lock and becomes the listener
+                print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
+                return wait(
+                    d,
+                    0,
+                    1.0,
+                    claim=True,
+                    by=default_agent(),
+                    lang=lang,
+                    harness=a.harness,  # the caller's own identity; wait re-checks it against the binding
+                    session=a.session,
+                    manifest=manifest,
+                    events="analysis",
+                    listener_held=True,
+                )
         print(json.dumps(result, ensure_ascii=False))
-        return code if code is not None else 6
+        return listener.EXIT_CODES.get(result["state"], 6)
     if a.cmd == "wait":
         return wait(
             d,
@@ -2811,12 +2808,15 @@ def wait(
     session: str | None = None,
     manifest: dict[str, Any] | None = None,
     events: str | None = None,
+    listener_held: bool = False,
 ) -> int:
     """阻塞等待「交给 Agent」提交。已经在等待中的提交（之前没人接收）会立即返回。
 
     manifest：调用方已读好的 review.json（接收方绑定的校验用它，不重复打开同一份文件）。
     events="analysis"：同时接收分析轮次（显式声明；默认只等批次，旧进程领不到轮次），
-    改稿批次与分析轮次合在一起按交出先后领取，一次只处理一项。"""
+    改稿批次与分析轮次合在一起按交出先后领取，一次只处理一项。
+    listener_held：调用方（ensure-wait）已持有这份绑定的监听锁；否则带绑定的认领等待自己尝试持有，
+    拿不到（已有别的监听者）时照常等待。"""
     t = cli_text(lang)
     sep = t("cli.hand.itemSep")
     include_analysis = events == "analysis"
@@ -2873,7 +2873,10 @@ def wait(
     force_read = WAIT_FORCE_READ_SECONDS
     last_sig: tuple[tuple[int, int, int, int] | None, ...] | None = None  # None = 还没读过，首轮必读
     next_force = time.monotonic() + force_read
+    listener_lock = contextlib.ExitStack()  # 存活证据：进程退出（含被强杀）时由系统释放，见 listener.py
     try:
+        if claim and binding and not listener_held:
+            listener_lock.enter_context(listener.hold(d, binding["bindingId"]))
         while True:
             watch = poll_paths + (sorted((d / "analysis").glob("*/events.jsonl")) if include_analysis else [])
             sig = tuple(_poll_signature(p) for p in watch)
@@ -2953,6 +2956,7 @@ def wait(
         return 130
     finally:
         _drop_wait_mark(mark)
+        listener_lock.close()
         for sig, h in old_handlers.items():
             with contextlib.suppress(ValueError, OSError):
                 signal.signal(sig, h)

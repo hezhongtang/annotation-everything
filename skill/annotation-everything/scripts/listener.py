@@ -1,61 +1,96 @@
-"""Bound-session listener liveness: classify it and restore `notes.py wait` when it is missing.
+"""Bound-session listener liveness: classify it, and let the bound session become the listener when it is missing.
 
-Evidence of life is a fresh wait mark (bindingId, harness, sessionId match, expiresAt not passed) whose
-pid is alive. A pid file or a successful spawn alone never counts. Restoring never claims anything,
-never takes over a mismatched or absent binding, and never restarts a stopped review.
+A bound claiming `notes.py wait` holds `.annotation-listener.<binding>.lock` for its whole life and publishes a
+wait mark (bindingId, harness, sessionId, expiresAt). The lock proves that a listener process exists: the OS
+drops it when the process dies, even on SIGKILL, and a reused pid cannot hold it. A fresh mark with a live pid
+also counts, for a waiter that could not take the lock. A pid file, a successful launch or an online service
+never counts.
+
+Nothing here spawns a process. A listener started by the service could not wake the bound session and would
+claim work into output nobody reads, so the bound session runs `notes.py ensure-wait` and becomes the listener
+itself. Restoring never claims anything, never takes over a mismatched or absent binding, never preempts an
+in-progress batch or round, and never restarts a stopped review.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 import time
 from typing import Any
+import uuid
 
 import analysis_store
+import fsutil
 import ledger
 import notes_store as store
 import review_stop
 import wakeup
 
-LOG_FILE = ".annotation-listener.log"
+LOCK_PREFIX = ".annotation-listener."
 SCRIPT = Path(__file__).resolve().with_name("notes.py")
+HOLD_SECONDS = 0.2  # a status probe holds the lock for microseconds; a real listener holds it for its life
 
-# state -> exit code of `notes.py ensure-wait`
+# state -> exit code of `notes.py ensure-wait` when it does not become the listener
 EXIT_CODES = {
     "alive": 0,
-    "restored": 0,
     "event-adapter": 0,
     "binding-mismatch": 2,
     "unbound": 2,
     "binding-invalid": 2,
     "stopped": 4,
     "in-progress": 5,
-    "backlog-pending": 7,
-    "launch-unverified": 6,
-    "unsupported": 6,
+    "unresponsive": 6,
 }
 RESTORABLE = ("missing", "exited", "stale")
+
+
+def lock_path(review, binding_id):
+    return Path(review) / f"{LOCK_PREFIX}{uuid.UUID(binding_id).hex}.lock"
+
+
+@contextlib.contextmanager
+def hold(review, binding_id):
+    """Hold this binding's listener lock for the with-block; yields False when another listener holds it."""
+    stack = contextlib.ExitStack()
+    try:
+        path = lock_path(review, binding_id)
+        stack.enter_context(fsutil.flocked(path, exclusive=True, deadline=time.monotonic() + HOLD_SECONDS))
+        held = True
+    except (OSError, ValueError):
+        held = False
+    with stack:
+        yield held
+
+
+def _lock_held(review, binding_id):
+    try:
+        with fsutil.flocked(lock_path(review, binding_id), exclusive=True, nonblocking=True, create=False):
+            return False
+    except BlockingIOError:
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def _marks(review, binding):
     """Valid-named wait marks for this review, split by whether they belong to the bound identity."""
     found = []
+    identity = wakeup.binding_identity(binding)
     for path in Path(review).glob(ledger.WAIT_PREFIX + "*.json"):
         try:
             mark = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(mark, dict):
+                continue
             pid = mark.get("pid")
-            if not isinstance(mark, dict) or not isinstance(pid, int) or pid <= 0:
+            if not isinstance(pid, int) or pid <= 0 or path.name != ledger.wait_file(review, pid).name:
                 continue
-            if path.name != ledger.wait_file(review, pid).name:
-                continue
-            mine = mark.get("bindingId") == binding["bindingId"] and {
-                k: mark.get(k) for k in ("harness", "sessionId")
-            } == wakeup.binding_identity(binding)
+            mine = (
+                mark.get("bindingId") == binding["bindingId"]
+                and {k: mark.get(k) for k in ("harness", "sessionId")} == identity
+            )
             found.append((path, pid, mark, mine))
         except (OSError, ValueError, TypeError, KeyError):
             continue
@@ -63,28 +98,41 @@ def _marks(review, binding):
 
 
 def listener_state(review, binding, *, clean=False):
-    """alive / stale / exited / missing for the bound identity's `notes.py wait`."""
-    state, pids = "missing", []
-    rank = {"missing": 0, "exited": 1, "stale": 2, "alive": 3}
+    """State of the bound identity's `notes.py wait` and the pids behind it.
+
+    alive: a fresh mark with a live pid, or the listener lock is held and no expired mark is left (starting up).
+    unresponsive: the listener lock is held but the mark has expired (e.g. a suspended process); not restorable.
+    stale: an expired mark whose pid is in use, but no listener holds the lock (e.g. a reused pid).
+    exited: only marks of dead processes. missing: no mark at all.
+    """
+    held = _lock_held(review, binding["bindingId"])
+    fresh, expired, dead = [], [], False
     for path, pid, mark, mine in _marks(review, binding):
-        alive = ledger.pid_alive(pid)
-        if not alive and clean:  # a dead process's mark proves nothing; drop only that file
-            with contextlib.suppress(OSError):
-                path.unlink()
+        try:
+            alive = ledger.pid_alive(pid)
+        except (OSError, OverflowError):
+            alive = False
+        if not alive:
+            if clean:  # a dead process's mark proves nothing; drop only that file
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            dead = dead or mine
+            continue
         if not mine:
             continue
         expires = mark.get("expiresAt")
-        fresh = isinstance(expires, (int, float)) and time.time() < expires
-        this = "exited" if not alive else "alive" if fresh else "stale"
-        if this == "alive":
-            pids.append(pid)
-        if rank[this] > rank[state]:
-            state = this
-    return state, pids
+        (fresh if isinstance(expires, (int, float)) and time.time() < expires else expired).append(pid)
+    if fresh:
+        return "alive", fresh
+    if held:
+        return ("unresponsive", expired) if expired else ("alive", [])
+    if expired:
+        return "stale", expired
+    return ("exited" if dead else "missing"), []
 
 
 def inspect(review, harness=None, session=None, *, clean=False):
-    """Classify the review. `state` is either a terminal reason or one of RESTORABLE."""
+    """Classify the review. `state` is either a final reason or one of RESTORABLE."""
     review = Path(review).resolve()
     result: dict[str, Any] = {"state": "unbound", "listener": "missing", "batch": "none", "pids": []}
     try:
@@ -107,16 +155,17 @@ def inspect(review, harness=None, session=None, *, clean=False):
     listener, pids = listener_state(review, binding, clean=clean)
     result.update(listener=listener, pids=pids)
     try:
-        items = store.handoff_load(review)["items"]
-        if wakeup._batch_in_progress(review) or analysis_store.has_claimed_round(review):
+        if analysis_store.agent_busy(review):
             result["batch"] = "in-progress"
-        elif any(i.get("status") in store.CLAIM_STATUSES["any"] for i in items):
+        elif analysis_store.queue(review) or any(
+            i.get("status") in store.CLAIM_STATUSES["any"] for i in store.handoff_load(review)["items"]
+        ):
             result["batch"] = "pending"
     except (OSError, ValueError, KeyError):
         pass
     if result["batch"] == "in-progress":
         return {**result, "state": "in-progress"}
-    return {**result, "state": "alive" if listener == "alive" else listener}
+    return {**result, "state": listener}
 
 
 def public_status(review):
@@ -135,14 +184,14 @@ def public_status(review):
         return {"state": "binding-invalid"}
 
 
-def wait_argv(review, identity):
+def ensure_command(review, binding):
+    """The command the bound session runs to become the listener, with the binding's own identity."""
+    identity = wakeup.binding_identity(binding)
     return [
         sys.executable,
         str(SCRIPT),
-        "wait",
+        "ensure-wait",
         str(Path(review).resolve()),
-        "--events",
-        "analysis",
         "--harness",
         identity["harness"],
         "--session",
@@ -150,63 +199,24 @@ def wait_argv(review, identity):
     ]
 
 
-def _spawn(review, identity):
-    kwargs: dict[str, Any] = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
-    else:
-        kwargs["start_new_session"] = True
-    fd = os.open(str(Path(review) / LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-            wait_argv(review, identity),
-            stdin=subprocess.DEVNULL,
-            stdout=fd,
-            stderr=fd,
-            close_fds=True,
-            **kwargs,
-        )
-    finally:
-        os.close(fd)
+@contextlib.contextmanager
+def ensure(review, harness=None, session=None):
+    """Classify the review and, when the bound listener is missing, stale or exited, reserve the listener slot.
 
-
-def ensure(review, harness=None, session=None, *, spawn=True, timeout=5.0):
-    """Make sure the bound session has a live listener.
-
-    A pending backlog is never swallowed by a detached process: it is reported as backlog-pending so the
-    bound session runs `notes.py ensure-wait` in the foreground and receives the batch itself.
-    spawn=False only inspects (cleaning dead marks) and returns a restorable state for the caller to
-    become the listener in the foreground, which is what a background-notification host needs.
+    Yields the inspection. State "restoring" means this process now holds the binding's listener lock and must
+    become the listener (run the claiming `wait`) inside the with-block; the lock is released when it ends.
+    The dispatch lock keeps a bind or unbind from slipping between inspection and reservation; the listener lock
+    alone keeps two concurrent callers from both becoming listeners.
     """
     review = Path(review).resolve()
-    try:
-        lock = wakeup.dispatch_lock(review, deadline=time.monotonic() + 5)
-        lock.__enter__()
-    except (OSError, BlockingIOError):
-        return {**inspect(review, harness, session), "note": "ensure-busy"}
-    try:
-        result = inspect(review, harness, session, clean=True)
-        if result["state"] not in RESTORABLE or not spawn:
-            return result
-        if result["batch"] == "pending":
-            # A detached listener would claim the backlog into a private log nobody reads.
-            return {**result, "state": "backlog-pending"}
-        identity = wakeup.binding_identity(wakeup.load_binding(review))
-        try:
-            proc = _spawn(review, identity)
-        except (OSError, ValueError) as error:
-            return {**result, "state": "unsupported", "reason": str(error)}
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            listener, pids = listener_state(review, wakeup.load_binding(review))
-            if listener == "alive" and proc.pid in pids:
-                return {**result, "state": "restored", "listener": "alive", "pids": pids}
-            if proc.poll() is not None:
-                # exited right away: e.g. it returned a claimed batch or was refused; not a live listener
-                break
-            time.sleep(0.05)
-        return {**result, "state": "launch-unverified", "spawnedPid": proc.pid}
-    finally:
-        lock.__exit__(None, None, None)
+    with contextlib.ExitStack() as listener_lock:
+        with contextlib.ExitStack() as dispatch:
+            with contextlib.suppress(OSError):
+                dispatch.enter_context(wakeup.dispatch_lock(review, deadline=time.monotonic() + 5))
+            result = inspect(review, harness, session, clean=True)
+            if result["state"] in RESTORABLE:
+                if listener_lock.enter_context(hold(review, result["bindingId"])):
+                    result = {**result, "state": "restoring"}
+                else:  # another caller just became the listener and has not published its mark yet
+                    result = {**result, "state": "alive", "listener": "alive"}
+        yield result
