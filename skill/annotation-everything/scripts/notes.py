@@ -1340,6 +1340,10 @@ def _main_locked(argv: list[str] | None = None) -> int:
     w.add_argument("--events", choices=("analysis",), default=None, help=t("cli.notes.help.wait.events"))
     ew = sub.add_parser("ensure-wait", help=t("cli.notes.help.command.ensureWait"))
     ew.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
+    ew.add_argument("--timeout", type=float, default=0, help=t("cli.notes.help.wait.timeout"))
+    ew.add_argument("--interval", type=float, default=1.0, help=t("cli.notes.help.wait.interval"))
+    ew.add_argument("--by", default=default_agent(), help=t("cli.notes.help.wait.by"))
+    ew.add_argument("--stage", choices=("any", "draft", "review"), default="any", help=t("cli.notes.help.wait.stage"))
     sk = sub.add_parser("skills", help=t("cli.notes.help.command.skills"))
     sk.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
     sk.add_argument(
@@ -1726,10 +1730,11 @@ def _main_locked(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
                 return wait(
                     d,
-                    0,
-                    1.0,
+                    a.timeout,
+                    a.interval,
                     claim=True,
-                    by=default_agent(),
+                    by=a.by,
+                    stage=a.stage,
                     lang=lang,
                     harness=a.harness,  # the caller's own identity; wait re-checks it against the binding
                     session=a.session,

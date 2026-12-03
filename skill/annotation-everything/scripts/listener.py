@@ -33,10 +33,12 @@ LOCK_PREFIX = ".annotation-listener."
 SCRIPT = Path(__file__).resolve().with_name("notes.py")
 HOLD_SECONDS = 0.2  # a status probe holds the lock for microseconds; a real listener holds it for its life
 
-# state -> exit code of `notes.py ensure-wait` when it does not become the listener
+# state -> exit code of `notes.py ensure-wait` when it does not become the listener. 0 and 3 stay `wait`'s own
+# (work received, timed out), so a background task that returns at once never looks like a wakeup with work;
+# 2 and 4 keep `wait`'s meaning (binding refused, review stopped).
 EXIT_CODES = {
-    "alive": 0,
-    "event-adapter": 0,
+    "alive": 10,
+    "event-adapter": 11,
     "binding-mismatch": 2,
     "unbound": 2,
     "binding-invalid": 2,
@@ -131,8 +133,14 @@ def listener_state(review, binding, *, clean=False):
     return ("exited" if dead else "missing"), []
 
 
-def inspect(review, harness=None, session=None, *, clean=False):
-    """Classify the review. `state` is either a final reason or one of RESTORABLE."""
+def inspect(review, harness=None, session=None, *, clean=False, check_caller=True):
+    """Classify the review. `state` is either a final reason or one of RESTORABLE.
+
+    Checks run in one order for every caller: stopped, binding, event adapter, caller identity, then the
+    listener and the batch queue. `batch` is none, pending (a batch or analysis round waits to be received)
+    or in-progress; an in-progress item is never preempted. check_caller=False skips the identity check, for
+    read-only reports that classify the bound session's own listener.
+    """
     review = Path(review).resolve()
     result: dict[str, Any] = {"state": "unbound", "listener": "missing", "batch": "none", "pids": []}
     try:
@@ -147,11 +155,12 @@ def inspect(review, harness=None, session=None, *, clean=False):
     result.update(bindingId=binding["bindingId"], adapter=binding["adapter"], **wakeup.binding_identity(binding))
     if binding["adapter"] == "codex-desktop":
         return {**result, "state": "event-adapter"}
-    try:
-        if wakeup.caller_identity(harness, session) != wakeup.binding_identity(binding):
+    if check_caller:
+        try:
+            if wakeup.caller_identity(harness, session) != wakeup.binding_identity(binding):
+                return {**result, "state": "binding-mismatch"}
+        except ValueError:
             return {**result, "state": "binding-mismatch"}
-    except ValueError:
-        return {**result, "state": "binding-mismatch"}
     listener, pids = listener_state(review, binding, clean=clean)
     result.update(listener=listener, pids=pids)
     try:
@@ -169,19 +178,15 @@ def inspect(review, harness=None, session=None, *, clean=False):
 
 
 def public_status(review):
-    """Read-only listener state for status output; no caller check, no cleanup, no paths."""
+    """Read-only state for status output: the same classification as `inspect`, without the caller check,
+    cleanup, paths, pids or error text."""
     try:
-        review = Path(review).resolve()
-        binding = wakeup.load_binding(review)
-        if not binding:
-            return {"state": "unbound"}
-        if binding["adapter"] == "codex-desktop":
-            return {"state": "event-adapter"}
-        if not review_stop.accepts_work(review):
-            return {"state": "stopped"}
-        return {"state": listener_state(review, binding)[0]}
+        result = inspect(review, check_caller=False)
     except (OSError, ValueError, KeyError):
         return {"state": "binding-invalid"}
+    if "bindingId" not in result or result["state"] == "event-adapter":
+        return {"state": result["state"]}
+    return {k: result[k] for k in ("state", "listener", "batch")}
 
 
 def ensure_command(review, binding):

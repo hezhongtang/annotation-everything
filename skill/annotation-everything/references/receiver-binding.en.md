@@ -15,17 +15,19 @@ Run `wakeup.py status REVIEW_DIR` first (`python3 "$S/wakeup.py"` on POSIX, `pyt
 # POSIX (bash / zsh)
 python3 "$S/wakeup.py" bind REVIEW_DIR --adapter wait --harness "<HARNESS>" --session CURRENT_SESSION_ID
 python3 "$S/serve.py" REVIEW_DIR
-python3 "$S/notes.py" wait REVIEW_DIR --events analysis --harness "<HARNESS>" --session CURRENT_SESSION_ID
+python3 "$S/notes.py" ensure-wait REVIEW_DIR --harness "<HARNESS>" --session CURRENT_SESSION_ID
 ```
 
 ```powershell
 # Windows PowerShell
 python "$S\wakeup.py" bind REVIEW_DIR --adapter wait --harness "<HARNESS>" --session CURRENT_SESSION_ID
 python "$S\serve.py" REVIEW_DIR
-python "$S\notes.py" wait REVIEW_DIR --events analysis --harness "<HARNESS>" --session CURRENT_SESSION_ID
+python "$S\notes.py" ensure-wait REVIEW_DIR --harness "<HARNESS>" --session CURRENT_SESSION_ID
 ```
 
-If the host reclaims background processes across turns/sandboxes or lacks completion notifications, ask the user to run `serve.py` in a persistent terminal and explain clearly when they must keep the session open or return to chat to trigger `notes.py claim` or a bounded `wait --timeout 30`; never promise automatic wake-up of an arbitrary idle or closed chat.
+Every time the review service is started or continued (running `serve.py`, including resuming a service that is already running), the agent runs `ensure-wait` in the bound session right away, without waiting for the user to ask, and runs it again after finishing each batch or round. Run it as a background task when the host supports completion notifications. It returns at once when a live waiter exists; otherwise it becomes the claiming `wait` (with `--events analysis`). See [Listener restore](#listener-restore) below.
+
+If the host reclaims background processes across turns/sandboxes or lacks completion notifications, ask the user to run `serve.py` in a persistent terminal and explain clearly when they must keep the session open or return to chat to trigger `notes.py claim` or a bounded `ensure-wait --timeout 30`; never promise automatic wake-up of an arbitrary idle or closed chat.
 
 `claim`, `resolve`, `reopen`, `review` and `done` also accept `--harness` / `--session`. The current process's `AE_HARNESS` / `AE_SESSION_ID` can supply them instead; explicit arguments take precedence. When neither is provided, only a known `CODEX_THREAD_ID` identifies a Codex session. Missing or mismatched identity returns exit code 2 without claiming or updating the batch. The receiving session coordinates permitted workers under the existing protocol. A separate session can take over review after drafting finishes and an explicit transfer is made.
 
@@ -42,13 +44,15 @@ After the user explicitly chooses a new receiver, add `--replace` to its `bind` 
 
 ## Listener restore
 
-When the review service is started or continued, `serve.py` only reports on stderr whether the bound session has a live waiter (using the binding's own identity, not the server's environment). It never starts `wait` itself: a waiter started by the service cannot wake the session and would claim later submissions into output nobody reads. The report includes a ready-to-run command; run it in the bound session:
+The bound session's agent restores the listener itself: after every start or continue of the review service, it runs the command below in the bound session (the fixed step in "Configure the receiving session" above). The server never starts `wait`: a waiter started by the service cannot wake the session and would claim later submissions into output nobody reads. `serve.py` also reports on stderr whether the bound session has a live waiter (classified from the binding itself, not the server's environment); the reported command carries the binding's identity and runs as printed:
 
 ```bash
 python3 "$S/notes.py" ensure-wait REVIEW_DIR --harness "<HARNESS>" --session CURRENT_SESSION_ID
 ```
 
-`ensure-wait` returns at once when a live waiter exists. Otherwise the current process takes over as the claiming `wait` with `--events analysis` and prints the claimed batch or analysis round to the calling session. Run it as a background task in a host that supports background notification to get the wake-up; without that support, use a persistent terminal, `claim` or a bounded `wait` as described above.
+`ensure-wait` returns at once when a live waiter exists. Otherwise the current process takes over as the claiming `wait` with `--events analysis` and prints the claimed batch or analysis round to the calling session. `--timeout`, `--interval`, `--by` and `--stage` work as in `wait`. Run it as a background task in a host that supports background notification to get the wake-up; without that support, use a persistent terminal, `claim` or a bounded `ensure-wait --timeout 30` as described above.
+
+When the bound session has ended and a new session takes over, the new session's identity differs from the binding, so `ensure-wait` returns 2 (`binding-mismatch`) and takes nothing over. After the user explicitly chooses the new receiver, rebind with `bind --replace` as described above, restart the service, then run `ensure-wait`.
 
 Proof of life: the bound session's claiming `wait` holds this binding's listener lock (`.annotation-listener.<binding>.lock` in the review directory) for its whole run. The OS releases it when the process exits, even when it is killed, and a reused pid cannot hold it. A wait mark whose bindingId, harness and session id match the binding, whose `expiresAt` has not passed and whose process is running also counts. A pid file, a successful launch or an online service does not.
 
@@ -61,6 +65,8 @@ Proof of life: the bound session's claiming `wait` holds this binding's listener
 - An unbound or invalid binding, or a caller identity that differs from the binding, is not taken over and only reports the reason. Codex desktop event receivers need no waiter.
 - Claimed or in-progress batches and analysis rounds are not preempted, and nothing is taken over while they run.
 - When several `ensure-wait` commands run at once, only one becomes the waiter; the others report alive and return.
-- Without a takeover it prints one JSON result. Exit codes: 0 alive or event delivery, 2 unbound, invalid or mismatched binding, 4 stopped, 5 in progress, 6 unresponsive. After a takeover the exit codes are those of `wait`.
-- A review service started from the overview home does not show this stderr report; use the receiver state on the page.
+- Without a takeover it prints one JSON result. Exit codes: 10 a live waiter exists, 11 event delivery, 2 unbound, invalid or mismatched binding, 4 stopped, 5 in progress, 6 unresponsive. After a takeover the exit codes are those of `wait` (0 received, 3 timed out). Only 0 means work was received; a background task that returns 10 at once needs no handling.
+- When batches or analysis rounds are waiting to be received at start or continue, the report says so; `ensure-wait` receives them first. While a batch is in progress, the report says to run `ensure-wait` after it is finished.
+- The `listener` field of `serve.py status` gives `state`, `listener` (the liveness verdict) and `batch` (`none` / `pending` / `in-progress`), checked in the same order as `ensure-wait`.
+- A review service started from the overview home does not show this stderr report. The receiver state on the review page and the overview adds "Waiter exited", "Wait mark expired" or "Waiter unresponsive" after "Not waiting"; when the review continues in the bound session, the agent runs `ensure-wait`.
 - Takeover through a real host's background notification depends on the host and has not been verified in the sandbox.

@@ -68,6 +68,10 @@ class ListenerTests(unittest.TestCase):
             ["--harness", harness, "--session", session] if harness else []
         )
 
+    def cli_args(self, *extra):
+        run = subprocess.run(self.argv() + list(extra), capture_output=True, text=True, env=CLEAN_ENV, timeout=30)
+        return run.returncode, run.stdout
+
     def cli(self, **kwargs):
         run = subprocess.run(self.argv(**kwargs), capture_output=True, text=True, env=CLEAN_ENV, timeout=30)
         return run.returncode, (json.loads(run.stdout) if run.stdout.strip().startswith("{") else run.stdout)
@@ -115,7 +119,7 @@ class ListenerTests(unittest.TestCase):
     def server_notice(self):
         err = io.StringIO()
         with patch.dict(os.environ, {"AE_HARNESS": "Other", "AE_SESSION_ID": "elsewhere"}), redirect_stderr(err):
-            serve._restore_listener(self.review)
+            serve._report_listener(self.review)
         return err.getvalue()
 
     # ---------- liveness states ----------
@@ -146,8 +150,42 @@ class ListenerTests(unittest.TestCase):
         for pid, body in ((101, "[]"), (102, '"x"'), (103, '{"pid": "103"}'), (104, "{")):
             ledger.wait_file(self.review, pid).write_text(body, encoding="utf-8")
         self.assertEqual(self.state(), "missing")
-        self.assertEqual(listener.public_status(self.review), {"state": "missing"})
+        self.assertEqual(
+            listener.public_status(self.review), {"state": "missing", "listener": "missing", "batch": "none"}
+        )
         self.assertEqual(listener.inspect(self.review, HARNESS, SESSION)["state"], "missing")
+
+    def test_status_and_page_share_one_liveness_definition(self):
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.fake_mark(dead.pid, expiresAt=time.time() + 60)
+        self.assertEqual(wakeup.waiting_state(self.review, self.binding), "exited")
+        receiver = wakeup.receiver_status(self.review)
+        self.assertEqual((receiver["state"], receiver["listener"]), ("idle", "exited"))
+        with listener.hold(self.review, self.binding["bindingId"]):  # starting up: lock held, mark not yet written
+            self.assertEqual(wakeup.receiver_status(self.review)["state"], "waiting")
+        ledger.wait_file(self.review, dead.pid).unlink()
+        self.assertNotIn("listener", wakeup.receiver_status(self.review))  # a clean stop needs no detail
+
+    def test_public_status_reports_the_queue_and_checks_in_inspect_order(self):
+        self.assertEqual(listener.public_status(self.review)["batch"], "none")
+        store.handoff_submit(self.review, "synthetic queued")
+        self.assertEqual(
+            listener.public_status(self.review), {"state": "missing", "listener": "missing", "batch": "pending"}
+        )
+        store.handoff_claim(self.review, by="synthetic")
+        self.assertEqual(listener.public_status(self.review)["state"], "in-progress")
+        review_stop.begin(self.review)
+        self.assertEqual(listener.public_status(self.review), {"state": "stopped"})
+        self.assertEqual(listener.inspect(self.review, HARNESS, SESSION)["state"], "stopped")
+        desktop = {**self.binding, "adapter": "codex-desktop", "threadId": "synthetic-thread"}
+        with patch.object(wakeup, "load_binding", return_value=desktop):
+            self.assertEqual(
+                listener.public_status(self.review), {"state": "stopped"}
+            )  # stopped wins for every adapter
+        review_stop.start(self.review)
+        with patch.object(wakeup, "load_binding", return_value=desktop):
+            self.assertEqual(listener.public_status(self.review), {"state": "event-adapter"})
 
     # ---------- restore without duplicates ----------
     def test_restore_after_sigkill_has_current_identity_and_is_single(self):
@@ -167,7 +205,7 @@ class ListenerTests(unittest.TestCase):
         proc = self.start_listener()
         for _ in range(3):
             code, out = self.cli()
-            self.assertEqual(code, 0, out)
+            self.assertEqual(code, 10, out)  # not 0: returning at once must not look like received work
             self.assertEqual((out["state"], out["pids"]), ("alive", [proc.pid]))
         self.assertEqual(self.live_pids(), [proc.pid])
 
@@ -182,7 +220,7 @@ class ListenerTests(unittest.TestCase):
             if proc is running[0]:
                 continue
             out, err = proc.communicate(timeout=5)
-            self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(proc.returncode, 10, err)
             self.assertEqual(json.loads(out)["state"], "alive")
         deadline = time.monotonic() + 10
         while running[0].pid not in self.live_pids() and time.monotonic() < deadline:
@@ -235,6 +273,21 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, err)
         self.assertIn("synthetic later", out)
 
+    def test_ensure_wait_accepts_a_bounded_wait(self):
+        code, _out = self.cli_args("--timeout", "0.5", "--interval", "0.1", "--by", "synthetic-agent")
+        self.assertEqual(code, 3)  # wait's own timeout code
+        self.assertEqual(self.state(), "missing")
+
+    def test_ensure_wait_passes_wait_options(self):
+        with patch.object(notes_cli, "wait", return_value=0) as wait, redirect_stderr(io.StringIO()):
+            notes_cli.main(
+                ["ensure-wait", str(self.review), "--harness", HARNESS, "--session", SESSION]
+                + ["--timeout", "30", "--by", "synthetic-agent", "--stage", "review"]
+            )
+        args, kwargs = wait.call_args
+        self.assertEqual(args[1], 30)
+        self.assertEqual((kwargs["by"], kwargs["stage"], kwargs["events"]), ("synthetic-agent", "review", "analysis"))
+
     def test_ensure_wait_waits_with_the_callers_identity(self):
         with patch.object(notes_cli, "wait", return_value=0) as wait, redirect_stderr(io.StringIO()):
             code = notes_cli.main(["ensure-wait", str(self.review), "--harness", HARNESS, "--session", SESSION])
@@ -255,6 +308,17 @@ class ListenerTests(unittest.TestCase):
     def test_server_notice_is_silent_when_listener_alive(self):
         self.start_listener()
         self.assertEqual(self.server_notice(), "")
+
+    def test_server_notice_mentions_backlog_and_in_progress(self):
+        store.handoff_submit(self.review, "synthetic backlog")
+        command = fsutil.join_cli(listener.ensure_command(self.review, self.binding))
+        with patch.object(serve, "T", side_effect=lambda key, **kw: key):
+            notice = self.server_notice()
+        self.assertEqual(notice.split(), ["serve.listener.missing", "serve.listener.backlog"])
+        store.handoff_claim(self.review, by="synthetic")
+        self.assertIn(command, self.server_notice())
+        with patch.object(serve, "T", side_effect=lambda key, **kw: key):
+            self.assertEqual(self.server_notice().split(), ["serve.listener.inProgress"])
 
     def test_server_notice_reports_a_failed_check(self):
         with patch.object(listener, "inspect", side_effect=OSError("synthetic")):

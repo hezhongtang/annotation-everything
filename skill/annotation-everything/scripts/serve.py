@@ -290,7 +290,7 @@ class _RequestReads:
         return self._once("skills", lambda: store.skills_doc(self.server.review_dir))
 
     def waiting(self) -> Any:
-        """有没有这个绑定正在等的代理（读等待标记）；还没到读它那一步时返回 None。
+        """这个绑定的监听状态（wakeup.waiting_state：监听锁与等待标记）；还没到读它那一步时返回 None。
 
         None 的语义是「调用方确认还没到读等待标记那一步」：没有绑定（或读取失败）、有批次在
         处理中、codex-desktop 三种情况都在读标记之前返回。当前这样是安全的——receiver_status
@@ -2999,7 +2999,7 @@ def _serve_locked(
         if rid and not resume_running_review(review_dir, rid, running_port, found):
             print(T("serve.err.resumeFailed"), file=sys.stderr)
             return 6
-        _restore_listener(review_dir)
+        _report_listener(review_dir)
         if claim and f":{claim}/" not in running_url:
             print(T("serve.port.claimButRunning", port=claim), file=sys.stderr)
         print(T("serve.serve.running", url=running_url) + (T("serve.serve.runningHookNote") if on_handoff else ""))
@@ -3007,7 +3007,7 @@ def _serve_locked(
             webbrowser.open(running_url)
         return 0
     if rid:
-        _restore_listener(review_dir)
+        _report_listener(review_dir)
     server.log("info", f"启动 {APP} {VERSION}：{url} 托管 {review_dir}（pid {os.getpid()}）")
     print(
         T("serve.serve.ready", url=url, path=review_dir / store.NOTES_FILE)
@@ -3137,22 +3137,23 @@ LISTENER_NOTICE = {
     "exited": "serve.listener.exited",
     "stale": "serve.listener.stale",
     "unresponsive": "serve.listener.unresponsive",
+    "in-progress": "serve.listener.inProgress",
 }
 
 
-def _restore_listener(review_dir: Path) -> None:
+def _report_listener(review_dir: Path) -> None:
     """启动或续接审阅时只报告绑定会话的监听状态，不在服务端拉起 wait。
 
-    服务进程拉起的 wait 唤不醒会话，还会把之后的提交认领进无人读取的输出，所以由绑定会话自己运行
-    提示里的 `notes.py ensure-wait` 成为监听者。检查用绑定自身的身份，不依赖服务进程的环境变量；
-    提示的命令带上绑定的 harness 与会话标识，照原样即可运行。只读检查，不清理、不领取。
+    服务进程拉起的 wait 唤不醒会话，还会把之后的提交认领进无人读取的输出；按技能流程，绑定会话的 Agent
+    在每次开始或继续服务后自己运行 `notes.py ensure-wait` 成为监听者。这里的报告给看得到 stderr 的人：
+    检查按绑定自身分类，不依赖服务进程的环境变量；提示的命令带上绑定的 harness 与会话标识，照原样即可
+    运行；有待接收的批次或分析轮次时一并说明。只读检查，不清理、不领取。
     """
     try:
-        binding = wakeup.load_binding(review_dir)
-        if not binding or binding["adapter"] != "wait":
+        result = listener.inspect(review_dir, check_caller=False)
+        if result.get("adapter") != "wait":
             return
-        identity = wakeup.binding_identity(binding)
-        result = listener.inspect(review_dir, identity["harness"], identity["sessionId"])
+        binding = wakeup.load_binding(review_dir)
         command = fsutil.join_cli(listener.ensure_command(review_dir, binding))
     except Exception as exc:  # 监听检查失败不能拖垮服务启动，但要说明无法确认
         print(T("serve.listener.checkFailed", reason=type(exc).__name__), file=sys.stderr)
@@ -3160,6 +3161,8 @@ def _restore_listener(review_dir: Path) -> None:
     key = LISTENER_NOTICE.get(result["state"])
     if key:
         print(T(key, command=command, pids=", ".join(str(p) for p in result["pids"])), file=sys.stderr)
+        if result["batch"] == "pending" and result["state"] in listener.RESTORABLE:
+            print(T("serve.listener.backlog"), file=sys.stderr)
 
 
 # ---------- 审阅台账：list / forget ----------

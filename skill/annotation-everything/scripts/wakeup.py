@@ -734,7 +734,7 @@ def status(review, *, binding=_ANY_BINDING, handoff=None, manifest=None, waiting
 
 
 def public_status(review, *, binding=_ANY_BINDING, handoff=None, manifest=None, waiting=None):
-    """binding / handoff / waiting / manifest：调用方已读好的接收方绑定、批次记录、「有没有代理在等」
+    """binding / handoff / waiting / manifest：调用方已读好的接收方绑定、批次记录、监听状态（waiting_state）
     与绑定校验用的 review.json（一次请求里只读一次时传入，见 serve.py 的请求快照）；
     都不传就自己读，读取失败时的降级结果与原来一致。"""
     try:
@@ -743,33 +743,25 @@ def public_status(review, *, binding=_ANY_BINDING, handoff=None, manifest=None, 
         return {"adapter": "codex-desktop", "state": "error", "errorCode": "invalid-binding-or-receipt"}
 
 
-def waiting_state(review, binding) -> bool:
-    """这个绑定有没有代理正在等：读等待标记，文件名、归属、身份与有效期都对得上且进程还活着，才算。"""
-    for path in Path(review).glob(ledger.WAIT_PREFIX + "*.json"):
-        try:
-            mark = _read(path)
-            pid = mark.get("pid")
-            if (
-                not isinstance(pid, int)
-                or pid <= 0
-                or path.name != ledger.wait_file(review, pid).name
-                or mark.get("bindingId") != binding["bindingId"]
-                or {k: mark.get(k) for k in ("harness", "sessionId")} != binding_identity(binding)
-                or not isinstance(mark.get("expiresAt"), (int, float))
-                or not time.time() < mark["expiresAt"]
-            ):
-                continue
-            if ledger.pid_alive(pid):
-                return True
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return False
+def waiting_state(review, binding) -> str:
+    """这个绑定的监听状态（listener.py 的 alive / unresponsive / stale / exited / missing）。
+
+    存活判断只有 listener.listener_state 一处：监听锁被持有，或等待标记的文件名、归属、身份与有效期
+    都对得上且进程还活着。listener 依赖本模块，这里按需导入，避免循环导入。
+    """
+    import listener
+
+    return listener.listener_state(review, binding)[0]
+
+
+# 页面上「未等待」时附带的监听细节：只报异常退出、标记过期与无响应，正常停止等待（missing）不另加说明
+LISTENER_DETAILS = ("exited", "stale", "unresponsive")
 
 
 def receiver_status(review, active_binding=_ANY_BINDING, *, binding=_ANY_BINDING, handoff=None, waiting=None):
     """Public receiver metadata. Never return paths, socket addresses or hook commands.
 
-    binding / handoff / waiting：调用方已读好的接收方绑定、批次记录与「有没有代理在等」
+    binding / handoff / waiting：调用方已读好的接收方绑定、批次记录与监听状态（waiting_state；旧调用方传布尔值也认）
     （一次请求里只读一次时传入，见 serve.py 的请求快照）；都不传就自己读，读取失败时的降级结果与原来一致。
     waiting 为 None 表示调用方确认还没到读等待标记的那一步（没有绑定、有批次在处理中、
     codex-desktop 三种情况都会在读标记之前返回，见 serve.py 的请求快照），此时本函数自己读
@@ -791,8 +783,11 @@ def receiver_status(review, active_binding=_ANY_BINDING, *, binding=_ANY_BINDING
             return {**result, "state": "processing"}
         if binding["adapter"] == "codex-desktop":
             return {**result, "state": "event"}
-        if store.pre_read(waiting, None, lambda: waiting_state(review, binding)):
+        listening = store.pre_read(waiting, None, lambda: waiting_state(review, binding))
+        if listening is True or listening == "alive":  # 旧调用方仍可能传布尔值
             return {**result, "state": "waiting"}
+        if listening in LISTENER_DETAILS:
+            return {**result, "state": "idle", "listener": listening}
         return {**result, "state": "idle"}
     except (OSError, ValueError, KeyError, TypeError):
         return {"state": "error"}
