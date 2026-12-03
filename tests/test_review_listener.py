@@ -171,6 +171,42 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertIn("synthetic later", out)
 
+    def test_server_hook_reports_only_and_ignores_server_env(self):
+        import io
+        from contextlib import redirect_stderr
+
+        import serve
+
+        err = io.StringIO()
+        with (
+            patch.dict(os.environ, {"AE_HARNESS": "Other", "AE_SESSION_ID": "elsewhere"}),
+            patch.object(listener, "_spawn") as spawn,
+            redirect_stderr(err),
+        ):
+            serve._restore_listener(self.review)
+        spawn.assert_not_called()  # a detached listener would claim later submissions into a log
+        self.assertEqual(self.marks(), [])
+        report = json.loads(err.getvalue())
+        self.assertEqual(report["listener"], "missing")  # not binding-mismatch
+        self.assertIn("ensure-wait", report["action"])
+
+    def test_server_hook_is_silent_when_listener_alive(self):
+        import io
+        from contextlib import redirect_stderr
+
+        import serve
+
+        self.restore()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            serve._restore_listener(self.review)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_inspect_only_does_not_spawn(self):
+        with patch.object(listener, "_spawn") as spawn:
+            self.assertEqual(self.ensure(spawn=False)["state"], "missing")
+        spawn.assert_not_called()
+
     def test_in_progress_batch_is_not_preempted(self):
         store.handoff_submit(self.review, "synthetic claimed")
         store.handoff_claim(self.review, by="synthetic")

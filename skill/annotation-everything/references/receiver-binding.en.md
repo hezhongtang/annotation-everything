@@ -42,7 +42,7 @@ After the user explicitly chooses a new receiver, add `--replace` to its `bind` 
 
 ## Listener restore
 
-When the review service is started or continued, `serve.py` checks whether the bound session has a live `notes.py wait`. You can also run `notes.py ensure-wait REVIEW_DIR` in the bound session. There is one proof of life: a wait mark whose bindingId, harness and session id match the binding, whose `expiresAt` has not passed, and whose process is still running. A pid file, a successful launch or an online service does not count. States are alive, stale (mark expired but process present), exited (process gone; the mark is cleaned up) and missing.
+When the review service is started or continued, `serve.py` only reports whether the bound session has a live `notes.py wait` (using the binding's own identity, not the server's environment) and never spawns a listener, because a detached one would claim later submissions into a log nobody reads. Restore it by running `notes.py ensure-wait REVIEW_DIR` in the bound session. There is one proof of life: a wait mark whose bindingId, harness and session id match the binding, whose `expiresAt` has not passed, and whose process is still running. A pid file, a successful launch or an online service does not count. States are alive, stale (mark expired but process present), exited (process gone; the mark is cleaned up) and missing.
 
 - A missing, stale or exited listener is restored; an alive one is never duplicated.
 - A stopped review is not restored. Only an explicit start or continue resumes it.

@@ -3133,14 +3133,27 @@ def status(review_dir: Path, locale: str | None = None) -> int:
 
 # ---------- 审阅台账：list / forget ----------
 def _restore_listener(review_dir: Path) -> None:
-    """启动或续接审阅时，为绑定会话补回缺失的 wait 监听；绑定不符、已停止、处理中都不接管。"""
+    """启动或续接审阅时只报告绑定会话的监听状态，不在服务端后台拉起 wait。
+
+    后台 wait 会认领之后的提交并把批次写进无人读取的日志，所以恢复要由绑定会话自己执行
+    `notes.py ensure-wait`（前台）。这里用绑定自身的身份检查，不依赖服务进程的环境变量。
+    """
     try:
-        result = listener.ensure(review_dir)
-    except Exception as exc:  # 监听恢复失败不能拖垮服务启动
+        binding = wakeup.load_binding(review_dir)
+        identity = wakeup.binding_identity(binding) if binding else {}
+        result = listener.ensure(review_dir, identity.get("harness"), identity.get("sessionId"), spawn=False)
+    except Exception as exc:  # 监听检查失败不能拖垮服务启动
         result = {"state": "unsupported", "reason": type(exc).__name__}
-    if result["state"] not in ("unbound", "event-adapter", "alive"):
+    if result["state"] in listener.RESTORABLE or result["state"] in ("unsupported", "backlog-pending"):
         print(
-            json.dumps({"listener": result["state"], "reason": result.get("reason")}, ensure_ascii=False),
+            json.dumps(
+                {
+                    "listener": result["state"],
+                    "reason": result.get("reason"),
+                    "action": f"{fsutil.join_cli([sys.executable, str(Path(listener.SCRIPT)), 'ensure-wait', str(review_dir)])}",
+                },
+                ensure_ascii=False,
+            ),
             file=sys.stderr,
         )
 
