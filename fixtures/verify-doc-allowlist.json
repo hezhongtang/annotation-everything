@@ -82,6 +82,12 @@
       "basis": "仅单层枚举当前审阅 analysis/<分析标识>/events.jsonl，EVENTS_FILE 固定为 events.jsonl；再逐项校验标识与真实路径，不跟随符号链接，不读取仓库说明文档。"
     },
     {
+      "path": "skill/annotation-everything/scripts/listener.py",
+      "function": "_marks",
+      "source_sha256": "e836dcef33a8846bfe263b9bd9c57ddf287b35346127e03d61fed8a09989abcf",
+      "basis": "仅按 WAIT_PREFIX 单层查当前审阅目录中的等待标记 JSON，并核对文件名与进程号；wakeup.waiting_state 委托这里判断，不读取仓库说明文档。"
+    },
+    {
       "path": "skill/annotation-everything/scripts/notes.py",
       "function": "_snapshot",
       "source_sha256": "cca4b1a4d8d89bc60c4221341ed5edc5f045966ef06d3734f14942418b1f2f3b",
@@ -104,12 +110,6 @@
       "function": "_skill_files",
       "source_sha256": "7c3183973727edcb2b711d8fac5e9d05e57946fdf33f26f7e45a8bb24561c787",
       "basis": "仅扫描已指定的技能安装与缓存目录，产物固定为 SKILL.md。"
-    },
-    {
-      "path": "skill/annotation-everything/scripts/wakeup.py",
-      "function": "waiting_state",
-      "source_sha256": "80c1c5ec3146b78ff8a0112be61d899928bf3e95132045c0429807832aa106ac",
-      "basis": "仅按 WAIT_PREFIX 查审阅目录中的等待标记 JSON。"
     },
     {
       "path": "tests/test_ae_cli.py",
