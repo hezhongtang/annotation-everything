@@ -3154,15 +3154,26 @@ def _report_listener(review_dir: Path) -> None:
         if result.get("adapter") != "wait":
             return
         binding = wakeup.load_binding(review_dir)
-        command = fsutil.join_cli(listener.ensure_command(review_dir, binding))
+        command = _ensure_wait_cli(review_dir, binding)
+        # 只等批次或只等某一阶段的等待在跑：它接收一部分提交，分析轮次或另一阶段没人领
+        limited = result["state"] in listener.RESTORABLE and bool(result["limited"])
     except Exception as exc:  # 监听检查失败不能拖垮服务启动，但要说明无法确认
         print(T("serve.listener.checkFailed", reason=type(exc).__name__), file=sys.stderr)
         return
-    key = LISTENER_NOTICE.get(result["state"])
+    key = "serve.listener.limited" if limited else LISTENER_NOTICE.get(result["state"])
     if key:
-        print(T(key, command=command, pids=", ".join(str(p) for p in result["pids"])), file=sys.stderr)
+        pids = result["limited"] if limited else result["pids"]
+        print(T(key, command=command, pids=", ".join(str(p) for p in pids)), file=sys.stderr)
         if result["batch"] == "pending" and result["state"] in listener.RESTORABLE:
             print(T("serve.listener.backlog"), file=sys.stderr)
+    if result["limited"] and not limited:  # 监听进程之外，这些等待仍会抢先领取批次
+        print(T("serve.listener.limitedAlongside", pids=", ".join(str(p) for p in result["limited"])), file=sys.stderr)
+
+
+def _ensure_wait_cli(review_dir: Path, binding: dict[str, Any]) -> str:
+    """绑定会话照原样运行的 ensure-wait 命令。解释器写成 python3 / python：带空格的解释器路径要加引号，
+    放在行首时 PowerShell 会把它当成表达式，不能直接运行。"""
+    return f"{fsutil.python_cli()} {fsutil.join_cli(listener.ensure_command(review_dir, binding)[1:])}"
 
 
 # ---------- 审阅台账：list / forget ----------

@@ -746,12 +746,13 @@ def public_status(review, *, binding=_ANY_BINDING, handoff=None, manifest=None, 
 def waiting_state(review, binding) -> str:
     """这个绑定的监听状态（listener.py 的 alive / unresponsive / stale / exited / missing）。
 
-    存活判断只有 listener.listener_state 一处：监听锁被持有，或等待标记的文件名、归属、身份与有效期
-    都对得上且进程还活着。listener 依赖本模块，这里按需导入，避免循环导入。
+    存活判断只有 listener.listener_state 一处：监听锁的持有者，或私有、文件名、归属、身份与有效期都对得上
+    且进程还活着的等待标记。页面按 scope="any" 算：只等批次或只等某一阶段的认领等待也会接收提交，算「等待中」；
+    ensure-wait 只认接收全部提交的监听者。listener 依赖本模块，这里按需导入，避免循环导入。
     """
     import listener
 
-    return listener.listener_state(review, binding)[0]
+    return listener.listener_state(review, binding, scope="any")[0]
 
 
 # 页面上「未等待」时附带的监听细节：只报异常退出、标记过期与无响应，正常停止等待（missing）不另加说明

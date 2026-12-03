@@ -7,10 +7,12 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -22,10 +24,12 @@ os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")  # 测试不碰
 
 import analysis_store  # noqa: E402
 import fsutil  # noqa: E402
+import i18n  # noqa: E402
 import ledger  # noqa: E402
 import listener  # noqa: E402
 import notes as notes_cli  # noqa: E402
 import notes_store as store  # noqa: E402
+import review_overview  # noqa: E402
 import review_stop  # noqa: E402
 import serve  # noqa: E402
 import wakeup  # noqa: E402
@@ -76,6 +80,73 @@ class ListenerTests(unittest.TestCase):
         run = subprocess.run(self.argv(**kwargs), capture_output=True, text=True, env=CLEAN_ENV, timeout=30)
         return run.returncode, (json.loads(run.stdout) if run.stdout.strip().startswith("{") else run.stdout)
 
+    def wait_argv(self, *extra):
+        """A claiming `notes.py wait` of the bound identity started directly, not through ensure-wait."""
+        return [sys.executable, str(SCRIPTS / "notes.py"), "wait", str(self.review)] + (
+            ["--harness", HARNESS, "--session", SESSION] + list(extra)
+        )
+
+    def lock(self):
+        return listener.lock_path(self.review, self.binding["bindingId"])
+
+    def holding(self, seconds):
+        """Hold the listener lock in a thread, as another listener would, and release it after `seconds`."""
+        held = threading.Event()
+
+        def run():
+            with listener.hold(self.review, self.binding["bindingId"]) as ok:
+                self.assertTrue(ok)
+                held.set()
+                time.sleep(seconds)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.assertTrue(held.wait(5))
+        return thread
+
+    def hold_elsewhere(self):
+        """Another process takes the listener lock and has not written its own mark yet: a listener starting up."""
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import listener\n"
+            "with listener.hold(sys.argv[2], sys.argv[3]) as held:\n"
+            "    print('held' if held else 'busy', flush=True); sys.stdin.read()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code, str(SCRIPTS), str(self.review), self.binding["bindingId"]],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=CLEAN_ENV,
+        )
+        self.procs.append(proc)
+        self.assertEqual(proc.stdout.readline().strip(), "held")
+        return proc
+
+    def probing(self, seconds):
+        """A status probe holds the listener lock shared for `seconds`, as a descheduled or stopped one would."""
+        lock = self.lock()
+        lock.touch(mode=0o600)
+        started = threading.Event()
+
+        def probe():
+            with fsutil.flocked(lock, nonblocking=True, create=False):
+                started.set()
+                time.sleep(seconds)
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.assertTrue(started.wait(5))
+
+    def wait_for_mark(self, proc):
+        deadline = time.monotonic() + 15
+        while proc.pid not in self.live_pids() and time.monotonic() < deadline:
+            self.assertIsNone(proc.poll(), "wait exited before publishing its mark")
+            time.sleep(0.05)
+        return next(m for m in self.marks() if m["pid"] == proc.pid)
+
     def spawn(self, argv=None):
         proc = subprocess.Popen(
             argv or self.argv(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=CLEAN_ENV
@@ -109,12 +180,21 @@ class ListenerTests(unittest.TestCase):
         mark = {
             "version": 1,
             "pid": pid,
+            "stage": "any",
+            "events": "analysis",
             **wakeup.binding_identity(self.binding),
             "bindingId": self.binding["bindingId"],
         }
         path = ledger.wait_file(self.review, pid)
         path.write_text(json.dumps({**mark, **fields}), encoding="utf-8")
+        os.chmod(path, 0o600)  # wait writes its marks private; others are not trusted
         return path
+
+    def bystander(self):
+        """A live process that is not a waiter: stands in for a reused pid."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.procs.append(proc)
+        return proc.pid
 
     def server_notice(self):
         err = io.StringIO()
@@ -150,6 +230,9 @@ class ListenerTests(unittest.TestCase):
         for pid, body in ((101, "[]"), (102, '"x"'), (103, '{"pid": "103"}'), (104, "{")):
             ledger.wait_file(self.review, pid).write_text(body, encoding="utf-8")
         self.assertEqual(self.state(), "missing")
+        wrong_version = self.fake_mark(os.getpid(), version=2, expiresAt=time.time() + 60)
+        self.assertEqual(self.state(), "missing")
+        wrong_version.unlink()
         self.assertEqual(
             listener.public_status(self.review), {"state": "missing", "listener": "missing", "batch": "none"}
         )
@@ -243,11 +326,112 @@ class ListenerTests(unittest.TestCase):
         self.assertIn("ensure-wait", notice)
 
     def test_stale_mark_of_a_reused_pid_is_restored(self):
-        reused = self.fake_mark(os.getpid(), expiresAt=time.time() - 1)
-        self.addCleanup(reused.unlink)
+        reused = self.fake_mark(self.bystander(), expiresAt=time.time() - 1)
         self.assertEqual(self.state(), "stale")
         proc = self.start_listener()
         self.assertEqual(listener.listener_state(self.review, self.binding), ("alive", [proc.pid]))
+        self.assertFalse(reused.exists())  # dropped at takeover, so it cannot mislead a later one
+
+    # ---------- lock probes and the holder ----------
+    def test_a_status_probe_is_not_taken_for_a_listener(self):
+        lock = self.lock()
+        lock.touch(mode=0o600)
+        with fsutil.flocked(lock, nonblocking=True, create=False):  # a page or status probe holds it right now
+            self.assertEqual(self.state(), "missing")
+            self.assertEqual(listener.public_status(self.review)["listener"], "missing")
+        self.probing(0.05)
+        with listener.ensure(self.review, HARNESS, SESSION) as result:
+            self.assertEqual(result["state"], "restoring")  # took the lock once the probe let go
+
+    def test_a_stalled_status_probe_is_waited_out(self):
+        self.probing(listener.HOLD_SECONDS * 2.5)  # outlasts one attempt at the lock
+        with listener.ensure(self.review, HARNESS, SESSION) as result:
+            self.assertEqual(result["state"], "restoring")
+
+    def test_a_lock_that_stays_busy_without_a_listener_is_an_error(self):
+        with patch.object(listener, "RESERVE_SECONDS", 0.5):
+            self.probing(2)  # e.g. a stopped probe: nobody holds the lock exclusively
+            with listener.ensure(self.review, HARNESS, SESSION) as result:
+                self.assertEqual(result["state"], "lock-failed")  # never alive without a listener
+                self.assertTrue(result["reason"])
+        self.assertEqual(self.marks(), [])
+
+    def test_takeover_start_up_blames_no_reused_pid(self):
+        reused = self.bystander()
+        self.fake_mark(reused, expiresAt=time.time() - 1)  # left by a killed listener; its pid now runs something else
+        self.assertEqual(listener.listener_state(self.review, self.binding), ("stale", [reused]))
+        holder = self.hold_elsewhere()  # a new listener has the lock and has not written its mark yet
+        self.assertEqual(listener.listener_state(self.review, self.binding), ("alive", []))
+        code, out = self.cli()
+        self.assertEqual((code, out["state"], out["pids"]), (10, "alive", [holder.pid]), out)
+        self.assertNotIn(str(reused), self.server_notice())
+
+    def test_a_listener_on_its_way_out_is_replaced(self):
+        holder = self.hold_elsewhere()  # its mark is gone and it is about to let go of the lock, as wait exits
+        inspect = listener.inspect
+
+        def release_after_inspect(*args, **kwargs):
+            result = inspect(*args, **kwargs)  # it saw the holder: alive, no pids
+            threading.Timer(0.05, holder.stdin.close).start()
+            return result
+
+        with patch.object(listener, "HOLD_SECONDS", 5), patch.object(listener, "inspect", release_after_inspect):
+            with listener.ensure(self.review, HARNESS, SESSION) as result:
+                self.assertEqual((result["state"], result["listener"]), ("restoring", "exited"))
+
+    def test_a_broken_listener_lock_is_an_error_not_a_listener(self):
+        self.lock().mkdir()  # the lock file cannot be opened
+        code, out = self.cli()
+        self.assertEqual((code, out["state"]), (7, "lock-failed"), out)
+        self.assertTrue(out["reason"])
+        self.assertEqual(self.marks(), [])
+
+    @unittest.skipUnless(_POSIX, "file modes and symlinks are checked the POSIX way here")
+    def test_marks_that_are_not_private_are_ignored(self):
+        mark = self.fake_mark(os.getpid(), expiresAt=time.time() + 60)
+        self.assertEqual(self.state(), "alive")
+        os.chmod(mark, 0o644)  # a mark that others can read or write is not trusted
+        self.assertEqual(self.state(), "missing")
+        target = self.review / "elsewhere.json"
+        mark.rename(target)
+        os.chmod(target, 0o600)
+        mark.symlink_to(target)
+        self.assertEqual(self.state(), "missing")
+
+    # ---------- what the listener covers ----------
+    def test_a_waiter_that_misses_analysis_rounds_or_a_stage_is_not_the_listener(self):
+        for extra in ((), ("--events", "analysis", "--stage", "draft")):
+            with self.subTest(extra=extra):
+                waiter = self.spawn(self.wait_argv(*extra))
+                mark = self.wait_for_mark(waiter)
+                self.assertEqual(mark.get("events"), "analysis" if extra else None)
+                self.assertEqual(wakeup.receiver_status(self.review)["state"], "waiting")  # it does receive batches
+                self.assertEqual(listener.inspect(self.review, HARNESS, SESSION)["state"], "missing")
+                with patch.object(serve, "T", side_effect=lambda key, **kw: f"{key} {kw.get('pids')}"):
+                    self.assertEqual(self.server_notice().split(), ["serve.listener.limited", str(waiter.pid)])
+                with listener.ensure(self.review, HARNESS, SESSION) as result:
+                    # named, so that the agent can end one that an old host process left behind
+                    self.assertEqual((result["state"], result["limited"]), ("restoring", [waiter.pid]))
+                with_kill(waiter.pid)
+                waiter.communicate(timeout=10)
+
+    def test_a_full_wait_started_directly_is_the_listener(self):
+        waiter = self.spawn(self.wait_argv("--events", "analysis"))
+        mark = self.wait_for_mark(waiter)
+        self.assertEqual((mark["events"], mark["stage"]), ("analysis", "any"))
+        code, out = self.cli()
+        self.assertEqual((code, out["pids"]), (10, [waiter.pid]), out)
+        with_kill(waiter.pid)
+        waiter.communicate(timeout=10)
+        self.assertEqual(self.state(), "exited")
+
+    def test_overview_offers_ensure_wait_for_a_wait_binding(self):
+        rid = "2" * 16
+        self.assertEqual(
+            review_overview.wait_command(rid, hook=False, receiver={"adapter": "wait"}), "notes.py ensure-wait 22222222"
+        )
+        self.assertEqual(review_overview.wait_command(rid, hook=False, receiver=None), "notes.py wait 22222222")
+        self.assertIsNone(review_overview.wait_command(rid, hook=True, receiver={"adapter": "wait"}))
 
     # ---------- work reaches the bound session ----------
     def test_backlog_is_received_by_the_foreground_listener(self):
@@ -279,14 +463,14 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(self.state(), "missing")
 
     def test_ensure_wait_passes_wait_options(self):
+        identity = ["ensure-wait", str(self.review), "--harness", HARNESS, "--session", SESSION]
         with patch.object(notes_cli, "wait", return_value=0) as wait, redirect_stderr(io.StringIO()):
-            notes_cli.main(
-                ["ensure-wait", str(self.review), "--harness", HARNESS, "--session", SESSION]
-                + ["--timeout", "30", "--by", "synthetic-agent", "--stage", "review"]
-            )
-        args, kwargs = wait.call_args
+            notes_cli.main(identity + ["--timeout", "30", "--by", "synthetic-agent"])
+            args, kwargs = wait.call_args
+            with self.assertRaises(SystemExit):  # the listener always takes every stage
+                notes_cli.main(identity + ["--stage", "review"])
         self.assertEqual(args[1], 30)
-        self.assertEqual((kwargs["by"], kwargs["stage"], kwargs["events"]), ("synthetic-agent", "review", "analysis"))
+        self.assertEqual((kwargs["by"], kwargs["stage"], kwargs["events"]), ("synthetic-agent", "any", "analysis"))
 
     def test_ensure_wait_waits_with_the_callers_identity(self):
         with patch.object(notes_cli, "wait", return_value=0) as wait, redirect_stderr(io.StringIO()):
@@ -297,21 +481,42 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(self.state(), "missing")  # the listener lock is released with the listener
 
     # ---------- service start / continue ----------
+    def printed_command(self):
+        """The ensure-wait command the server prints: a plain interpreter name, then the binding's own arguments."""
+        return f"{fsutil.python_cli()} {fsutil.join_cli(listener.ensure_command(self.review, self.binding)[1:])}"
+
     def test_server_notice_command_runs_as_printed(self):
         notice = self.server_notice()  # the server's own identity env must not matter
-        command = listener.ensure_command(self.review, self.binding)
-        self.assertIn(fsutil.join_cli(command), notice)
-        self.assertEqual(command[-4:], ["--harness", HARNESS, "--session", SESSION])
+        self.assertIn(self.printed_command(), notice)
+        argv = fsutil.split_cli(self.printed_command())
+        self.assertEqual(argv[-4:], ["--harness", HARNESS, "--session", SESSION])
         self.assertEqual(self.marks(), [])  # the server only reports; it never starts a waiter
-        self.start_listener(command)  # copied as printed, without any identity env
+        self.start_listener([sys.executable, *argv[1:]])  # copied as printed, without any identity env
+
+    def test_server_notice_command_starts_with_a_plain_interpreter_name(self):
+        # a quoted interpreter path at the start of a line is an expression in PowerShell, not a command
+        with patch.object(listener.sys, "executable", "/opt/Synthetic Python/bin/python3"):
+            with patch.object(serve, "T", side_effect=lambda key, **kw: kw.get("command", "")):
+                notice = self.server_notice()
+        self.assertTrue(notice.startswith(fsutil.python_cli() + " "), notice)
+        self.assertNotIn("Synthetic Python", notice)
 
     def test_server_notice_is_silent_when_listener_alive(self):
         self.start_listener()
         self.assertEqual(self.server_notice(), "")
 
+    def test_server_notice_names_limited_waiters_beside_a_listener(self):
+        self.start_listener()
+        waiter = self.spawn(self.wait_argv())  # takes only batches, e.g. one an old host process left behind
+        self.wait_for_mark(waiter)
+        with patch.object(serve, "T", side_effect=lambda key, **kw: f"{key} {kw.get('pids')}"):
+            self.assertEqual(self.server_notice().split(), ["serve.listener.limitedAlongside", str(waiter.pid)])
+        code, out = self.cli()
+        self.assertEqual((code, out["limited"]), (10, [waiter.pid]), out)
+
     def test_server_notice_mentions_backlog_and_in_progress(self):
         store.handoff_submit(self.review, "synthetic backlog")
-        command = fsutil.join_cli(listener.ensure_command(self.review, self.binding))
+        command = self.printed_command()
         with patch.object(serve, "T", side_effect=lambda key, **kw: key):
             notice = self.server_notice()
         self.assertEqual(notice.split(), ["serve.listener.missing", "serve.listener.backlog"])
@@ -343,6 +548,66 @@ class ListenerTests(unittest.TestCase):
         code, out = self.cli()
         self.assertEqual((code, out["state"]), (2, "unbound"))
         self.assertEqual(self.marks(), [])
+
+    # ---------- page and overview labels ----------
+    def test_page_and_overview_name_the_listener_detail(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required to execute viewer_template.html helpers")
+        source = (SCRIPTS / "viewer_template.html").read_text(encoding="utf-8")
+        messages = i18n.load_catalog("zh-CN")["messages"]
+        program = "\n".join(
+            [
+                "const M=" + json.dumps(messages, ensure_ascii=False) + ";",
+                "const uiLocale='zh-CN';",
+                "const tMsg=(k,p={})=>String(M[k]??k).replace(/\\{(\\w+)\\}/g,(_,n)=>String(p[n]??''));",
+                "const elements=new Map(); const $=id=>{if(!elements.has(id))elements.set(id,{textContent:'',"
+                "title:'',className:'',classList:{classes:new Set(),contains(x){return this.classes.has(x)},"
+                "toggle(x,f){if(f)this.classes.add(x);else this.classes.delete(x)},remove(x){this.classes.delete(x)}}});"
+                "return elements.get(id)};",
+                "const FILE=false; let mode='server', srvOld=false, agentDelivery=null, receiver=null, hand=null,"
+                " handDestination=null, handQueued=false;",
+                "const handUserMessage=()=>'';",
+                source[source.index("const DELIVERY_LABEL=") : source.index("let handMode=null;")],
+                source[
+                    source.index("function overviewReceiverText(row){") : source.index(
+                        "function overviewTempStale(row){"
+                    )
+                ],
+                """
+            const out = {}, who = {harness: 'H', sessionId: 'S', adapter: 'wait'};
+            const page = r => { receiver = r; renderReceiver(); return {text: $('receiver').textContent, title: $('receiver').title}; };
+            out.exited = page({...who, state: 'idle', listener: 'exited'});
+            out.idle = page({...who, state: 'idle'});
+            out.waiting = page({...who, state: 'waiting', listener: 'stale'});
+            mode = 'offline';
+            out.offline = page({...who, state: 'idle', listener: 'exited'});
+            mode = 'server';
+            const row = r => overviewReceiverText({hook: false, agentDelivery: {adapter: 'wait', state: 'bound', receiver: {...who, ...r}}});
+            out.overviewStale = row({state: 'idle', listener: 'stale'});
+            out.overviewIdle = row({state: 'idle'});
+            console.log(JSON.stringify(out));
+            """,
+            ]
+        )
+        probe = Path(self.temp.name) / "viewer_probe.js"
+        probe.write_text(program, encoding="utf-8")
+        run = subprocess.run([node, str(probe)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = json.loads(run.stdout)
+        idle, hint = messages["viewer.receiver.idle"], messages["viewer.receiver.idleHint"]
+        self.assertTrue(out["exited"]["text"].endswith(f"{idle} · {messages['viewer.receiver.listener.exited']}"))
+        self.assertIn(hint, out["exited"]["title"])
+        self.assertTrue(out["idle"]["text"].endswith(idle))  # a clean stop names no reason
+        self.assertIn(hint, out["idle"]["title"])
+        self.assertTrue(
+            out["waiting"]["text"].endswith(messages["viewer.receiver.waiting"])
+        )  # only "Not waiting" gets one
+        self.assertNotIn(hint, out["waiting"]["title"])
+        self.assertNotIn(messages["viewer.receiver.listener.exited"], out["offline"]["text"])
+        self.assertNotIn(hint, out["offline"]["title"])
+        self.assertTrue(out["overviewStale"].endswith(" · " + messages["viewer.receiver.listener.stale"]))
+        self.assertNotIn(" · ", out["overviewIdle"])
 
     def test_explicit_stop_keeps_listener_stopped_until_start(self):
         proc = self.start_listener()
