@@ -82,6 +82,10 @@ JSON 与 Markdown 导出都不包含分析问答、事件和问题树，JSON 不
 
 </details>
 
+### 使用 macOS 保险箱
+
+在终端创建和管理本机的 AES-256 加密保险箱。上锁会卸载加密卷，解锁后可访问保险箱里的文件。
+
 ## 快速开始
 
 **1. 用合成样例试用**
@@ -140,6 +144,7 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 | 命令 | 作用 |
 |---|---|
 | `ae.py install` / `upgrade` / `doctor` / `repair` / `uninstall` | 仓库根目录的管理命令：安装技能副本到 `~/.claude/skills/`（`--target <目录>` 装到其他技能目录的根；`--link codex,agents,zcode` 或 `名称=路径` 为其他 Agent 建指向副本的软链接）；`upgrade` 先检查并拒绝/停止运行中的服务后从仓库可靠手动升级（Windows 首期专用升级入口）；`doctor` 体检安装状态、运行状态、可选工具、开发环境（`--json` 输出结构化结果，含语言无关的 `status` / `category_id` 判定字段）；`repair` 先列计划，安全项自动修，`--forget-stale`/`--stop-orphans`/`--replace-with-links` 显式执行破坏性操作，`--dry-run` 只看计划；`uninstall` 删除技能副本和指向它的链接，默认保留审阅台账（`--purge` 一并删除，审阅目录任何情况下都不动；有 `serve.py` 在运行时拒绝，`--stop-servers` 先停止）。各子命令都接受 `--target <目录>` 定位自定义位置的副本；都可加 `--locale auto\|zh-CN\|en` 或设 `AE_LOCALE` 选界面语言 |
+| `ae.py vault` | 管理 macOS 保险箱。子命令包括 `create`、`unlock`、`lock`、`status [--json]`、`passwd` 和 `destroy`。改口令或删除前，先上锁。 |
 | `update.py auto` / `check` / `now` | 在 macOS/Linux 技能副本中检查正式版本并自动更新 / 只检查 / 立即检查并安装（Windows 首期跳过自动原地更新并引导改用 `ae.py upgrade`）；`auto` 由技能入口触发，最多每天一次 |
 | `verify.py plan` / `run` / `report` | 仓库根目录的统一验证入口：`plan` 解释将执行哪些组与命令，不启动测试（`plan --phase development` 还给出当前改动选测建议与回退原因）；`run` 执行并把结构化记录和原始日志写进 `.verify/`（已忽略），默认影子模式记录选测建议与完整检查的对照，并把当前仍有效的通过证据跨阶段引用给后续阶段（`--no-reuse` 强制全部重跑）；`report` 只读记录并展示证据链。组有 `unit`（完整单元）、`unit-related`（显式指定的相关单元，自动附带 `tests/test_i18n_catalog_contract.py` 的全局词典一致性契约）、`browser`（完整浏览器）、`serve-check`（服务安全自检）、`lint`（锁定 `ruff==0.17.5` 的全仓只读静态与格式检查；复现命令 `python3 verify.py _lint-runner` 依次执行 `ruff check .` 和 `ruff format --check .`，任一项失败返回 `1`）、`all`（按 `unit` → `serve-check` → `browser` 顺序执行）。字段契约见 [docs/verify/record-contract.md](docs/verify/record-contract.md)，选测策略见 [docs/verify/selection-strategy.md](docs/verify/selection-strategy.md) |
 | `build_viewer.py --report … [--script …] --out 审阅目录` | 从 HTML、DOCX、PPTX、本地 MP4 或单引擎视频工程生成对照页，文档可附讲稿。`--rebuild 审阅目录` 按上次记录的参数重新生成；`--locale auto`、`zh-CN` 或 `en` 设定界面语言，省略时新审阅保持中文，重建沿用已保存的选择 |
@@ -389,6 +394,8 @@ Agent 自动执行修复前，遇到 `--purge`、`--forget-stale`、`--stop-orph
 | 网络访问范围 | 审阅服务通过本机回环接口协调同机审阅。更新检查访问安装来源的 Git 远端，不上传审阅数据或遥测。页面嵌入本地图片和字体，阻止加载报告引用的外部资源 |
 | 数据留在本地 | 批注和对照页都保存在审阅人指定的审阅目录；本机的审阅台账 `~/.annotation-everything/` 只记录审阅标识、目录路径和端口 |
 
+保险箱使用 AES-256 加密的 macOS APFS 磁盘映像。解锁后，保险箱不会显示在 Finder 中，Spotlight 索引也已关闭。口令由审阅人亲自在交互式终端输入。解锁期间，接收会话可读取明文，内容会发往模型服务商。Agent 宿主的会话记录和外部程序打开文件留下的痕迹不在保险箱的保护范围内。忘记口令后，卷内数据无法恢复。SSD 上的残留数据无法保证彻底擦除。检测到保险箱时，`ae.py uninstall --purge` 会拒绝清除审阅台账。
+
 PR review 的全量验证包含 `serve.py check`，逐项检查以上约束；实现阶段不单独提前运行服务安全自检。
 
 报告安全漏洞的方式见 [SECURITY.md](SECURITY.md)。
@@ -536,12 +543,13 @@ skill/annotation-everything/       技能本体，安装时整体复制
 │   ├── analysis_store.py          分析存储：只追加事件、轮次推导与批注联动
 │   ├── export_format.py           批注交换格式：带标记的 Markdown 文法与 JSON 备份
 │   ├── ledger.py                  审阅台账：审阅标识、审阅目录和专属端口（含总览首页的保留端口）；服务状态文件与存活判断、复制目录判断
+│   ├── vault.py                   macOS 加密保险箱的生命周期与挂载路径检查
 │   ├── match.py                   在报告与讲稿之间查找对应句子
 │   ├── skill_sources.py           发现本机的技能目录
 │   ├── fsutil.py                  原子写入、文件锁和 CSP 脚本哈希的公共小工具
 │   └── check_pptx_fonts.py        PPTX 与 PDF 字体核查
 └── evals/                         技能评测用例，含生成、核验与改稿（供 skill-creator 使用）
-ae.py                             统一管理命令：install 安装技能副本，upgrade 手动升级，doctor 体检，repair 修复，uninstall 卸载
+ae.py                             统一管理命令：install 安装技能副本，upgrade 手动升级，doctor 体检，repair 修复，uninstall 卸载，vault 管理 macOS 保险箱
 verify.py                         统一验证入口：plan 解释范围，run 执行并记录，report 只读记录
 verify_selection.py               阶段选测与影子对照策略：版本化映射、保守回退与遗漏对照
 verify_evidence.py                证据复用策略：同输入同环境且当前有效的通过记录跨阶段引用

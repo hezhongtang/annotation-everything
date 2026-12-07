@@ -641,7 +641,7 @@ CASES = [
         [],
         {},
         2,
-        "usage: ae.py [-h] [--locale LANG] 子命令 ...\n缺少子命令（可选：install、upgrade、doctor、repair、uninstall）\n",
+        "usage: ae.py [-h] [--locale LANG] 子命令 ...\n缺少子命令（可选：install、upgrade、doctor、repair、uninstall、vault）\n",
         None,
     ),
     (
@@ -651,7 +651,7 @@ CASES = [
         ["--locale", "en"],
         {},
         2,
-        "usage: ae.py [-h] [--locale LANG] COMMAND ...\nMissing subcommand (choose from: install, upgrade, doctor, repair, uninstall)\n",
+        "usage: ae.py [-h] [--locale LANG] COMMAND ...\nMissing subcommand (choose from: install, upgrade, doctor, repair, uninstall, vault)\n",
         None,
     ),
     (
@@ -661,7 +661,7 @@ CASES = [
         ["no-such-subcommand"],
         {},
         2,
-        "usage: ae.py [-h] [--locale LANG] 子命令 ...\n未知的子命令：no-such-subcommand（可选：install、upgrade、doctor、repair、uninstall）\n",
+        "usage: ae.py [-h] [--locale LANG] 子命令 ...\n未知的子命令：no-such-subcommand（可选：install、upgrade、doctor、repair、uninstall、vault）\n",
         None,
     ),
     (
@@ -671,7 +671,7 @@ CASES = [
         ["--locale", "en", "no-such-subcommand"],
         {},
         2,
-        "usage: ae.py [-h] [--locale LANG] COMMAND ...\nUnknown subcommand: no-such-subcommand (choose from: install, upgrade, doctor, repair, uninstall)\n",
+        "usage: ae.py [-h] [--locale LANG] COMMAND ...\nUnknown subcommand: no-such-subcommand (choose from: install, upgrade, doctor, repair, uninstall, vault)\n",
         None,
     ),
     ("ae", "empty-locale", "zh", ["--locale", "", "doctor"], {}, 1, "", None),

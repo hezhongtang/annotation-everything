@@ -82,6 +82,10 @@ Neither JSON nor Markdown exports include analysis questions, events, or trees; 
 
 </details>
 
+### Lock files in a macOS vault
+
+Use the terminal to create and manage an AES-256 encrypted vault on macOS. Locking unmounts the volume. Files kept inside the vault are available after unlocking.
+
 ## Quick start
 
 **1. Try it on the bundled sample**
@@ -140,6 +144,7 @@ See the [English format reference](skill/annotation-everything/references/format
 | Command | What it does |
 |---|---|
 | `ae.py install` / `upgrade` / `doctor` / `repair` / `uninstall` | Management commands run from the repository root: install the skill copy into `~/.claude/skills/` (`--target <dir>` for another skills root; `--link codex,agents,zcode` or `name=path` symlinks it into other agents' skill directories); `upgrade` stops/refuses active services first and performs a reliable manual upgrade from the checkout (required for Phase 1 Windows); `doctor` checks installation, runtime, optional tools and dev environment (`--json` for structured output); `repair` prints a plan first, fixes safe items automatically, `--forget-stale`/`--stop-orphans`/`--replace-with-links` run the destructive ones explicitly, `--dry-run` only prints; `uninstall` removes the skill copy and the links pointing at it, keeps the review ledger by default (`--purge` deletes it too; review directories are never touched; a running `serve.py` blocks uninstall unless `--stop-servers` stops it first). All subcommands accept `--target <dir>` to locate a custom copy |
+| `ae.py vault` | macOS vault commands. Use `create`, `unlock`, `lock`, `status [--json]`, `passwd` or `destroy`. Lock the vault before changing its password or deleting it. |
 | `update.py auto` / `check` / `now` | Check and automatically install a release / only check / check and install immediately from the skill copy on macOS/Linux (Phase 1 Windows skips auto-install and defers to `ae.py upgrade`); the skill entry runs `auto` at most once a day |
 | `verify.py plan` / `run` / `report` | Unified verification entry run from the repository root: `plan` explains the groups and commands without starting anything (`plan --phase development` also shows what the current changes should run, why, and when it falls back to the full check); `run` executes and writes structured records plus raw logs into `.verify/` (git-ignored), records the shadow comparison between the suggested selection and the full gate by default, and lets later stages reference currently valid passing evidence (`--no-reuse` forces a full rerun); `report` only reads records and shows the evidence chain. Groups: `unit` (full unit), `unit-related` (explicitly named cases, always augmented with the global dictionary contract in `tests/test_i18n_catalog_contract.py`), `browser` (full browser), `serve-check` (server security self-check), `lint` (pinned `ruff==0.17.5` full-repo read-only lint and format check; reproducible command `python3 verify.py _lint-runner`, running both `ruff check .` and `ruff format --check .` and returning `1` if either fails), `all` (runs `unit` → `serve-check` → `browser` in order). Field contract: [docs/verify/record-contract.md](docs/verify/record-contract.md), selection strategy: [docs/verify/selection-strategy.md](docs/verify/selection-strategy.md) |
 | `build_viewer.py --report … [--script …] --out <review-dir>` | Build a review from HTML, DOCX, PPTX, a local MP4, or a single-engine video project. Documents accept optional speaker notes; `--rebuild <review-dir>` rebuilds it with the recorded options; `--locale auto`, `zh-CN`, or `en` sets the interface language. Omit it and a new review stays in Chinese; a rebuild keeps the saved choice |
@@ -389,6 +394,8 @@ Before an agent runs a repair with `--purge`, `--forget-stale`, `--stop-orphans`
 | Network access | Review servers coordinate through the local loopback interface. The updater contacts the installation's Git remote without sending review data or telemetry. The page embeds local images and fonts and blocks external report resources |
 | Your data stays local | Annotations and the review page live in the review directory you choose; the local review ledger `~/.annotation-everything/` records only review IDs, directory paths and ports |
 
+The vault uses a macOS APFS disk image encrypted with AES-256. It is hidden in Finder and Spotlight indexing is disabled after unlocking. The reviewer enters the password directly in an interactive terminal. When the vault is unlocked, a receiving session can read plaintext and send it to the model provider. Agent session history and traces left by external apps fall outside the vault’s protection. A forgotten password makes the vault contents unrecoverable. The vault provides no guarantee of secure erasure on an SSD. If a vault is present, `ae.py uninstall --purge` refuses to delete the review ledger.
+
 Full validation during PR review includes `serve.py check` to verify these constraints; server security checks are deferred to that stage during implementation.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
@@ -536,12 +543,13 @@ skill/annotation-everything/       the skill itself, copied as a whole on instal
 │   ├── analysis_store.py          append-only analysis events, round state and annotation links
 │   ├── export_format.py           annotation exchange format: the marked Markdown grammar and the JSON backup
 │   ├── ledger.py                  review ledger: review IDs, review directories and dedicated ports (including the overview home's reserved port); service status file and liveness check, copied-directory check
+│   ├── vault.py                   macOS encrypted vault lifecycle and mounted path checks
 │   ├── match.py                   finds matching sentences between the report and the speaker notes
 │   ├── skill_sources.py           discovers skill directories on this machine
 │   ├── fsutil.py                  shared helper for atomic writes, file locks and CSP script hashes
 │   └── check_pptx_fonts.py        PPTX and PDF font check
 └── evals/                         skill evaluations, including generation, verification and revisions (used with skill-creator)
-ae.py                             unified management command: install the skill copy, upgrade it manually, doctor checks it, repair fixes it, uninstall removes it
+ae.py                             unified management command: install the skill copy, upgrade it manually, doctor checks it, repair fixes it, uninstall removes it, vault manages the macOS vault
 verify.py                         unified verification entry: plan explains the scope, run executes and records, report only reads
 verify_selection.py               staged test selection and shadow comparison strategy: versioned mapping, conservative fallback and gap comparison
 verify_evidence.py                evidence reuse policy: valid same-input same-environment passes are referenced across stages

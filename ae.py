@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""annotation-everything 统一管理命令：安装技能副本、体检、修复。
+"""annotation-everything 统一管理命令：维护技能副本与管理保险箱。
 
 用法：
   python3 ae.py install [--target 目录]
@@ -17,6 +17,9 @@
   python3 ae.py uninstall [--purge] [--stop-servers] [--target 目录]
                                     # 删除技能副本与指向它的链接；默认保留审阅台账（--purge 一并删除），
                                     # 任何情况下不动审阅目录；检测到 serve.py 在运行会拒绝（--stop-servers 先结束）
+
+  python3 ae.py vault {create,unlock,lock,status,passwd,destroy}
+                                    # 管理 macOS 保险箱，status 可加 --json
 
   以上命令都可加 --locale auto|zh-CN|en（也可写在子命令后面）：界面语言优先用显式参数，
   再是环境变量 AE_LOCALE，都没有则中文；只有 auto 才读 LC_ALL / LC_MESSAGES / LANG。
@@ -36,6 +39,7 @@ import contextlib
 import dataclasses
 import datetime
 import errno
+import getpass
 import hashlib
 import http.client
 import importlib
@@ -52,6 +56,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -3152,6 +3157,8 @@ def purge_guard(home_dir: Path) -> Optional[str]:
     resolved = home_dir.resolve()
     if resolved == Path.home().resolve() or resolved == Path(resolved.root):
         return T("cli.ae.purge.homeAbnormal", path=home_dir)
+    if skill_module("vault").has_artifacts(resolved):
+        return T("cli.ae.purge.vault")
     try:
         review_dirs = ledger_review_dirs(home_dir)
     except CommandError as exc:
@@ -3195,6 +3202,7 @@ def is_ledger_file(name: str) -> bool:
         in (
             "reviews.json",
             ".reviews.lock",
+            ".vault.lock",
             "overview-home.json",
             ".overview-home-status.json",
             ".overview-home.html",
@@ -3312,6 +3320,86 @@ def cmd_uninstall(args) -> int:
     return 0
 
 
+def _vault_confirm(prompt: str, phrase: str) -> None:
+    error = skill_module("vault").VaultError
+    try:
+        with open("/dev/tty", "r", encoding="utf-8") as terminal:
+            if not terminal.isatty():
+                raise error("terminal-required")
+            print(prompt, file=sys.stderr, end="", flush=True)
+            answer = terminal.readline()
+    except (OSError, UnicodeError):
+        raise error("terminal-required") from None
+    if answer.removesuffix("\n") != phrase:
+        raise error("cancelled")
+
+
+def _vault_password(prompt_key: str) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(T(prompt_key))
+        except (EOFError, OSError, UnicodeError, getpass.GetPassWarning):
+            raise skill_module("vault").VaultError("terminal-required") from None
+
+
+def _vault_new_password() -> str:
+    password = _vault_password("cli.ae.vault.prompt.newPassword")
+    if password != _vault_password("cli.ae.vault.prompt.repeatPassword"):
+        raise skill_module("vault").VaultError("password-mismatch")
+    return password
+
+
+def _vault_create(box) -> None:
+    vault = skill_module("vault")
+    if box.status().exists:
+        raise vault.VaultError("already-exists")
+    for key in vault.NOTICE_KEYS:
+        print(T(key), file=sys.stderr)
+    _vault_confirm(T("cli.ae.vault.prompt.create"), "yes")
+    box.create(_vault_new_password())
+    print(T("cli.ae.vault.created"))
+
+
+def cmd_vault(args) -> int:
+    vault = skill_module("vault")
+    try:
+        box = vault.Vault(ledger_home())
+        if args.vault_command == "create":
+            _vault_create(box)
+        elif args.vault_command == "unlock":
+            status = box.status()
+            if not status.exists:
+                raise vault.VaultError("absent")
+            if status.unlocked:
+                raise vault.VaultError("already-unlocked")
+            print(T(box.unlock(_vault_password("cli.ae.vault.prompt.unlock")).message_key()))
+        elif args.vault_command == "lock":
+            print(T(box.lock().message_key()))
+        elif args.vault_command == "passwd":
+            box.require_locked()
+            old = _vault_password("cli.ae.vault.prompt.currentPassword")
+            box.change_password(old, _vault_new_password())
+            print(T("cli.ae.vault.passwordChanged"))
+        elif args.vault_command == "destroy":
+            with box.operation_lock():
+                box.require_locked()
+                phrase = vault.DESTROY_PHRASE
+                _vault_confirm(T("cli.ae.vault.prompt.destroy", phrase=phrase), phrase)
+                box.destroy()
+            print(T("cli.ae.vault.destroyed"))
+        else:
+            status = box.status()
+            print(json.dumps(status.as_dict()) if args.as_json else T(status.message_key()))
+    except KeyboardInterrupt:
+        print(T("vault.err.cancelled"), file=sys.stderr)
+        return 1
+    except vault.VaultError as exc:
+        print(exc.message(), file=sys.stderr)
+        return 1
+    return 0
+
+
 def _add_help(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS, help=T("cli.ae.opt.help"))
 
@@ -3379,6 +3467,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_uninstall.add_argument("--purge", action="store_true", help=T("cli.ae.cmd.uninstall.purge"))
     p_uninstall.add_argument("--stop-servers", action="store_true", help=T("cli.ae.cmd.uninstall.stopServers"))
     p_uninstall.set_defaults(handler=cmd_uninstall)
+    vault_errors = {
+        **ERROR_KEYS,
+        "invalid-choice": "cli.ae.vault.err.unknownCommand",
+        "missing-argument": "cli.ae.vault.err.missingCommand",
+    }
+    p_vault = sub.add_parser("vault", add_help=False, help=T("cli.ae.cmd.vault"), keys=vault_errors)
+    _add_help(p_vault)
+    _add_locale(p_vault)
+    vault_commands = p_vault.add_subparsers(dest="vault_command", required=True)
+    for name in ("create", "unlock", "lock", "passwd", "destroy"):
+        command = vault_commands.add_parser(name, add_help=False, help=T(f"cli.ae.cmd.vault.{name}"))
+        _add_help(command)
+        _add_locale(command)
+        command.set_defaults(handler=cmd_vault)
+    p_status = vault_commands.add_parser("status", add_help=False, help=T("cli.ae.cmd.vault.status"))
+    _add_help(p_status)
+    _add_locale(p_status)
+    p_status.add_argument("--json", action="store_true", dest="as_json", help=T("cli.ae.cmd.vault.json"))
+    p_status.set_defaults(handler=cmd_vault)
     return parser
 
 
