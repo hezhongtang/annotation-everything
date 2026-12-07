@@ -1,6 +1,7 @@
 """审阅台账：本机所有已知审阅的登记簿（按审阅标识记录审阅目录与专属端口）。
 
-位置：环境变量 AE_HOME 指定的目录，默认 ~/.annotation-everything/（目录 0700，文件 0600）。
+台账根可由调用方用 root 指定。省略时使用 AE_HOME，未设置则用 ~/.annotation-everything/（目录 0700，文件 0600）。
+同一台账根存放审阅条目、写锁与总览保留端口记录。
 只存审阅标识、审阅目录路径、专属端口；审阅名、运行状态等一律现场从审阅目录读，业务信息不离开审阅目录。
 
 台账只是索引，事实以审阅目录为准：
@@ -59,8 +60,8 @@ OVERVIEW_START_LOCK_FILE = ".overview-home-start.lock"  # 并发首次启动的�
 VIDEO_RENDERS_DIR = "video-renders"  # 引擎渲染来源凭据目录（仅存 {root,engine,entry,inputs,sha256}，不算审阅业务数据）
 
 
-def overview_port_file() -> Path:
-    return home() / OVERVIEW_PORT_FILE
+def overview_port_file(*, root: str | Path | None = None) -> Path:
+    return home(root=root) / OVERVIEW_PORT_FILE
 
 
 def _read_overview_port(path: Path) -> int | None:
@@ -72,14 +73,16 @@ def _read_overview_port(path: Path) -> int | None:
     return port if isinstance(port, int) and not isinstance(port, bool) and 1024 <= port <= 65535 else None
 
 
-def overview_reserved_port() -> int | None:
+def overview_reserved_port(*, root: str | Path | None = None) -> int | None:
     """保留端口记录里的端口；没有记录或记录不合法返回 None（读失败不挡主流程，与台账读取同款降级）。"""
-    return _read_overview_port(overview_port_file())
+    return _read_overview_port(overview_port_file(root=root))
 
 
-def ensure_home() -> Path:
+def ensure_home(*, root: str | Path | None = None) -> Path:
     """台账目录（不存在就按 0700 创建）：首页的启动锁、页面、运行状态与保留记录都写在这里。"""
-    return _ensure_home()
+    h = home(root=root)
+    h.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return h
 
 
 # 界面语言只有进程级一个来源（见 i18n.set_locale）：入口设置一次，台账与技能发现等各模块
@@ -114,17 +117,19 @@ def _reject_unc_path(raw: str | Path) -> None:
         raise LedgerError(f"Unsupported UNC or device path: {raw}")
 
 
-def home() -> Path:
-    env = os.environ.get("AE_HOME")
-    if env:
-        _reject_unc_path(env)
-        return Path(env).expanduser().resolve()
+def home(*, root: str | Path | None = None) -> Path:
+    """解析台账根，不创建目录。"""
+    if root is None:
+        root = os.environ.get("AE_HOME") or None
+    if root is not None:
+        _reject_unc_path(root)
+        return Path(root).expanduser().resolve()
     return Path.home() / ".annotation-everything"
 
 
-def overview_host_id() -> str:
+def overview_host_id(*, root: str | Path | None = None) -> str:
     """同一台账目录的首页标识固定，不把台账路径放进页面或健康响应。"""
-    digest = hashlib.sha256(os.fsencode(home().resolve())).hexdigest()
+    digest = hashlib.sha256(os.fsencode(home(root=root).resolve())).hexdigest()
     return f"{HOST_KIND_OVERVIEW}-{digest}"
 
 
@@ -202,12 +207,6 @@ def pid_alive(pid: int) -> bool:
         return True
 
 
-def _ensure_home() -> Path:
-    h = home()
-    h.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return h
-
-
 def _empty() -> dict[str, Any]:
     return {"version": 1, "reviews": {}}
 
@@ -241,17 +240,19 @@ def _write(path: Path, doc: dict[str, Any]) -> None:
 
 
 @contextlib.contextmanager
-def _edit(*, rollback: Callable[[], None] | None = None) -> Iterator[dict[str, Any]]:
-    """在台账文件锁下读改写：多个 serve / build 同时分配端口也不会撞号。"""
+def _edit(
+    *, root: str | Path | None = None, rollback: Callable[[], None] | None = None
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """在选定台账根的文件锁下读改写，同时返回根路径供保留端口读写。"""
     _refresh_locale()
-    h = _ensure_home()
+    h = ensure_home(root=root)
     with fsutil.flocked(h / LOCK_FILE, exclusive=True):
         path = h / LEDGER_FILE
         doc = _read(path)
         before = json.dumps(doc, sort_keys=True)
         writing = False
         try:
-            yield doc
+            yield h, doc
             if json.dumps(doc, sort_keys=True) != before:
                 writing = True
                 _write(path, doc)
@@ -262,16 +263,16 @@ def _edit(*, rollback: Callable[[], None] | None = None) -> Iterator[dict[str, A
             raise
 
 
-def load() -> dict[str, Any]:
-    return _read(home() / LEDGER_FILE)
+def load(*, root: str | Path | None = None) -> dict[str, Any]:
+    return _read(home(root=root) / LEDGER_FILE)
 
 
-def entries() -> dict[str, dict[str, Any]]:
-    return load()["reviews"]
+def entries(*, root: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    return load(root=root)["reviews"]
 
 
-def get(rid: str) -> dict[str, Any] | None:
-    return entries().get(rid)
+def get(rid: str, *, root: str | Path | None = None) -> dict[str, Any] | None:
+    return entries(root=root).get(rid)
 
 
 def _set_dir(reviews: dict[str, Any], rid: str, d: str) -> dict[str, Any]:
@@ -290,24 +291,29 @@ def _set_dir(reviews: dict[str, Any], rid: str, d: str) -> dict[str, Any]:
     return e
 
 
-def register(rid: str, review_dir: Path) -> dict[str, Any]:
+def register(rid: str, review_dir: Path, *, root: str | Path | None = None) -> dict[str, Any]:
     """登记（或更新目录）一份审阅，返回它的条目。标识不合法时不登记。"""
     _refresh_locale()  # 标识非法的报错也可能先于任何读写发生，语言要已经定好
     if not RID.fullmatch(str(rid or "")):
         raise LedgerError(T("ledger.err.badRid", rid=rid))
     _reject_unc_path(review_dir)
     d = str(Path(review_dir).resolve())
-    with _edit() as doc:
+    with _edit(root=root) as (_, doc):
         return dict(_set_dir(doc["reviews"], rid, d))
 
 
-def owners() -> dict[int, str]:
+def owners(*, root: str | Path | None = None) -> dict[int, str]:
     """端口 → 拥有它的审阅标识。"""
-    return {e["port"]: rid for rid, e in entries().items() if e.get("port")}
+    return {e["port"]: rid for rid, e in entries(root=root).items() if e.get("port")}
 
 
 def assign_port(
-    rid: str, review_dir: Path, *, prefer: int | None = None, is_free: Callable[[int], bool] = lambda p: True
+    rid: str,
+    review_dir: Path,
+    *,
+    prefer: int | None = None,
+    is_free: Callable[[int], bool] = lambda p: True,
+    root: str | Path | None = None,
 ) -> int:
     """返回这份审阅的专属端口；还没有就分配一个，此后不变。
 
@@ -317,13 +323,13 @@ def assign_port(
     """
     _reject_unc_path(review_dir)
     d = str(Path(review_dir).resolve())
-    with _edit() as doc:
+    with _edit(root=root) as (h, doc):
         reviews = doc["reviews"]
         e = _set_dir(reviews, rid, d)
         if e.get("port"):
             return int(e["port"])
         taken = {x["port"] for k, x in reviews.items() if k != rid and x.get("port")}
-        reserved = _read_overview_port(overview_port_file())
+        reserved = _read_overview_port(h / OVERVIEW_PORT_FILE)
         if reserved is not None:
             taken.add(reserved)
         if prefer and 1024 <= prefer <= 65535 and prefer not in taken:
@@ -336,14 +342,14 @@ def assign_port(
         raise LedgerError(T("ledger.err.portsExhausted", base=BASE_PORT, end=BASE_PORT + MAX_SCAN - 1))
 
 
-def claim_port(rid: str, review_dir: Path, port: int) -> None:
+def claim_port(rid: str, review_dir: Path, port: int, *, root: str | Path | None = None) -> None:
     """把专属端口改成 port。端口归别的审阅或已保留给总览首页时拒绝（先 forget 那一份）。"""
     if not 1024 <= port <= 65535:
         raise LedgerError(T("ledger.err.portRange", port=port))
     _reject_unc_path(review_dir)
     d = str(Path(review_dir).resolve())
-    with _edit() as doc:
-        if _read_overview_port(overview_port_file()) == port:
+    with _edit(root=root) as (h, doc):
+        if _read_overview_port(h / OVERVIEW_PORT_FILE) == port:
             raise LedgerError(T("ledger.err.overviewPortTaken", port=port))
         for k, x in doc["reviews"].items():
             if k != rid and x.get("port") == port:
@@ -351,7 +357,9 @@ def claim_port(rid: str, review_dir: Path, port: int) -> None:
         _set_dir(doc["reviews"], rid, d)["port"] = port
 
 
-def assign_overview_port(*, prefer: int | None = None, is_free: Callable[[int], bool] = lambda p: True) -> int | None:
+def assign_overview_port(
+    *, prefer: int | None = None, is_free: Callable[[int], bool] = lambda p: True, root: str | Path | None = None
+) -> int | None:
     """总览首页的保留端口：记录已有就直接用；没有才在台账写锁内挑一个写进独立记录。
 
     prefer：首次分配时优先考虑的端口（缺省从 8765 起）。候选避开台账里审阅已认领的专属端口
@@ -359,9 +367,9 @@ def assign_overview_port(*, prefer: int | None = None, is_free: Callable[[int], 
     记录里的端口已被某个审阅认领（旧副本登记过同号专属端口）时返回 None：当次顺延，
     双方记录都保留，下次无显式端口时再次尝试保留地址。挑不到可用端口也返回 None。
     """
-    with _edit() as doc:
+    with _edit(root=root) as (h, doc):
         taken = {x["port"] for x in doc["reviews"].values() if x.get("port")}
-        path = overview_port_file()
+        path = h / OVERVIEW_PORT_FILE
         current = _read_overview_port(path)
         if current is not None:
             return None if current in taken else current
@@ -377,12 +385,12 @@ def assign_overview_port(*, prefer: int | None = None, is_free: Callable[[int], 
         return None
 
 
-def match(key: str) -> str:
+def match(key: str, *, root: str | Path | None = None) -> str:
     """按完整标识或唯一前缀（至少 4 位）找到台账里的审阅标识。"""
     key = str(key or "").strip().lower()
     if not RID_PREFIX.fullmatch(key):
         raise LedgerError(T("ledger.err.badKey", value=repr(key)))
-    hits = [rid for rid in entries() if rid.startswith(key)]
+    hits = [rid for rid in entries(root=root) if rid.startswith(key)]
     if not hits:
         raise LedgerError(T("ledger.err.noSuchKey", prefix=key))
     if len(hits) > 1:
@@ -392,9 +400,9 @@ def match(key: str) -> str:
     return hits[0]
 
 
-def forget(key: str) -> tuple[str, dict[str, Any]]:
-    rid = match(key)
-    with _edit() as doc:
+def forget(key: str, *, root: str | Path | None = None) -> tuple[str, dict[str, Any]]:
+    rid = match(key, root=root)
+    with _edit(root=root) as (_, doc):
         e = doc["reviews"].pop(rid, None)
     if e is None:
         raise LedgerError(T("ledger.err.gone", rid=rid))
@@ -890,8 +898,9 @@ def prune_stale(
     review_ids: Collection[str] | None = None,
     delete_metadata: bool = False,
     dry_run: bool = False,
+    root: str | Path | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """预览或清理失效条目；元数据删除先隔离并可回滚，身份不明或仍在运行时保护。"""
+    """预览或清理失效条目，按 under 限定审阅目录范围。元数据删除先隔离并可回滚，身份不明或仍在运行时保护。"""
     candidates: list[dict[str, Any]] = []
     removed: list[dict[str, Any]] = []
     metadata_preserved: list[dict[str, Any]] = []
@@ -900,12 +909,12 @@ def prune_stale(
     locked_directories: set[tuple[int, int]] = set()
     if under is not None:
         _reject_unc_path(under)
-    root = under.expanduser().resolve() if under is not None else None
+    scope = under.expanduser().resolve() if under is not None else None
     targets = set(review_ids) if review_ids is not None else None
     if dry_run:
-        preview = _prune_candidates(_read(home() / LEDGER_FILE), all_stale=all_stale, root=root, targets=targets)
+        preview = _prune_candidates(load(root=root), all_stale=all_stale, root=scope, targets=targets)
         if delete_metadata:
-            preview, skipped = _preview_metadata_prune(preview, root)
+            preview, skipped = _preview_metadata_prune(preview, scope)
         return {
             "candidates": preview,
             "removed": [],
@@ -915,8 +924,8 @@ def prune_stale(
             "skipped": skipped,
         }
     with contextlib.ExitStack() as stack:
-        with _edit(rollback=lambda: _rollback_quarantines(prepared)) as doc:
-            candidates = _prune_candidates(doc, all_stale=all_stale, root=root, targets=targets)
+        with _edit(root=root, rollback=lambda: _rollback_quarantines(prepared)) as (_, doc):
+            candidates = _prune_candidates(doc, all_stale=all_stale, root=scope, targets=targets)
             for row in candidates:
                 rid = row["reviewId"]
                 entry = doc["reviews"].get(rid)
@@ -933,7 +942,7 @@ def prune_stale(
                     removed.append(row)
                     continue
                 try:
-                    fd, confirmed = _open_metadata_dir(directory, root)
+                    fd, confirmed = _open_metadata_dir(directory, scope)
                 except _MetadataUnsafe as error:
                     skipped.append({**row, "reason": error.reason})
                     continue
@@ -1001,7 +1010,7 @@ def prune_stale(
     }
 
 
-def resolve_dir(arg: str | Path) -> Path:
+def resolve_dir(arg: str | Path, *, root: str | Path | None = None) -> Path:
     """命令行里的「审阅目录」参数：是已存在的路径就用它，否则当作审阅标识（或前缀）到台账里查目录。
 
     参数要按原样传进来（argparse 用 str，别用 Path：Path 会把 ./c71a、c71a/ 规整成 c71a）。
@@ -1018,8 +1027,8 @@ def resolve_dir(arg: str | Path) -> Path:
         or not RID_PREFIX.fullmatch(raw.strip().lower())
     ):
         return p
-    rid = match(str(arg))
-    return Path(entries()[rid]["dir"])
+    rid = match(str(arg), root=root)
+    return Path(entries(root=root)[rid]["dir"])
 
 
 def read_manifest(review_dir: Path) -> dict[str, Any]:
@@ -1097,12 +1106,12 @@ def entry_state(rid: str, e: dict[str, Any], manifest: dict[str, Any] | None = N
     return "ok" if manifest.get("reviewId") == rid else "mismatch"
 
 
-def try_register(rid: Any, review_dir: Path) -> str | None:
+def try_register(rid: Any, review_dir: Path, *, root: str | Path | None = None) -> str | None:
     """尽力登记；失败只返回一句警告，不抛错。"""
     if not RID.fullmatch(str(rid or "")):
         return None
     try:
-        register(str(rid), review_dir)
+        register(str(rid), review_dir, root=root)
         return None
     except CopiedDir as e:
         return T("ledger.err.notRegistered", detail=e)
