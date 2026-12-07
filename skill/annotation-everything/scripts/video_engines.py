@@ -601,7 +601,7 @@ def _private_evidence_directory(directory, *, create):
 
     try:
         if create:
-            ledger._ensure_home()
+            ledger.ensure_home()
             directory.mkdir(mode=0o700, exist_ok=True)
         fsutil.check_private_dir(directory, exact_mode=0o700)
     except OSError as exc:
