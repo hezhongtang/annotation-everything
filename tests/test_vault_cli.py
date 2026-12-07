@@ -122,6 +122,7 @@ class _VaultCLITestCase(unittest.TestCase):
         self.assertEqual(json.loads(status.stdout), {"exists": exists, "unlocked": unlocked})
 
 
+@unittest.skipUnless(os.name == "posix", "假保险箱用例需要 POSIX")
 class VaultCLI(_VaultCLITestCase):
     def test_status_without_a_vault_does_not_create_storage(self):
         result = self.run_ae("vault", "status", "--json")
@@ -129,7 +130,6 @@ class VaultCLI(_VaultCLITestCase):
         self.assertEqual(json.loads(result.stdout), {"exists": False, "unlocked": False})
         self.assertFalse(self.home.exists())
 
-    @unittest.skipUnless(os.name == "posix", "需要 POSIX 终端")
     def test_create_requires_disclosure_confirmation_and_matching_passwords(self):
         password = "synthetic-create-secret"
         result, output = self.terminal_ae("vault", "create", answers=[("yes", "no")])
@@ -160,7 +160,6 @@ class VaultCLI(_VaultCLITestCase):
         self.assertNotEqual(duplicate.returncode, 0)
         self.assertIn("保险箱已存在", duplicate.stderr)
 
-    @unittest.skipUnless(os.name == "posix", "需要 POSIX 终端")
     def test_unlock_requires_a_terminal_and_lock_preserves_an_occupied_mount(self):
         password = "synthetic-unlock-secret"
         self.create_vault(password)
@@ -191,7 +190,6 @@ class VaultCLI(_VaultCLITestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_status(exists=True, unlocked=False)
 
-    @unittest.skipUnless(os.name == "posix", "需要 POSIX 终端")
     def test_passwd_rejects_the_old_password_after_change(self):
         password, replacement = "synthetic-before-change", "合成新口令"
         self.create_vault(password)
@@ -218,7 +216,6 @@ class VaultCLI(_VaultCLITestCase):
         self.assertNotEqual(busy.returncode, 0)
         self.assertIn("ae.py vault lock", busy.stderr)
 
-    @unittest.skipUnless(os.name == "posix", "需要 POSIX 终端")
     def test_destroy_requires_the_exact_confirmation_phrase(self):
         self.create_vault("synthetic-destroy-secret")
         result, output = self.terminal_ae("vault", "destroy", answers=[("DESTROY VAULT", "yes")])
