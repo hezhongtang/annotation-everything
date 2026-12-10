@@ -9,6 +9,7 @@ import os
 import plistlib
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -37,8 +38,9 @@ NOTICE_KEYS = (
 class VaultError(Exception):
     """语言无关的保险箱错误。异常只携带固定原因，不携带后端输出。"""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, reviews: list[dict] | None = None):
         self.code = code
+        self.reviews = reviews or []
         super().__init__(code)
 
     def message(self) -> str:
@@ -148,6 +150,15 @@ def _password_bytes(password: str) -> bytes:
         return password.encode("utf-8")
     except UnicodeError:
         raise VaultError("invalid-password") from None
+
+
+def _port_is_free(port: int) -> bool:
+    with socket.socket() as listener:
+        try:
+            listener.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
 
 
 class _FakeVolume:
@@ -380,19 +391,22 @@ class Vault:
             raise VaultError("invalid-backend")
 
     @contextlib.contextmanager
-    def operation_lock(self):
+    def operation_lock(self, *, exclusive: bool = True):
         """串行化同一 AE_HOME 的生命周期操作。持锁期间复用当前线程的同一个 Vault 实例。"""
         pid = os.getpid()
         if getattr(self._held, "pid", None) == pid:
+            if exclusive and not self._held.exclusive:
+                raise VaultError("operation-failed")
             yield
             return
         with contextlib.ExitStack() as stack:
             try:
                 self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
-                stack.enter_context(fsutil.flocked(self.home / LOCK_NAME, exclusive=True, nofollow=True))
+                stack.enter_context(fsutil.flocked(self.home / LOCK_NAME, exclusive=exclusive, nofollow=True))
             except OSError:
                 raise VaultError("operation-failed") from None
             self._held.pid = pid
+            self._held.exclusive = exclusive
             try:
                 yield
             finally:
@@ -411,6 +425,8 @@ class Vault:
             raise VaultError("operation-failed") from None
 
     def create(self, password: str) -> VaultStatus:
+        import ledger
+
         secret = _password_bytes(password)
         with self.operation_lock():
             if self.status().exists:
@@ -419,8 +435,15 @@ class Vault:
                 with tempfile.TemporaryDirectory(prefix=".vault-create-", dir=self.home) as directory:
                     staged = Path(directory) / IMAGE_NAME
                     self._volume.create(staged, secret)
-                    staged.rename(self.image)
-            except OSError:
+                    ledger.reserve_vault_ports(is_free=_port_is_free, root=self.home)
+                    try:
+                        staged.rename(self.image)
+                    except OSError:
+                        ledger.release_vault_ports(root=self.home)
+                        raise
+            except ledger.VaultPortsUnavailable:
+                raise VaultError("ports-unavailable") from None
+            except (OSError, ledger.LedgerError):
                 raise VaultError("operation-failed") from None
             return VaultStatus(True, False)
 
@@ -470,12 +493,15 @@ class Vault:
             return status
 
     def destroy(self) -> VaultStatus:
+        import ledger
+
         with self.operation_lock():
             self.require_locked()
             try:
                 if _directory_exists(self.mount):
                     self.mount.rmdir()
                 shutil.rmtree(self.image)
-            except OSError:
+                ledger.release_vault_ports(root=self.home)
+            except (OSError, ledger.LedgerError):
                 raise VaultError("destroy-failed") from None
             return VaultStatus(False, False)

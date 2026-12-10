@@ -3375,7 +3375,8 @@ def cmd_vault(args) -> int:
                 raise vault.VaultError("already-unlocked")
             print(T(box.unlock(_vault_password("cli.ae.vault.prompt.unlock")).message_key()))
         elif args.vault_command == "lock":
-            print(T(box.lock().message_key()))
+            result = skill_module("vault_reviews").lock(box)
+            print(T(result.message_key()))
         elif args.vault_command == "passwd":
             box.require_locked()
             old = _vault_password("cli.ae.vault.prompt.currentPassword")
@@ -3396,6 +3397,20 @@ def cmd_vault(args) -> int:
         return 1
     except vault.VaultError as exc:
         print(exc.message(), file=sys.stderr)
+        for review in exc.reviews:
+            for component, code in review["reasons"].items():
+                component_key = f"viewer.stop.component.{component}"
+                component_label = T(component_key)
+                if component_label == component_key:
+                    component_label = component
+                reason_key = f"viewer.stop.reason.{code}"
+                reason = T(reason_key)
+                if reason == reason_key:
+                    reason = T("viewer.stop.reason.unknown", code=code)
+                print(
+                    T("vault.review.stopFailure", name=review["name"], component=component_label, reason=reason),
+                    file=sys.stderr,
+                )
         return 1
     return 0
 

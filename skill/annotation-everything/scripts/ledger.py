@@ -48,6 +48,7 @@ def wait_file(review_dir: Path, pid: int) -> Path:
 LOCK_FILE = ".reviews.lock"
 BASE_PORT = 8765
 MAX_SCAN = 500  # 分配专属端口时最多往后找多少个
+VAULT_PORT_COUNT = 32
 RID = re.compile(r"[0-9a-f]{16}")
 RID_PREFIX = re.compile(r"[0-9a-f]{4,16}")
 # 总览首页宿主：保留端口记录与运行状态都放在台账目录，独立于审阅条目（不登记成审阅、不改台账结构）
@@ -110,6 +111,14 @@ class LedgerError(Exception):
 
 class CopiedDir(LedgerError):
     """这个目录是从台账里登记的那份审阅复制来的（原目录还在、标识相同）：不让副本顶替原审阅的条目和专属端口。"""
+
+
+class UnknownReview(LedgerError):
+    """没有与审阅标识或前缀匹配的台账条目。"""
+
+
+class VaultPortsUnavailable(LedgerError):
+    """找不到可保留的保险箱端口段。"""
 
 
 def _reject_unc_path(raw: str | Path) -> None:
@@ -232,7 +241,26 @@ def _read(path: Path) -> dict[str, Any]:
                 if isinstance(port, int) and not isinstance(port, bool) and 1024 <= port <= 65535
                 else None,
             }
-    return {"version": 1, "reviews": clean}
+    result = {"version": 1, "reviews": clean}
+    if "vault" in doc:
+        ports = _vault_range(doc)
+        if not ports:
+            raise LedgerError(T("ledger.err.structure", path=path))
+        result["vault"] = {"portRange": [ports.start, ports.stop - 1]}
+    return result
+
+
+def _vault_range(doc: dict[str, Any]) -> range:
+    reservation = doc.get("vault")
+    pair = reservation.get("portRange") if isinstance(reservation, dict) else None
+    if (
+        isinstance(pair, list)
+        and len(pair) == 2
+        and all(type(port) is int for port in pair)
+        and 1024 <= pair[0] <= pair[1] <= 65535
+    ):
+        return range(pair[0], pair[1] + 1)
+    return range(0)
 
 
 def _write(path: Path, doc: dict[str, Any]) -> None:
@@ -275,6 +303,41 @@ def get(rid: str, *, root: str | Path | None = None) -> dict[str, Any] | None:
     return entries(root=root).get(rid)
 
 
+def vault_port_range(*, root: str | Path | None = None) -> range:
+    """从卷外台账读保险箱预留的闭区间，返回可迭代的端口。"""
+    return _vault_range(load(root=root))
+
+
+@contextlib.contextmanager
+def port_binding_reservations():
+    """Re-read reservations and keep them stable until the socket is bound."""
+    h = ensure_home()
+    with fsutil.flocked(h / LOCK_FILE, exclusive=False):
+        yield vault_port_range(root=h)
+
+
+def reserve_vault_ports(*, is_free: Callable[[int], bool], root: str | Path | None = None) -> range:
+    """在普通台账写锁下保留一段当前未分配、也未监听的端口。"""
+    with _edit(root=root) as (home_dir, doc):
+        reserved = _vault_range(doc)
+        if reserved:
+            return reserved
+        taken = {e["port"] for e in doc["reviews"].values()}
+        taken.add(_read_overview_port(home_dir / OVERVIEW_PORT_FILE))
+        contiguous = 0
+        for port in range(BASE_PORT + MAX_SCAN - 1, BASE_PORT - 1, -1):
+            contiguous = contiguous + 1 if port not in taken and is_free(port) else 0
+            if contiguous == VAULT_PORT_COUNT:
+                doc["vault"] = {"portRange": [port, port + contiguous - 1]}
+                return _vault_range(doc)
+        raise VaultPortsUnavailable(T("vault.err.ports-unavailable"))
+
+
+def release_vault_ports(*, root: str | Path | None = None) -> None:
+    with _edit(root=root) as (_, doc):
+        doc.pop("vault", None)
+
+
 def _set_dir(reviews: dict[str, Any], rid: str, d: str) -> dict[str, Any]:
     """取（或新建）条目并把目录更新为 d。d 是从登记在册的那份审阅复制来的副本：拒绝。
 
@@ -314,6 +377,7 @@ def assign_port(
     prefer: int | None = None,
     is_free: Callable[[int], bool] = lambda p: True,
     root: str | Path | None = None,
+    port_pool: range | None = None,
 ) -> int:
     """返回这份审阅的专属端口；还没有就分配一个，此后不变。
 
@@ -327,28 +391,40 @@ def assign_port(
         reviews = doc["reviews"]
         e = _set_dir(reviews, rid, d)
         if e.get("port"):
+            if port_pool is not None and e["port"] not in port_pool:
+                raise LedgerError(T("vault.err.invalid-review-port"))
             return int(e["port"])
         taken = {x["port"] for k, x in reviews.items() if k != rid and x.get("port")}
+        taken.update(_vault_range(doc))
         reserved = _read_overview_port(h / OVERVIEW_PORT_FILE)
         if reserved is not None:
             taken.add(reserved)
-        if prefer and 1024 <= prefer <= 65535 and prefer not in taken:
+        if prefer and 1024 <= prefer <= 65535 and prefer not in taken and (port_pool is None or prefer in port_pool):
             e["port"] = prefer
             return prefer
-        for p in range(BASE_PORT, BASE_PORT + MAX_SCAN):
+        candidates = range(BASE_PORT, BASE_PORT + MAX_SCAN) if port_pool is None else port_pool
+        for p in candidates:
             if p not in taken and is_free(p):
                 e["port"] = p
                 return p
+        if port_pool is not None:
+            raise VaultPortsUnavailable(T("vault.err.review-ports-exhausted"))
         raise LedgerError(T("ledger.err.portsExhausted", base=BASE_PORT, end=BASE_PORT + MAX_SCAN - 1))
 
 
-def claim_port(rid: str, review_dir: Path, port: int, *, root: str | Path | None = None) -> None:
+def claim_port(
+    rid: str, review_dir: Path, port: int, *, root: str | Path | None = None, port_pool: range | None = None
+) -> None:
     """把专属端口改成 port。端口归别的审阅或已保留给总览首页时拒绝（先 forget 那一份）。"""
     if not 1024 <= port <= 65535:
         raise LedgerError(T("ledger.err.portRange", port=port))
     _reject_unc_path(review_dir)
     d = str(Path(review_dir).resolve())
     with _edit(root=root) as (h, doc):
+        if port in _vault_range(doc):
+            raise LedgerError(T("vault.err.reserved-port", port=port))
+        if port_pool is not None and port not in port_pool:
+            raise LedgerError(T("vault.err.invalid-review-port"))
         if _read_overview_port(h / OVERVIEW_PORT_FILE) == port:
             raise LedgerError(T("ledger.err.overviewPortTaken", port=port))
         for k, x in doc["reviews"].items():
@@ -369,6 +445,7 @@ def assign_overview_port(
     """
     with _edit(root=root) as (h, doc):
         taken = {x["port"] for x in doc["reviews"].values() if x.get("port")}
+        taken.update(_vault_range(doc))
         path = h / OVERVIEW_PORT_FILE
         current = _read_overview_port(path)
         if current is not None:
@@ -387,12 +464,16 @@ def assign_overview_port(
 
 def match(key: str, *, root: str | Path | None = None) -> str:
     """按完整标识或唯一前缀（至少 4 位）找到台账里的审阅标识。"""
+    return match_entries(key, entries(root=root))
+
+
+def match_entries(key: str, items: dict[str, Any]) -> str:
     key = str(key or "").strip().lower()
     if not RID_PREFIX.fullmatch(key):
         raise LedgerError(T("ledger.err.badKey", value=repr(key)))
-    hits = [rid for rid in entries(root=root) if rid.startswith(key)]
+    hits = [rid for rid in items if rid.startswith(key)]
     if not hits:
-        raise LedgerError(T("ledger.err.noSuchKey", prefix=key))
+        raise UnknownReview(T("ledger.err.noSuchKey", prefix=key))
     if len(hits) > 1:
         raise LedgerError(
             T("ledger.err.ambiguousKey", prefix=key, hits=T("cli.ae.listSeparator").join(h[:8] for h in hits))

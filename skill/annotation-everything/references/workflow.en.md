@@ -101,6 +101,14 @@ For PPTX inputs, run `check_pptx_fonts.py input.pptx --locale en` before convers
 
 Rebuilding retains identity and annotations and remaps pages by stable keys. A copied review gets a new identity. An annotation whose page disappeared is marked orphaned; confirm its destination. Only the report and notes source files enter batch snapshots; upstream renderer changes need their own source-control review.
 
+### Private reviews in the vault
+
+- Any review directory inside the vault mount (`AE_HOME/mount.noindex/`) is handled as a **private review** and registered only in the **vault ledger** inside the volume. The ordinary review ledger stores only the vault's reserved port range (`vault.portRange`) and never records private review IDs, names, paths, or counts. Private reviews receive dedicated ports only from that reserved range; when the range is exhausted, startup fails with a prompt to move out or remove an unneeded private review.
+- When creating a private review from original materials outside the vault, `build_viewer.py` first copies the originals and used local assets into the vault's `materials/` area and prompts that the external originals can be deleted after verifying the copy. If original materials cannot be found inside the vault, registration as a private review is refused.
+- **Edit in-vault originals only**: always edit the in-vault source paths reported by `notes.py show`; never edit copies outside the vault.
+- **Never ask for, record, or enter the password, and never unlock the vault yourself**: unlocking (`ae.py vault unlock`) is performed only by the reviewer in an interactive terminal. While the vault is locked, `notes.py` (`claim`, `wait`, `show`) returns exit code 2 with `vault-locked` (“The vault is locked. Ask the reviewer to unlock it.”) for private review paths, and unknown review IDs append “If the review is in the vault, ask the reviewer to unlock it first.” Stop immediately and wait for the reviewer to unlock the vault before retrying. Once unlocked, lookup by review ID searches both ledgers and behaves the same as ordinary reviews.
+- Locking (`ae.py vault lock`) runs the review-stop lifecycle for every running private review inside the vault and detaches only after all reach “stopped”. If any private review is not fully stopped (for example, an active claimed batch remains) or the vault is still in use, locking reports “Could not lock the vault” with per-review reasons and keeps the vault unlocked.
+
 ### Review a video cut
 
 1. For an MP4, run `python3 "$S/build_viewer.py" --report cut.mp4 --out cut-review --locale en`. Start the service and open its local URL. The review keeps its own V1. Pause on a frame and mark the picture, or set the start and end of a range for a sound or timing note.

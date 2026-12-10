@@ -44,6 +44,8 @@ from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsutil  # noqa: E402
+import vault  # noqa: E402
+import vault_reviews  # noqa: E402
 
 PAGE_HEAD = re.compile(r"^###\s*第\s*(\d+)\s*页\s*[｜|]\s*(.*)$", re.M)
 PAGE_HEAD_EN = re.compile(r"^###\s*page\s*(\d+)\s*[｜|]\s*(.*)$", re.M | re.I)
@@ -449,7 +451,9 @@ class Assets:
     这样报告里写错的路径（例如 ../../.ssh/id_rsa）不会被悄悄塞进要分享出去的单文件页面。
     """
 
-    def __init__(self, root: Path, *, locale: str | None = None) -> None:
+    def __init__(
+        self, root: Path, *, locale: str | None = None, capture: bool = False, aliases: dict[str, str] | None = None
+    ) -> None:
         self.locale = locale
         if fsutil.is_unc_or_device_path(root, allow_local_extended=True):
             raise BuildError(f"Unsupported UNC or device path: {root}")
@@ -457,6 +461,9 @@ class Assets:
         self.cache: dict[Path, str] = {}
         self.warnings: list[str] = []
         self.total = 0
+        self.capture = capture
+        self.files: set[Path] = set()
+        self.aliases = dict(aliases or {})
 
     def local(self, ref: str, base: Path) -> Path | None:
         """解析本地引用；拒绝 UNC/设备路径并拦截超出允许目录的引用。"""
@@ -465,11 +472,23 @@ class Assets:
         if fsutil.is_unc_or_device_path(stripped) or fsutil.is_unc_or_device_path(raw_ref):
             self.warn(diag(self.locale, "build.asset.external", ref=stripped[:120]))
             return None
-        path = (base / raw_ref).resolve()
+        candidate = self.root / self.aliases[raw_ref] if raw_ref in self.aliases else base / raw_ref
+        path = candidate.resolve()
         if not path.is_relative_to(self.root):
             self.warn(diag(self.locale, "build.asset.outside", ref=ref[:120], root=self.root))
             return None
         return path
+
+    def include(self, ref: str, base: Path, path: Path) -> None:
+        """Remember source files consumed by the HTML preview, including supported absolute references."""
+        if not self.capture:
+            return
+        raw_ref = unquote(ref.strip().split("#", 1)[0].split("?", 1)[0]).strip()
+        if Path(raw_ref).is_absolute():
+            self.aliases[raw_ref] = path.relative_to(self.root).as_posix()
+        elif Path(os.path.abspath(base.resolve() / raw_ref)) != path:
+            raise vault.VaultError("unsafe-path")
+        self.files.add(path)
 
     def uri(self, ref: str, base: Path) -> str | None:
         r = ref.strip()
@@ -488,6 +507,7 @@ class Assets:
         if path is None:
             return None
         if path in self.cache:
+            self.include(r, base, path)
             return self.cache[path]
         if not path.is_file():
             self.warn(diag(self.locale, "build.asset.missing", ref=r[:120], base=base))
@@ -501,6 +521,7 @@ class Assets:
             self.warn(diag(self.locale, "build.asset.large", limit=MAX_ASSET // 1024 // 1024, path=path))
             return None
         data = f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()
+        self.include(r, base, path)
         self.cache[path] = data
         self.total += size
         return data
@@ -667,6 +688,7 @@ def report_parts(doc: str, report: Path, assets: Assets) -> tuple[str, str, list
         if f is None:
             continue
         if f.is_file():
+            assets.include(href, base, f)
             css_parts.append(assets.css(f.read_text(encoding="utf-8", errors="replace"), f.parent))
         else:
             assets.warn(diag(assets.locale, "build.asset.missingCss", ref=href))
@@ -725,6 +747,10 @@ def resolve_sources(
     import ledger
 
     m = manifest if manifest is not None else ledger.read_manifest(review_dir)
+    try:
+        root = vault_reviews.review_root(review_dir)
+    except vault.VaultError as exc:
+        raise BuildError(diag(locale, f"vault.err.{exc.code}")) from None
     problem = ledger.unsupported_format(m)
     if problem:  # 更高版本写下的报告格式：明确拒绝，不按普通文本读
         raise BuildError(problem)
@@ -733,7 +759,12 @@ def resolve_sources(
 
         try:
             version_id = str(m.get("video", {}).get("currentVersionId") or "V1")
-            return {"report": video_review.media_path(review_dir, m, version_id), "script": None}
+            media = video_review.media_path(review_dir, m, version_id)
+            if root is not None and (not media.is_file() or not vault.contains_path(media)):
+                raise BuildError(diag(locale, "vault.err.material-missing"))
+            return {"report": media, "script": None}
+        except vault.VaultError as exc:
+            raise BuildError(diag(locale, f"vault.err.{exc.code}")) from None
         except video_review.MediaError as exc:
             raise BuildError(diag(locale, "build.video.error", path=review_dir, reason=exc.localized(locale))) from exc
     if "sourcesRel" in m:  # 0.1 版格式：sources 是绝对路径
@@ -741,16 +772,21 @@ def resolve_sources(
     else:
         rel, absolute = m.get("sources") or {}, m.get("sourcesAbs") or {}
     out: dict[str, Path | None] = {}
-    for k in ("report", "script"):
-        cand = [review_dir / rel[k]] if rel.get(k) else []
-        cand += [Path(absolute[k])] if absolute.get(k) else []
-        hit = next((c.resolve() for c in cand if c.is_file()), None)
-        if hit is None and cand:
-            tried = diag(locale, "build.source.listSep").join(str(c) for c in cand)
-            raise BuildError(
-                diag(locale, "build.source.missing", kind=diag(locale, "cli.show.source." + k), paths=tried)
-            )
-        out[k] = hit
+    try:
+        for k in ("report", "script"):
+            cand = [review_dir / rel[k]] if rel.get(k) else []
+            cand += [Path(absolute[k])] if absolute.get(k) else []
+            hit = next((c.resolve() for c in cand if c.is_file() and (root is None or vault.contains_path(c))), None)
+            if hit is None and cand:
+                tried = diag(locale, "build.source.listSep").join(str(c) for c in cand)
+                raise BuildError(
+                    diag(locale, "build.source.missing", kind=diag(locale, "cli.show.source." + k), paths=tried)
+                )
+            out[k] = hit
+    except vault.VaultError as exc:
+        raise BuildError(diag(locale, f"vault.err.{exc.code}")) from None
+    if root is not None and out["report"] is None:
+        raise BuildError(diag(locale, "vault.err.material-missing"))
     return out
 
 
@@ -950,11 +986,58 @@ def build(
     no_reuse: bool = False,
     render_timeout: float | None = None,
 ) -> dict:
+    try:
+        with vault_reviews.operation(out) as root:
+            return _build(
+                report,
+                script,
+                out,
+                title,
+                sections_arg,
+                no_sections,
+                lenient,
+                asset_root,
+                name,
+                skills_from,
+                no_scan_skills,
+                locale,
+                video_composition,
+                reuse_movie,
+                no_reuse,
+                render_timeout,
+                root,
+            )
+    except vault.VaultError as exc:
+        raise BuildError(diag(locale, f"vault.err.{exc.code}")) from None
+
+
+def _build(
+    report,
+    script,
+    out,
+    title,
+    sections_arg,
+    no_sections,
+    lenient,
+    asset_root,
+    name,
+    skills_from,
+    no_scan_skills,
+    locale,
+    video_composition,
+    reuse_movie,
+    no_reuse,
+    render_timeout,
+    root,
+) -> dict:
     for item in (report, script, out, asset_root, reuse_movie, *(skills_from or ())):
         _reject_unc_path(item)
+    import docx_review
     import i18n
     import ledger
     import notes_store
+    import pptx_report
+    import video_review
 
     preview = ledger.read_manifest(out) if out.exists() else {}
     try:
@@ -964,21 +1047,48 @@ def build(
         )
     except i18n.LocaleError as exc:
         raise SystemExit(f"错误：{exc}") from exc
+    aliases = (preview.get("build") or {}).get("assetAliases")
+    aliases = {key: val for key, val in aliases.items() if isinstance(val, str)} if isinstance(aliases, dict) else {}
+    copied_material = False
+    if root is not None:
+        if report.is_dir():
+            raise vault.VaultError("private-engine")
+        is_html = not (
+            video_review.is_mp4(report)
+            or docx_review.is_word_like(report)
+            or pptx_report.is_pptx(report)
+            or pptx_report.is_ppt(report)
+        )
+        outside_assets = asset_root is not None and not vault.contains_path(asset_root)
+        scanner = None
+        try:
+            if is_html and report.is_file() and (not vault.contains_path(report) or outside_assets):
+                scanner = Assets(
+                    asset_root or report.resolve().parent, locale=locale_choice, capture=True, aliases=aliases
+                )
+                try:
+                    report_parts(report.read_text(encoding="utf-8"), report, scanner)
+                except UnicodeDecodeError:
+                    raise BuildError(diag(locale_choice, "build.report.notText", path=report)) from None
+                aliases = scanner.aliases
+            report, script, asset_root, copied_material = vault_reviews.copy_materials(
+                root, report, script, asset_root=asset_root, assets=scanner.files if scanner is not None else None
+            )
+        except OSError:
+            raise vault.VaultError("material-copy-failed") from None
     if notes_store.video_recovery_pending(out, preview) and ledger.copied_from(out, preview):
         raise BuildError(diag(locale_choice, "build.source.pendingRecovery"))
     # 生成侧的提示按本次选择的语言写；没选就是中文（旧审阅、旧调用）。auto 在这里定成具体语言
     warn_catalog = i18n.catalog(i18n.resolve_locale(locale_choice, system_languages=i18n.system_languages()))
-    assets = Assets(asset_root or report.resolve().parent, locale=locale_choice)
+    assets = Assets(asset_root or report.resolve().parent, locale=locale_choice, aliases=aliases)
+    if copied_material:
+        assets.warn(diag(locale_choice, "vault.review.externalOriginal"))
     assets.root_fs = None
-    import docx_review
-    import pptx_report
-
     docx_meta: dict | None = None
     docx_paragraphs: list[dict] = []
     docx_lang = ""
     pptx_meta: dict | None = None
     video_meta: dict | None = None
-    import video_review
 
     movie_for_v1: Path | None = None
     engine_result: dict | None = None
@@ -1361,6 +1471,8 @@ def build(
     if locale_choice is not None:
         manifest["locale"] = locale_choice
         manifest["build"]["locale"] = locale_choice
+    if aliases:
+        manifest["build"]["assetAliases"] = aliases
     with ledger.metadata_lock(out, exclusive=True):
         current = ledger.read_manifest(out)
         check_review_type(current)
@@ -1444,7 +1556,7 @@ def build(
                 continue
             if x["changed"]:
                 assets.warn(diag(locale_choice, "build.note.pptx.changed", id=x["id"], page=x["page"]))
-    register_review(rid, out, review_name, assets)
+    register_review(rid, out, review_name, assets, root=root)
     if assets.total > 40 * 1024 * 1024:
         assets.warn(diag(locale_choice, "build.asset.total", size=assets.total // 1024 // 1024))
     return {
@@ -1537,16 +1649,18 @@ def docx_view(meta: dict | None) -> dict | None:
     }
 
 
-def register_review(rid: str, out: Path, review_name: str, assets: Assets) -> None:
+def register_review(rid: str, out: Path, review_name: str, assets: Assets, *, root: Path | None = None) -> None:
     """登记到本机审阅台账；第一次登记时台账里已有同名的别的审阅就提醒（不拦）。台账出错只警告。"""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import ledger
 
+    if root is not None:
+        vault_reviews.require_materials(out)
     try:
-        known = ledger.get(rid) is not None
+        known = ledger.get(rid, root=root) is not None
     except (ledger.LedgerError, OSError):
         known = True
-    warn = ledger.try_register(rid, out)
+    warn = ledger.try_register(rid, out, root=root)
     if warn:
         assets.warn(warn)
         return
@@ -1555,7 +1669,7 @@ def register_review(rid: str, out: Path, review_name: str, assets: Assets) -> No
     try:
         same = [
             (k, e["dir"])
-            for k, e in ledger.entries().items()
+            for k, e in ledger.entries(root=root).items()
             if k != rid
             and ledger.entry_state(k, e) == "ok"
             and ledger.review_name(ledger.read_manifest(Path(e["dir"]))) == review_name
@@ -1619,10 +1733,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     a = ap.parse_args(argv)
     if a.rebuild:
-        m = ledger.read_manifest(a.rebuild)
-        if not m:
-            ap.error(t("build.cli.missingManifest", path=a.rebuild / "review.json"))
-        src, opt = resolve_sources(a.rebuild, m, locale=language), m.get("build") or {}
+        try:
+            with vault_reviews.operation(a.rebuild):
+                m = ledger.read_manifest(a.rebuild)
+                if not m:
+                    ap.error(t("build.cli.missingManifest", path=a.rebuild / "review.json"))
+                src, opt = resolve_sources(a.rebuild, m, locale=language), m.get("build") or {}
+        except vault.VaultError as exc:
+            raise BuildError(diag(language, f"vault.err.{exc.code}")) from None
         a.out, a.report, a.script = a.rebuild, src["report"], src["script"]
         a.title = a.title or opt.get("title")
         a.name = a.name or opt.get("name")
