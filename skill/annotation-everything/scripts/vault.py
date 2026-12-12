@@ -25,6 +25,7 @@ import i18n
 IMAGE_NAME = "vault.sparsebundle"
 MOUNT_NAME = "mount.noindex"
 LOCK_NAME = ".vault.lock"
+TEMP_DIR = ".tmp"
 DESTROY_PHRASE = "DESTROY VAULT"
 NOTICE_KEYS = (
     "vault.notice.modelProvider",
@@ -132,6 +133,19 @@ def _directory_exists(path: Path) -> bool:
     if not stat.S_ISDIR(info.st_mode):
         raise VaultError("unsafe-path")
     return True
+
+
+def clear_temp(mount: Path) -> None:
+    """清空卷内临时区 .tmp（每次解锁和上锁时调用）。它若是符号链接，只删链接本身，绝不跟进目标。"""
+    tmp = mount / TEMP_DIR
+    try:
+        info = tmp.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(tmp)
+    else:
+        tmp.unlink()
 
 
 def _same_location(path: Path, other: Path) -> bool:
@@ -461,6 +475,15 @@ class Vault:
                 self._volume.attach(self.image, self.mount, secret)
             except OSError:
                 raise VaultError("unlock-failed") from None
+            try:
+                clear_temp(self.mount)
+            except OSError:
+                # 临时区清不掉就不能算解锁：退回上锁，避免留下没有守护进程看管的已解锁卷。
+                try:
+                    self._volume.detach(self.image, self.mount)
+                except (OSError, VaultError):
+                    raise VaultError("unlock-cleanup-failed") from None
+                raise VaultError("unlock-failed") from None
         if getattr(self._held, "pid", None) is None:
             vault_daemon.start(self.home)
         return VaultStatus(True, True)
@@ -476,6 +499,9 @@ class Vault:
                 already_locked = True
             else:
                 already_locked = False
+                # 临时区清不掉不拦上锁：卸载后它只剩密文，下次解锁会再清一遍。
+                with contextlib.suppress(OSError):
+                    clear_temp(self.mount)
                 try:
                     self._volume.detach(self.image, self.mount)
                 except OSError:

@@ -224,7 +224,7 @@ def find_pdffonts() -> str:
     return "pdffonts"
 
 
-def installed_fonts() -> tuple[set[str], bool]:
+def installed_fonts(*, env: dict[str, str] | None = None) -> tuple[set[str], bool]:
     fc_list = which("fc-list")
     try:
         result = subprocess.run(
@@ -233,6 +233,7 @@ def installed_fonts() -> tuple[set[str], bool]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
             timeout=TOOL_TIMEOUT,
             check=False,
         )
@@ -250,7 +251,7 @@ def installed_fonts() -> tuple[set[str], bool]:
     return fonts, bool(result.stderr.strip())
 
 
-def pdf_fonts(path: Path) -> tuple[list[dict[str, str]], bool]:
+def pdf_fonts(path: Path, *, env: dict[str, str] | None = None) -> tuple[list[dict[str, str]], bool]:
     if not path.is_file():
         raise CheckError(T("font.err.pdfMissing"))
     try:
@@ -260,6 +261,7 @@ def pdf_fonts(path: Path) -> tuple[list[dict[str, str]], bool]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
             timeout=TOOL_TIMEOUT,
             check=False,
         )

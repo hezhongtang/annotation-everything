@@ -2086,6 +2086,90 @@ def overview_home_checks(browser, tmp: Path):
         desktop.close()
 
 
+class VaultSandbox:
+    """保险箱场景共用：独立 AE_HOME + fake 加密卷，负责建审阅、起服务和收尾上锁。"""
+
+    PASSWORD = "synthetic-e2e-vault-passphrase"
+
+    def __init__(self, tmp: Path, name: str):
+        self.home = tmp / (name + "-home")
+        self.home.mkdir()
+        self.mount = self.home / "mount.noindex"
+        self.procs: list[subprocess.Popen] = []
+        self.env = {
+            **os.environ,
+            "AE_HOME": str(self.home),
+            "AE_VAULT_BACKEND": "fake",
+            "AE_VAULT_FAKE_BUSY": "0",
+            "AE_VAULT_UNLOCK_BACKOFF_BASE": "0.1",
+        }
+        self.op(f"import vault; box = vault.Vault(); box.create({self.PASSWORD!r})")
+        self.unlock()
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess:
+        done = subprocess.run([sys.executable, *args], env=self.env, capture_output=True, text=True, timeout=30)
+        if done.returncode:
+            raise RuntimeError(f"保险箱场景命令失败（{args[0]}）：{done.stdout}{done.stderr}")
+        return done
+
+    def script(self, name: str, *args: str) -> subprocess.CompletedProcess:
+        return self._run(str(SCRIPTS / name), *args)
+
+    def op(self, code: str) -> None:
+        self._run("-c", f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); {code}")
+
+    def unlock(self) -> None:
+        self.op(f"import vault; vault.Vault().unlock({self.PASSWORD!r})")
+
+    def lock(self) -> None:
+        self.op("import vault, vault_reviews; vault_reviews.lock(vault.Vault())")
+
+    def build(self, directory: Path, name: str) -> str:
+        """用 fixtures/sample 建一份中文审阅，返回审阅标识。"""
+        sample = ("--report", str(FIXTURE / "report.html"), "--script", str(FIXTURE / "script.md"))
+        self.script(
+            "build_viewer.py", *sample, "--out", str(directory), "--name", name, "--locale", "zh-CN", "--no-scan-skills"
+        )
+        return json.loads((directory / "review.json").read_text(encoding="utf-8"))["reviewId"]
+
+    def _serve(self, status_file: Path, *args: str) -> int:
+        """起真实 serve.py，按它自己写下的运行状态取端口（隐私审阅的端口由保险箱端口段分配）。"""
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPTS / "serve.py"), *args, "--no-open"],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        CLEANUP.add(proc)
+        self.procs.append(proc)
+        end = time.monotonic() + 15
+        while time.monotonic() < end and proc.poll() is None:
+            try:
+                info = json.loads(status_file.read_text(encoding="utf-8"))
+                if info.get("pid") == proc.pid:
+                    return info["port"]
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        _, err = stop(proc)
+        raise RuntimeError("保险箱场景的服务没有就绪：" + (err or ""))
+
+    def serve_home(self) -> int:
+        return self._serve(self.home / ".overview-home-status.json", "overview", "--port", str(free_port()))
+
+    def serve_review(self, directory: Path) -> int:
+        return self._serve(directory / ".annotation-server.json", str(directory))
+
+    def close(self) -> None:
+        while self.procs:
+            stop(self.procs.pop())
+        try:
+            self.lock()
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            print(f"保险箱场景收尾上锁失败：{error}", flush=True)
+
+
 def vault_overview_checks(browser, tmp: Path):
     """总览保险箱（issue #236）：独立临时 AE_HOME + fake 加密卷，验证总览首页上锁/解锁、
     常驻告知与完整说明弹窗、隐私徽章与保险箱工作区筛选、归档、未能上锁逐份原因与对照页边界。"""
@@ -2093,135 +2177,24 @@ def vault_overview_checks(browser, tmp: Path):
         ok(True, "非 POSIX 平台跳过 fake 保险箱浏览器场景")
         return
 
-    vault_home = tmp / "vault-overview-home"
-    vault_home.mkdir()
-    vault_mount = vault_home / "mount.noindex"
     workspace = tmp / "vault-overview-ws"
     workspace.mkdir()
     subprocess.run(["git", "init", "-q", str(workspace)], check=True, capture_output=True)
-    password = "synthetic-e2e-vault-passphrase"
     ordinary_name = "普通样例审阅"
     private_name = "隐私样例审阅"
+    box = VaultSandbox(tmp, "vault-overview")
+    password = box.PASSWORD
     ordinary_dir = workspace / "ordinary-review"
-    private_dir = vault_mount / "private-review"
-    env = {
-        **os.environ,
-        "AE_HOME": str(vault_home),
-        "AE_VAULT_BACKEND": "fake",
-        "AE_VAULT_FAKE_BUSY": "0",
-        "AE_VAULT_UNLOCK_BACKOFF_BASE": "0.1",
-    }
-
-    def run_script(script_name: str, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [sys.executable, str(SCRIPTS / script_name), *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=20,
-        )
-
-    def vault_op(code: str) -> None:
-        subprocess.run(
-            [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); {code}"],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=20,
-        )
-
-    # 通过 fake 后端创建保险箱并临时解锁，建立一份普通审阅与一份隐私审阅，然后上锁
-    vault_op(f"import vault; box = vault.Vault(); box.create({password!r}); box.unlock({password!r})")
-    run_script(
-        "build_viewer.py",
-        "--report",
-        str(FIXTURE / "report.html"),
-        "--script",
-        str(FIXTURE / "script.md"),
-        "--out",
-        str(ordinary_dir),
-        "--name",
-        ordinary_name,
-        "--locale",
-        "zh-CN",
-        "--no-scan-skills",
-    )
-    run_script(
-        "build_viewer.py",
-        "--report",
-        str(FIXTURE / "report.html"),
-        "--script",
-        str(FIXTURE / "script.md"),
-        "--out",
-        str(private_dir),
-        "--name",
-        private_name,
-        "--locale",
-        "zh-CN",
-        "--no-scan-skills",
-    )
-    ordinary_rid = json.loads((ordinary_dir / "review.json").read_text(encoding="utf-8"))["reviewId"]
-    private_rid = json.loads((private_dir / "review.json").read_text(encoding="utf-8"))["reviewId"]
-    run_script(
-        "wakeup.py", "bind", private_rid, "--adapter", "wait", "--harness", "synthetic", "--session", "e2e-vault-s1"
-    )
-    vault_op("import vault, vault_reviews; vault_reviews.lock(vault.Vault())")
-
-    procs: list[subprocess.Popen] = []
-    status_file = vault_home / ".overview-home-status.json"
-
-    def start_vault_home() -> int:
-        port = free_port()
-        proc = subprocess.Popen(
-            [sys.executable, str(SCRIPTS / "serve.py"), "overview", "--no-open", "--port", str(port)],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        CLEANUP.add(proc)
-        procs.append(proc)
-        end = time.monotonic() + 15
-        while time.monotonic() < end and proc.poll() is None:
-            if status_file.exists():
-                try:
-                    if json.loads(status_file.read_text(encoding="utf-8")).get("port") == port:
-                        return port
-                except (OSError, ValueError):
-                    pass
-            time.sleep(0.05)
-        _, err = stop(proc)
-        raise RuntimeError("保险箱总览首页没有就绪：" + (err or ""))
-
-    def start_review_proc(target: Path) -> int:
-        port = free_port()
-        proc = subprocess.Popen(
-            [sys.executable, str(SCRIPTS / "serve.py"), str(target), "--no-open", "--port", str(port)],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        CLEANUP.add(proc)
-        procs.append(proc)
-        info_file = target / ".annotation-server.json"
-        end = time.monotonic() + 15
-        while time.monotonic() < end and proc.poll() is None:
-            if info_file.exists():
-                try:
-                    if json.loads(info_file.read_text(encoding="utf-8")).get("port") == port:
-                        return port
-                except (OSError, ValueError):
-                    pass
-            time.sleep(0.05)
-        _, err = stop(proc)
-        raise RuntimeError("审阅服务没有就绪：" + (err or ""))
+    private_dir = box.mount / "private-review"
+    ordinary_rid = box.build(ordinary_dir, ordinary_name)
+    private_rid = box.build(private_dir, private_name)
+    identity = ("--harness", "synthetic", "--session", "e2e-vault-s1")
+    box.script("wakeup.py", "bind", private_rid, "--adapter", "wait", *identity)
+    box.lock()
 
     ctx = browser.new_context(viewport={"width": 1440, "height": 1000})
     try:
-        home_port = start_vault_home()
+        home_port = box.serve_home()
         page = ctx.new_page()
         page.goto(f"http://127.0.0.1:{home_port}/")
         ready = wait_dom(
@@ -2373,7 +2346,7 @@ def vault_overview_checks(browser, tmp: Path):
         page.select_option("#localePick", "zh-CN")
 
         # 制造未完成批次，验证总览首页上锁失败时逐份展示原因，交回后正常上锁
-        priv_port = start_review_proc(private_dir)
+        priv_port = box.serve_review(private_dir)
         health = ctx.request.get(f"http://127.0.0.1:{priv_port}/api/health").json()
         binding_id = health["receiver"]["bindingId"]
         priv_headers = {
@@ -2391,7 +2364,7 @@ def vault_overview_checks(browser, tmp: Path):
             data={"message": "提交占位", "receiverBindingId": binding_id},
             headers=priv_headers,
         )
-        run_script("notes.py", "claim", private_rid, "--harness", "synthetic", "--session", "e2e-vault-s1")
+        box.script("notes.py", "claim", private_rid, "--harness", "synthetic", "--session", "e2e-vault-s1")
 
         page.click("#overviewVaultLock")
         lock_failed = wait_dom(
@@ -2410,7 +2383,7 @@ def vault_overview_checks(browser, tmp: Path):
         )
 
         # 交回批次后再次从总览首页上锁，隐私审阅消失且恢复已上锁状态
-        run_script(
+        box.script(
             "notes.py",
             "done",
             private_rid,
@@ -2436,7 +2409,7 @@ def vault_overview_checks(browser, tmp: Path):
         page.close()
 
         # 对照页总览视图边界：展示上锁状态和引导提示，但不提供越权的解锁或上锁控件
-        ord_port = start_review_proc(ordinary_dir)
+        ord_port = box.serve_review(ordinary_dir)
         review_page = ctx.new_page()
         review_page.goto(f"http://127.0.0.1:{ord_port}/#overview")
         ok(
@@ -2453,15 +2426,117 @@ def vault_overview_checks(browser, tmp: Path):
         )
         review_page.close()
     finally:
-        while procs:
-            stop(procs.pop())
-        try:
-            vault_op(
-                "import vault, vault_reviews; box = vault.Vault(); box.status().unlocked and vault_reviews.lock(box)"
-            )
-        except Exception:
-            pass
+        box.close()
         ctx.close()
+
+
+def vault_private_review_checks(browser, tmp: Path):
+    """隐私审阅对照页（issue #235）：不留浏览器存储、固定标题、关页提醒、断线只在内存暂存、file:// 只给提示。"""
+    if os.name != "posix":
+        ok(True, "非 POSIX 平台跳过 fake 保险箱浏览器场景")
+        return
+
+    private_name = "隐私样例审阅"
+    stored = "() => [...Object.keys(localStorage), ...Object.keys(sessionStorage)]"
+    box = VaultSandbox(tmp, "vault-private")
+    private_dir = box.mount / "private-review"
+    ordinary_dir = tmp / "vault-private-ordinary"
+    box.build(private_dir, private_name)
+    ordinary_rid = box.build(ordinary_dir, "普通样例审阅")
+    ctx = browser.new_context(viewport={"width": 1440, "height": 1000})
+    try:
+        port = box.serve_review(private_dir)
+        url = f"http://127.0.0.1:{port}/"
+        page = ctx.new_page()
+        dialogs: list[str] = []
+        page.on("dialog", lambda dialog: (dialogs.append(dialog.type), dialog.dismiss()))
+        response = page.goto(url)
+        ok(wait_mode(page, "server", condition="隐私审阅连上本机服务"), "隐私审阅经本机服务正常打开")
+        api = ctx.request.get(url + "api/notes")
+        ok(
+            response.headers.get("cache-control") == api.headers.get("cache-control") == "no-store",
+            "隐私审阅的页面与接口响应都带 no-store",
+        )
+        ok(
+            page.title() == "隐私审阅" and private_name in page.inner_text("#reviewTitle"),
+            "标签页标题固定为「隐私审阅」，审阅名只显示在页面内",
+        )
+        page.select_option("#localePick", "en")
+        ok(page.title() == "Private review", "切到英文后标签页标题仍不含审阅名")
+        page.select_option("#localePick", "zh-CN")
+
+        go_page(page, 3)
+        add_note(page, "隐私审阅的合成批注")
+        ok(
+            wait_until(lambda: len(disk_notes(private_dir)) == 1, page, 8, condition="批注写入保险箱内的审阅目录"),
+            "批注照常写入保险箱内的审阅目录",
+        )
+        ok(page.evaluate(stored) == [], "翻页、切换语言和写批注后，浏览器存储里没有任何内容")
+
+        # 没写完的草稿：关页提醒；清空后不再拦
+        page.click("#ntext")
+        page.fill("#ntext", "没写完的隐私草稿")
+        page.close(run_before_unload=True)
+        ok(
+            wait_until(lambda: dialogs == ["beforeunload"], page, 5, condition="草稿未提交时关页出现提醒")
+            and not page.is_closed()
+            and page.evaluate(stored) == [],
+            "有未写完的草稿时关页前提醒，草稿不进浏览器存储",
+        )
+        page.fill("#ntext", "")
+
+        # 服务断线：批注只在内存排队，关页提醒；服务恢复后自动补传
+        stop(box.procs.pop())
+        add_note(page, "断线时写的合成批注")
+        ok(
+            wait_dom(page, "() => pend.get().length === 1", 10, condition="断线批注进入内存队列")
+            and page.evaluate(stored) == [],
+            "断线批注只在内存排队，不进浏览器存储",
+        )
+        page.close(run_before_unload=True)
+        ok(
+            wait_until(lambda: len(dialogs) == 2, page, 5, condition="有未送达批注时关页出现提醒"),
+            "有未送达的批注时关页前提醒",
+        )
+        ok(box.serve_review(private_dir) == port, "重新启动后沿用原来的专属端口")
+        ok(
+            wait_until(lambda: len(disk_notes(private_dir)) == 2, page, 20, condition="服务恢复后补传断线批注")
+            and wait_dom(page, "() => pend.get().length === 0", 10, condition="补传后内存队列清空"),
+            "服务恢复后自动补传断线时的批注",
+        )
+        page.close(run_before_unload=True)
+        closed = time.monotonic() + 5
+        while not page.is_closed() and time.monotonic() < closed:
+            ctx.request.get(url + "api/health")  # 让 playwright 处理关页事件
+        ok(page.is_closed() and len(dialogs) == 2, "没有草稿和未送达批注时直接关页，不提醒")
+
+        # file:// 直接打开：只有提示，不展示内容
+        blocked = ctx.new_page()
+        blocked.goto((private_dir / "index.html").as_uri())
+        text = blocked.inner_text("body")
+        ok(
+            "请通过本机服务打开" in text
+            and private_name not in text
+            and blocked.locator("#slide, #nlist").count() == 0
+            and blocked.title() == "隐私审阅"
+            and blocked.evaluate(stored) == [],
+            "file:// 打开隐私审阅只显示提示，不展示内容，也不写存储",
+        )
+        blocked.close()
+
+        # 普通审阅不受影响：标题照旧，仍按审阅保存阅读位置
+        ordinary = ctx.new_page()
+        ordinary.goto(f"http://127.0.0.1:{box.serve_review(ordinary_dir)}/")
+        wait_mode(ordinary, "server", condition="普通审阅连上本机服务")
+        go_page(ordinary, 3)
+        ok(
+            ordinary.title() != "隐私审阅" and f"ae.{ordinary_rid}.page" in ordinary.evaluate(stored),
+            "普通审阅的标题和浏览器存储行为不变",
+        )
+        ordinary.close()
+    finally:
+        ctx.close()
+        box.close()
 
 
 def skill_search_checks(browser, tmp: Path):
@@ -11490,6 +11565,7 @@ SCENARIO_RUNNERS = {
     "poll-repaint": poll_repaint_checks,
     "overview-home": overview_home_checks,
     "vault-overview": vault_overview_checks,
+    "vault-private-review": vault_private_review_checks,
 }
 
 SCENARIO_STATUS_LABELS = {

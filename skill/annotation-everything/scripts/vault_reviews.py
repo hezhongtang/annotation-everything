@@ -14,7 +14,42 @@ import ledger
 import vault
 
 MATERIALS_DIR = "materials"
-TEMP_DIR = ".tmp"
+TEMP_DIR = vault.TEMP_DIR
+
+
+def temp_dir(root: Path, home: Path | None = None) -> Path:
+    """确保并返回卷内临时区 <mount>/.tmp。"""
+    tmp = root / TEMP_DIR
+    if not vault.contains_path(tmp, home) or tmp.is_symlink():
+        raise vault.VaultError("unsafe-path")
+    tmp.mkdir(mode=0o700, exist_ok=True)
+    if tmp.is_symlink() or not tmp.is_dir():
+        raise vault.VaultError("unsafe-path")
+    return tmp
+
+
+def temp_dir_for(*paths: Path | None, home: Path | None = None) -> Path | None:
+    """若任一路径位于保险箱内，返回卷内临时区；否则返回 None（走系统默认临时目录）。"""
+    in_vault = False
+    for item in paths:
+        if item is not None and vault.contains_path(Path(item), home):
+            in_vault = True
+    if not in_vault:
+        return None
+    mount = vault.mount_path(home)
+    if not mount.is_dir() or mount.is_symlink():
+        raise vault.VaultError("vault-locked")
+    return temp_dir(mount, home=home)
+
+
+def subprocess_temp_env(temp_root: Path, base: dict[str, str] | None = None) -> dict[str, str]:
+    """返回把 TMPDIR/TEMP/TMP 全指向卷内临时区的环境变量字典。"""
+    env = dict(os.environ if base is None else base)
+    target = str(temp_root)
+    env["TMPDIR"] = target
+    env["TEMP"] = target
+    env["TMP"] = target
+    return env
 
 
 def review_root(path: Path, home: Path | None = None) -> Path | None:

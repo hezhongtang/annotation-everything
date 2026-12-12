@@ -33,6 +33,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fsutil
 import i18n
+import vault
+import vault_reviews
 
 RENDER_SCHEMA = "ae-pptx-render/1"
 
@@ -46,10 +48,10 @@ def _t(loc: str, key: str, **params: object) -> str:
     return i18n.translate(i18n.catalog(loc), key, **params)
 
 
-def _version_of(binary: Path) -> str:
+def _version_of(binary: Path, *, env: dict[str, str] | None = None) -> str:
     """从 --version 首行解析出数字版本（如 24.8.4.2）；解析不出返回整行。"""
     try:
-        done = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=60)
+        done = subprocess.run([str(binary), "--version"], capture_output=True, text=True, env=env, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     first = (done.stdout or done.stderr).strip().splitlines()
@@ -93,25 +95,32 @@ def render_deck(path: Path, out_dir: Path, locale: str | None = None) -> dict:
         "diagnosis": [],
         "outDir": out_dir.name,
     }
+    out_dir = Path(out_dir)
+    temp_root = vault_reviews.temp_dir_for(path, out_dir)
+    version_env = vault_reviews.subprocess_temp_env(temp_root) if temp_root is not None else None
     soffice = _probe("AE_SOFFICE", "soffice", _SOFFICE_MAC_CANDIDATES)
     pdftoppm = _probe("AE_PDFTOPPM", "pdftoppm")
     if soffice is None:
         manifest["diagnosis"].append(_diagnose_missing(loc, "soffice", "AE_SOFFICE"))
     else:
-        version = _version_of(soffice)
+        version = _version_of(soffice, env=version_env)
         manifest["renderer"]["soffice"] = {"name": "LibreOffice", "version": version, "path": soffice.name}
     if pdftoppm is None:
         manifest["diagnosis"].append(_diagnose_missing(loc, "pdftoppm", "AE_PDFTOPPM"))
     else:
-        version = _version_of(pdftoppm)
+        version = _version_of(pdftoppm, env=version_env)
         manifest["renderer"]["pdftoppm"] = {"name": "poppler pdftoppm", "version": version, "path": pdftoppm.name}
     if soffice is None or pdftoppm is None:
         return manifest
 
-    out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="ae-pptx-render-") as workdir:
+    with tempfile.TemporaryDirectory(prefix="ae-pptx-render-", dir=temp_root) as workdir:
         work = Path(workdir)
+        proc_env = None
+        if temp_root is not None:
+            sub_tmp = work / "tmp"
+            sub_tmp.mkdir(mode=0o700, exist_ok=True)
+            proc_env = vault_reviews.subprocess_temp_env(sub_tmp)
         profile = (work / "lo-profile").as_uri()
         try:
             done = subprocess.run(
@@ -127,6 +136,7 @@ def render_deck(path: Path, out_dir: Path, locale: str | None = None) -> dict:
                 ],
                 capture_output=True,
                 text=True,
+                env=proc_env,
                 timeout=300,
             )
         except subprocess.TimeoutExpired:
@@ -146,6 +156,7 @@ def render_deck(path: Path, out_dir: Path, locale: str | None = None) -> dict:
                 [str(pdftoppm), "-png", "-r", str(RENDER_DPI), str(pdf), str(work / "page")],
                 capture_output=True,
                 text=True,
+                env=proc_env,
                 timeout=300,
             )
         except subprocess.TimeoutExpired:
@@ -208,7 +219,11 @@ def main(argv: list[str] | None = None) -> int:
     if not path.is_file():
         print(_t(loc, "pptxrender.fileMissing", path=str(path)), file=sys.stderr)
         return 2
-    manifest = render_deck(path, Path(args.out_dir), locale=loc)
+    try:
+        manifest = render_deck(path, Path(args.out_dir), locale=loc)
+    except vault.VaultError as exc:
+        print(f"{exc.code}: {_t(loc, f'vault.err.{exc.code}')}", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(manifest, ensure_ascii=False))
     else:

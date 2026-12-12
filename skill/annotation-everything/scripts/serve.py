@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import html
 import http.client
 import json
 import math
@@ -219,6 +220,29 @@ OVERVIEW_STATUS_FILE = ledger.OVERVIEW_STATUS_FILE  # 首页运行状态（pid/�
 OVERVIEW_START_LOCK_FILE = ledger.OVERVIEW_START_LOCK_FILE  # 并发首次启动的串行化锁（台账目录）
 
 
+_PRIVATE_META = '<meta name="ae-private" content="1">'
+_HEAD_TAG = re.compile(r"<head\b[^>]*>", re.I)
+_TITLE_TAG = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+
+
+def _ensure_private_page(html_text: str, locale: str) -> str:
+    """确保隐私审阅的对照页带隐私标记且标题不泄露真实审阅名。"""
+    if _PRIVATE_META not in html_text:
+        generator = '<meta name="generator" content="annotation-everything">'
+        if generator in html_text:
+            html_text = html_text.replace(generator, generator + "\n" + _PRIVATE_META, 1)
+        elif _HEAD_TAG.search(html_text):
+            html_text = _HEAD_TAG.sub(lambda m: m.group(0) + "\n" + _PRIVATE_META, html_text, count=1)
+        else:
+            html_text = _PRIVATE_META + "\n" + html_text
+    allowed = {i18n.Translator(lang)("viewer.private.title") for lang in i18n.SUPPORTED}
+    expected = html.escape(i18n.Translator(locale)("viewer.private.title"))
+    matched = _TITLE_TAG.search(html_text)
+    if matched and html.unescape(matched.group(1)).strip() not in allowed:
+        html_text = _TITLE_TAG.sub(lambda _: f"<title>{expected}</title>", html_text, count=1)
+    return html_text
+
+
 def csp_for(html_text: str) -> str:
     """只放行页面里的内联脚本（按内容 sha256），其余脚本、内联事件一律不执行。"""
     hashes = fsutil.script_hashes(html_text)
@@ -377,6 +401,9 @@ class ReviewServer(ThreadingHTTPServer):
         self.home_id = home_id  # 非 None：总览首页宿主（无审阅目录）；None：审阅宿主，行为与从前一致
         self.overview_under = Path(overview_under).expanduser().resolve() if overview_under else None
         self.review_dir = review_dir
+        self.is_private = (
+            review_dir is not None and home_id is None and vault_reviews.review_root(review_dir) is not None
+        )
         self.debug = debug
         if home_id is not None:
             # 首页宿主没有审阅：不读接收方绑定、不建保存保护登记；钩子参数只随配置记录，由 #159 的代启动继承。
@@ -675,7 +702,11 @@ class ReviewServer(ThreadingHTTPServer):
             if f is None:
                 return None
             raw = f.read_bytes()
-            return raw, csp_for(raw.decode("utf-8", errors="replace"))
+            text = raw.decode("utf-8", errors="replace")
+            if self.is_private:
+                text = _ensure_private_page(text, self.locale)
+                raw = text.encode("utf-8")
+            return raw, csp_for(text)
 
         return self._cached("index.html", read)
 
@@ -922,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _ident(self) -> dict[str, Any]:
         # name：审阅名。别的审阅的旧标签页连到这个端口时，据此告诉用户「这里现在是哪一份」（无 CORS 头，只有同源页面读得到）
-        return {
+        ident: dict[str, Any] = {
             "app": APP,
             "reviewId": self.server.review_id(),
             "name": self.server.review_name(),
@@ -931,6 +962,9 @@ class Handler(BaseHTTPRequestHandler):
             "features": FEATURES,
             "receiver": self._receiver(self.server.agent_binding),
         }
+        if self.server.is_private:
+            ident["private"] = True
+        return ident
 
     def _stop_status(self) -> None:
         d = self.server.review_dir
@@ -1326,6 +1360,8 @@ class Handler(BaseHTTPRequestHandler):
         return {}
 
     def _link_source_project(self, body: dict[str, Any]) -> None:
+        if self.server.is_private:
+            raise Reject(403, "private-source-project", self._t("vault.err.private-source-project"))
         entry = body.get("entry")
         payload = {"engine": body.get("engine"), "root": body.get("root"), "entry": entry}
         for key in ("media", "filename", "candidates"):
@@ -1339,6 +1375,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"sourceProject": sp, **self._ident()})
 
     def _confirm_source_project(self, body: dict[str, Any]) -> None:
+        if self.server.is_private:
+            raise Reject(403, "private-source-project", self._t("vault.err.private-source-project"))
         choice = body.get("choice")
         revision = body.get("proposalRevision")
         if not isinstance(revision, str) or not revision or (choice is not None and not isinstance(choice, str)):
@@ -1448,11 +1486,25 @@ class Handler(BaseHTTPRequestHandler):
             store.release_video_repair(d, seq=seq, version_id=version, review_id=claimed)
             self._json(200, {"handoff": self._handoff_state(full=False), **self._ident()})
         elif path == "/api/video/source-project" and cmd == "GET":
-            video = self.server.manifest().get("video")
-            self._json(
-                200,
-                {"sourceProject": video_source.public(video) if isinstance(video, dict) else None, **self._ident()},
-            )
+            if self.server.is_private:
+                self._json(
+                    200,
+                    {
+                        "sourceProject": None,
+                        "disabled": True,
+                        "reason": "private-source-project",
+                        **self._ident(),
+                    },
+                )
+            else:
+                video = self.server.manifest().get("video")
+                self._json(
+                    200,
+                    {
+                        "sourceProject": video_source.public(video) if isinstance(video, dict) else None,
+                        **self._ident(),
+                    },
+                )
         elif path == "/api/video/source-project" and cmd == "POST":
             body = self._expect_obj(self._body())
             self._link_source_project(body)

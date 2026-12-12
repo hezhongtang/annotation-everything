@@ -750,7 +750,7 @@ def resolve_sources(
     try:
         root = vault_reviews.review_root(review_dir)
     except vault.VaultError as exc:
-        raise BuildError(diag(locale, f"vault.err.{exc.code}")) from None
+        raise BuildError(f"{exc.code}: {diag(locale, f'vault.err.{exc.code}')}") from None
     problem = ledger.unsupported_format(m)
     if problem:  # 更高版本写下的报告格式：明确拒绝，不按普通文本读
         raise BuildError(problem)
@@ -784,7 +784,7 @@ def resolve_sources(
                 )
             out[k] = hit
     except vault.VaultError as exc:
-        raise BuildError(diag(locale, f"vault.err.{exc.code}")) from None
+        raise BuildError(f"{exc.code}: {diag(locale, f'vault.err.{exc.code}')}") from None
     if root is not None and out["report"] is None:
         raise BuildError(diag(locale, "vault.err.material-missing"))
     return out
@@ -1008,7 +1008,7 @@ def build(
                 root,
             )
     except vault.VaultError as exc:
-        raise BuildError(diag(locale, f"vault.err.{exc.code}")) from None
+        raise BuildError(f"{exc.code}: {diag(locale, f'vault.err.{exc.code}')}") from None
 
 
 def _build(
@@ -1050,9 +1050,13 @@ def _build(
     aliases = (preview.get("build") or {}).get("assetAliases")
     aliases = {key: val for key, val in aliases.items() if isinstance(val, str)} if isinstance(aliases, dict) else {}
     copied_material = False
+    has_engine_opts = video_composition is not None or reuse_movie is not None or no_reuse or render_timeout is not None
     if root is not None:
-        if report.is_dir():
+        if report.is_dir() or has_engine_opts:
             raise vault.VaultError("private-engine")
+    elif report.is_dir() and vault.contains_path(report):
+        raise vault.VaultError("private-engine")
+    if root is not None:
         is_html = not (
             video_review.is_mp4(report)
             or docx_review.is_word_like(report)
@@ -1363,8 +1367,10 @@ def _build(
     catalogs = {tag: i18n.catalog(tag)["messages"] for tag in i18n.SUPPORTED}
     report_html = re.search(r"<html\b[^>]*>", doc, re.I)
     report_language = attrs_of(report_html.group()).get("lang", "") if report_html else docx_lang
+    page_title = i18n.translate(warn_catalog, "viewer.private.title") if root is not None else final_title
     values = {
-        "TITLE": html.escape(final_title),
+        "TITLE": html.escape(page_title),
+        "PRIVATE_META": '\n<meta name="ae-private" content="1">' if root is not None else "",
         "INTRO": intro,
         "PAGES": _js(pages),
         "SECTIONS": _js(sections),
@@ -1395,7 +1401,7 @@ def _build(
 
     def render_page():
         page_html = re.sub(
-            r"__(TITLE|INTRO|PAGES|SECTIONS|NS|NAME|RID|RCSS|SECT|ROOTFS|SKILLS|ALWAYS|SKILL_CONTEXT|FULL_CHECK_COMPAT|CATALOGS|LOCALE|REPORT_LANG|DOCX|PPTX|VIDEO|OVERVIEW_HOME)__",
+            r"__(TITLE|PRIVATE_META|INTRO|PAGES|SECTIONS|NS|NAME|RID|RCSS|SECT|ROOTFS|SKILLS|ALWAYS|SKILL_CONTEXT|FULL_CHECK_COMPAT|CATALOGS|LOCALE|REPORT_LANG|DOCX|PPTX|VIDEO|OVERVIEW_HOME)__",
             lambda m: values[m.group(1)],
             template,
         )
@@ -1595,6 +1601,7 @@ def build_overview_home(out: Path, *, host_id: str, locale: str | None = None) -
     title = i18n.translate(ui_catalog, "viewer.overview.title")
     values = {
         "TITLE": html.escape(title),
+        "PRIVATE_META": "",
         "OVERVIEW_HOME": _js({"kind": ledger.HOST_KIND_OVERVIEW, "id": host_id}),
         "INTRO": "",
         "PAGES": _js([]),
@@ -1618,7 +1625,7 @@ def build_overview_home(out: Path, *, host_id: str, locale: str | None = None) -
     }
     # 一次性替换，避免注入内容里恰好出现占位符文字时被二次替换；CSP 要等脚本定稿后再算哈希
     page_html = re.sub(
-        r"__(TITLE|INTRO|PAGES|SECTIONS|NS|NAME|RID|RCSS|SECT|ROOTFS|SKILLS|ALWAYS|SKILL_CONTEXT|FULL_CHECK_COMPAT|CATALOGS|LOCALE|REPORT_LANG|DOCX|PPTX|VIDEO|OVERVIEW_HOME)__",
+        r"__(TITLE|PRIVATE_META|INTRO|PAGES|SECTIONS|NS|NAME|RID|RCSS|SECT|ROOTFS|SKILLS|ALWAYS|SKILL_CONTEXT|FULL_CHECK_COMPAT|CATALOGS|LOCALE|REPORT_LANG|DOCX|PPTX|VIDEO|OVERVIEW_HOME)__",
         lambda m: values[m.group(1)],
         TEMPLATE.read_text(encoding="utf-8"),
     )
@@ -1740,7 +1747,7 @@ def main(argv: list[str] | None = None) -> int:
                     ap.error(t("build.cli.missingManifest", path=a.rebuild / "review.json"))
                 src, opt = resolve_sources(a.rebuild, m, locale=language), m.get("build") or {}
         except vault.VaultError as exc:
-            raise BuildError(diag(language, f"vault.err.{exc.code}")) from None
+            raise BuildError(f"{exc.code}: {diag(language, f'vault.err.{exc.code}')}") from None
         a.out, a.report, a.script = a.rebuild, src["report"], src["script"]
         a.title = a.title or opt.get("title")
         a.name = a.name or opt.get("name")

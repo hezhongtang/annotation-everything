@@ -336,6 +336,14 @@ SCENARIOS: list[Scenario] = [
         isolation="独立临时 AE_HOME、浏览器上下文与审阅目录；不修改全局 os.environ['AE_HOME']，"
         "所有首页与审阅服务子进程在场景结束全部回收并确保卷已上锁，沿用 host-state 锁",
     ),
+    Scenario(
+        id="vault-private-review",
+        title="隐私审阅对照页：响应不缓存、标签页标题固定、批注与草稿不进浏览器存储、有草稿或未送达批注时关页提醒、"
+        "断线批注只在内存排队并在服务恢复后补传、file:// 打开只显示提示，普通审阅行为不变",
+        fixture="独立临时 AE_HOME 与 fake 加密卷后端，按 fixtures/sample 构建一份卷内隐私审阅和一份普通审阅；"
+        "服务为真实 serve.py 子进程",
+        isolation="独立临时 AE_HOME、浏览器上下文与审阅目录；服务子进程在场景结束全部回收并确保卷已上锁，沿用 host-state 锁",
+    ),
 ]
 
 SCENARIO_IDS: tuple[str, ...] = tuple(scenario.id for scenario in SCENARIOS)

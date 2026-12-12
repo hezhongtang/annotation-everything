@@ -22,10 +22,13 @@ import zipfile
 from build_viewer import BuildError, resolve_sources
 import docx_edit
 import docx_review
+import i18n
 import ledger
 import notes_store
 import review_stop
 import serve
+import vault
+import vault_reviews
 import wakeup
 import word_context
 import word_revisions
@@ -75,10 +78,25 @@ def paragraph_locations(root):
     return locations
 
 
+def _reject_private(review: Path | None = None, document: Path | None = None) -> None:
+    """Refuse Word task pane and --open-word for private reviews inside the vault."""
+    if review is not None:
+        raw = str(review)
+        if vault.contains_path(review):
+            raise vault.VaultError("private-word")
+        if not review.exists() and ledger.RID_PREFIX.fullmatch(raw.strip().lower()):
+            entry = vault_reviews.get(raw.strip().lower())
+            if entry and vault.contains_path(Path(entry["dir"])):
+                raise vault.VaultError("private-word")
+    if document is not None and vault.contains_path(document):
+        raise vault.VaultError("private-word")
+
+
 class Binding:
     """CLI-selected local identity; a request can never choose a directory, document or port."""
 
     def __init__(self, review, document):
+        _reject_private(Path(review), Path(document))
         self.review = review.resolve(strict=True)
         self.document = document.resolve(strict=True)
         self.canonical_document_key = hashlib.sha256(str(self.document).encode()).hexdigest()
@@ -356,6 +374,7 @@ class TaskpaneHandler(BaseHTTPRequestHandler):
 
 def open_in_word(document):
     """Open the verified original with the named desktop Word application."""
+    _reject_private(document=Path(document))
     if sys.platform == "darwin":
         opened = subprocess.run(["/usr/bin/open", "-b", "com.microsoft.Word", str(document)], capture_output=True)
         if opened.returncode == 0:
@@ -390,6 +409,7 @@ def main(argv=None):
     parser.add_argument("--open-word", action="store_true", help="Open the verified local DOCX in desktop Word")
     args = parser.parse_args(argv)
     try:
+        _reject_private(args.review, args.document)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(args.cert, args.key)
@@ -403,6 +423,10 @@ def main(argv=None):
             server.serve_forever()
     except KeyboardInterrupt:
         return 0
+    except vault.VaultError as exc:
+        lang = i18n.cli_locale(None)
+        print(f"{exc.code}: {i18n.Translator(lang)(f'vault.err.{exc.code}')}", file=sys.stderr)
+        return 2
     except (OSError, ValueError, BuildError, ledger.LedgerError, zipfile.BadZipFile, TypeError, AttributeError) as exc:
         if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
             print(f"Fixed port {PORT} is already in use.", file=sys.stderr)

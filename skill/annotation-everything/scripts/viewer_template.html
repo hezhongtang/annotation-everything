@@ -1,7 +1,7 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="__CSP__">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="generator" content="annotation-everything">
+<meta name="generator" content="annotation-everything">__PRIVATE_META__
 <title>__TITLE__</title>
 <style>
 :root{
@@ -517,6 +517,10 @@ body.panel-off #analysisTimeline{display:none}
 body.focus-mode.analysis-mode #analysisMain{display:flex;flex:1;padding:var(--ae-gap-28) 0 48px}
 body.focus-mode.analysis-mode #analysisPanel{display:none}
 @media(max-width:900px){#analysisBody{padding:var(--ae-space)}.analysis-heading{padding:var(--ae-space-lg)}#analysisError{padding:0 var(--ae-space)}#analysisTimeline{height:200px}}
+.private-file-block{flex:1;display:grid;place-items:center;padding:var(--ae-gap-24);background:var(--ae-bg);color:var(--ae-ink)}
+.private-file-card{max-width:460px;padding:var(--ae-gap-24);background:var(--ae-panel);border:1px solid var(--ae-line);border-radius:var(--ae-radius-lg);box-shadow:var(--ae-shadow);text-align:center}
+.private-file-card h1{margin:0 0 var(--ae-gap-10);font-size:var(--ae-heading);color:var(--ae-navy)}
+.private-file-card p{margin:0;font-size:var(--ae-body);line-height:1.6;color:var(--ae-mut)}
 </style></head><body>
 <header>
   <div class="brand" aria-hidden="true">AE</div><h1 id="reviewTitle">__TITLE__</h1>
@@ -737,13 +741,15 @@ const OVERVIEW_HOME=__OVERVIEW_HOME__;
 function pageSize(k){const p=P[k]||{};return{w:+p.w>0?+p.w:1280,h:+p.h>0?+p.h:720}}
 const PAGE_NS=new Set(P.map(q=>q.n));   // 报告页码：页面生命周期内不变，找失页批注时直接查
 const APP="annotation-everything", FILE=location.protocol==="file:";
+const PRIVATE=Boolean(document.querySelector('meta[name="ae-private"][content="1"]'));
 const CATALOGS=__CATALOGS__, REVIEW_LOCALE=__LOCALE__;
 const $=id=>document.getElementById(id);
-const LS={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},
-  set(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch(e){return false}},
-  del(k){try{localStorage.removeItem(k)}catch(e){}}};
+const memLS=new Map(), memSS=new Map();
+const LS={get(k,d){if(PRIVATE)return memLS.has(k)?JSON.parse(memLS.get(k)):d;try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},
+  set(k,v){if(PRIVATE){memLS.set(k,JSON.stringify(v));return true}try{localStorage.setItem(k,JSON.stringify(v));return true}catch(e){return false}},
+  del(k){if(PRIVATE){memLS.delete(k);return}try{localStorage.removeItem(k)}catch(e){}}};
 const K={notes:`ae.${RID}.notes`,meta:`ae.${RID}.meta`,page:`ae.${RID}.page`,pending:`ae.${RID}.queue`,legacyPending:`ae.${RID}.pending`,failed:`ae.${RID}.failed`,rejected:`ae.${RID}.rejected`,drafts:`ae.${RID}.drafts`,layout:`ae.${RID}.layout`,hide:"ae.hideResolved",lang:"ae.exportLang"};
-const SS={get(k,d){try{const v=sessionStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},set(k,v){try{sessionStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+const SS={get(k,d){if(PRIVATE)return memSS.has(k)?JSON.parse(memSS.get(k)):d;try{const v=sessionStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},set(k,v){if(PRIVATE){memSS.set(k,JSON.stringify(v));return}try{sessionStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
 let i=0;{const s=+LS.get(K.page,0);if(s>0&&s<=N)i=s-1}
 let notes=FILE?LS.get(K.notes,[]):[]; if(!Array.isArray(notes))notes=[];
 let mode=FILE?"file":"offline", rev=null, idx0=null, busy=0, editingId=null, composing=false, listStale=false, hideDone=!!LS.get(K.hide,false);
@@ -782,7 +788,8 @@ function resolveUi(choice){
   }
   return "zh-CN";
 }
-function savedLocale(){try{return localStorage.getItem(LOCALE_STORE)}catch(e){return null}}
+let memLocale=null;
+function savedLocale(){if(PRIVATE)return memLocale;try{return localStorage.getItem(LOCALE_STORE)}catch(e){return null}}
 function activeChoice(){
   const saved=savedLocale();
   if(typeof saved==="string" && saved.trim()){
@@ -845,6 +852,7 @@ function applyMessages(root){
 function applyLocale(){
   uiLocale=resolveUi(activeChoice());
   document.documentElement.lang=uiLocale;
+  if(PRIVATE) document.title=tMsg("viewer.private.title");
   $("reviewTitle").textContent=NAME;$("reviewTitle").title=NAME;
   const pick=$("localePick");
   if(pick){
@@ -906,7 +914,8 @@ function applyLocale(){
   analysisRenderKey="";analysisRoute();
 }
 $("localePick").addEventListener("change",()=>{
-  try{localStorage.setItem(LOCALE_STORE, $("localePick").value)}catch(e){}
+  if(PRIVATE) memLocale=$("localePick").value;
+  else try{localStorage.setItem(LOCALE_STORE, $("localePick").value)}catch(e){}
   applyLocale();
 });
 const MOD=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent)?"⌘":"Ctrl";
@@ -974,8 +983,10 @@ function trailText(x,last){const t=Array.isArray(x.trail)?x.trail.slice(-(last||
     return tMsg("viewer.batch.trail.entry",{action:shown,who:escH(who),batch:escH(batch),note:escH(note)})}).join(" → ")}
 const nowIso=()=>new Date().toISOString();
 function toast(t,ms){const e=$("toast");e.textContent=t;e.style.display="block";clearTimeout(toast.h);toast.h=setTimeout(()=>e.style.display="none",ms||2200)}
-P.forEach((p,k)=>{const o=document.createElement("option");o.value=k;o.textContent=tMsg("viewer.page",{page:p.n});$("jump").appendChild(o)});
-S.forEach(s=>{const b=document.createElement("button");b.textContent=s[0];b.onclick=()=>{const k=P.findIndex(p=>p.n>=s[1]);if(k>=0)go(k)};$("secs").appendChild(b)});
+if(!(PRIVATE&&FILE)){
+  P.forEach((p,k)=>{const o=document.createElement("option");o.value=k;o.textContent=tMsg("viewer.page",{page:p.n});$("jump").appendChild(o)});
+  S.forEach(s=>{const b=document.createElement("button");b.textContent=s[0];b.onclick=()=>{const k=P.findIndex(p=>p.n>=s[1]);if(k>=0)go(k)};$("secs").appendChild(b)});
+}
 
 
 // ---------- 布局：只在本浏览器按审阅保存显式选择；未选择的抽屉跟随窄屏默认值 ----------
@@ -1689,6 +1700,10 @@ function initSavePage(){
 }
 function savePageQueueEmpty(){
   queueSnap=null;
+  if(PRIVATE)return [K.pending,K.legacyPending,K.failed].every(key=>{
+    const value=LS.get(key,[]);
+    return Array.isArray(value)&&value.length===0;
+  });
   try{
     return [K.pending,K.legacyPending,K.failed].every(key=>{
       const value=JSON.parse(localStorage.getItem(key)??"[]");
@@ -1853,6 +1868,7 @@ function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().lengt
   const fb=$("dlFailed");if(fb)fb.style.display=f?"":"none";
   syncSrvBar();renderReviewStop();renderReceiver();analysisRouteLabels();renderFinalizeAll()}
 addEventListener("storage",e=>{
+  if(PRIVATE)return;
   invalidateExternal();   // 别的标签页改了这些键：外部审阅暂存的解析结果作废
   if(FILE&&e.key===K.notes){const v=LS.get(K.notes,[]);notes=Array.isArray(v)?v:[];refreshList()}   // 别的标签页改了：跟上
   else if(!FILE&&e.key===REVIEW_STOP_KEY){
@@ -1867,7 +1883,7 @@ addEventListener("storage",e=>{
 // 遍历与解析的结果缓存起来，storage 事件、本页导入或清理旧批注时失效；本页批注的变化只影响过滤，不必作废。
 let foundRaw=null, strayCache=null;
 function invalidateExternal(){foundRaw=null;strayCache=null}
-function foundRawSets(){if(foundRaw)return foundRaw;const out=[];
+function foundRawSets(){if(PRIVATE)return[];if(foundRaw)return foundRaw;const out=[];
   try{for(let k=0;k<localStorage.length;k++){const key=localStorage.key(k);
     const legacy=/^v7viewer\.notes\./.test(key), m=key&&key.match(/^ae\.(.+)\.notes$/);
     if(!legacy&&!(m&&m[1]!==RID))continue;
@@ -1880,7 +1896,7 @@ function foundSets(){const out=[],have=new Set(notes.map(x=>x.id)),keys=new Set(
     const fresh=s.arr.filter(x=>x&&x.page&&x.text&&!have.has(x.id)&&!keys.has(dedupKey(x)));
     if(fresh.length)out.push({key:s.key,items:fresh,title:s.meta&&s.meta.title||"",same:s.legacy||(s.meta&&s.meta.title===docTitle)})});
   return out}
-function strays(){if(strayCache)return strayCache;const by={};
+function strays(){if(PRIVATE)return[];if(strayCache)return strayCache;const by={};
   try{for(let k=0;k<localStorage.length;k++){const key=localStorage.key(k);
     const m=key&&key.match(/^ae\.([0-9a-f]{16})\.(queue|pending|failed)$/);if(!m||m[1]===RID)continue;
     let v=[];try{v=JSON.parse(localStorage.getItem(key)||"[]")}catch(e){}
@@ -3904,6 +3920,7 @@ function renderHandSource(){
   const el=$("handSource");if(!el)return;
   if(!VIDEO||handMode||mode!=="server"){el.style.display="none";return}
   el.style.display="";
+  if(PRIVATE){el.textContent=tMsg("viewer.private.sourceProjectDisabled");return}
   if(srvNoVideoSource){el.textContent=tMsg("viewer.video.sourceHint");return}
   const sp=videoSourceInfo;
   el.textContent=!sp?tMsg("viewer.hand.sourceMissing")
@@ -3915,6 +3932,7 @@ function sourceEntryLabel(entry){
 let videoSourceInfo=null;
 async function loadVideoSource(){
   if(!VIDEO||mode!=="server")return;
+  if(PRIVATE){videoSourceInfo=null;srvNoVideoSource=false;renderVideoSource();return}
   try{const d=await api("GET","/api/video/source-project");videoSourceInfo=d&&d.sourceProject||null;srvNoVideoSource=false}
   catch(e){if(e.code==="no-api"||e.status===404)srvNoVideoSource=true}
   renderVideoSource();
@@ -3923,13 +3941,15 @@ async function loadVideoSource(){
 function renderVideoSource(){
   if(!VIDEO)return;
   const btn=sr.getElementById("videoSourceBtn"),hint=sr.getElementById("videoSourceHint");
-  if(btn)btn.textContent=tMsg("viewer.video.source.btn");
+  if(btn){btn.textContent=tMsg("viewer.video.source.btn");btn.disabled=PRIVATE}
   if(!hint)return;
+  if(PRIVATE){hint.textContent=tMsg("viewer.private.sourceProjectDisabled");return}
   const sp=videoSourceInfo;
   hint.textContent=srvNoVideoSource||!sp?tMsg("viewer.video.sourceHint")
     :sp.status==="pending"?tMsg("viewer.video.source.statePending",{engine:sp.engine||"",entry:sourceEntryLabel(sp.entry)})
     :tMsg("viewer.video.source.stateLinked",{engine:sp.engine||"",entry:sourceEntryLabel(sp.entry),version:sp.versionId||""})}
 function openVsrc(){
+  if(PRIVATE){toast(tMsg("viewer.private.sourceProjectDisabled"),6000);return}
   if(FILE){toast(tMsg("viewer.hand.toast.fileMode"));return}
   if(mode!=="server"){toast(tMsg("viewer.hand.toast.needServer",{mode:$("mode").textContent.replace("● ","")}),4000);return}
   if(srvNoVideoSource){toast(tMsg("viewer.video.sourceHint"),7000);return}
@@ -4162,7 +4182,7 @@ function exportText(){
   const by={};sorted.forEach(x=>(by[x.page]=by[x.page]||[]).push(x));
   const pages=Object.keys(by).map(Number).sort((a,b)=>a-b), open=notes.filter(x=>!isDone(x)).length;
   const L=[g.marker];
-  L.push(...g.head({title:unH(document.title),total:notes.length,open,pages:pages.length,at:expStamp()}));
+  L.push(...g.head({title:PRIVATE?NAME:unH(document.title),total:notes.length,open,pages:pages.length,at:expStamp()}));
   if((alwaysSkills||[]).length)L.push(g.alwaysHead(alwaysSkills));
   pages.forEach(n=>{const t=P.find(p=>p.n===n);L.push("",g.pageHead(n,unH(t?t.title:by[n][0].title||"")));
     by[n].forEach((x,k)=>{const st=isDone(x)?"resolved":isDraft(x)?"drafted":"";
@@ -5499,7 +5519,48 @@ setInterval(()=>{if(overviewShown()&&!document.hidden&&!overviewLoading)loadOver
 
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!FILE){pollSavePage();poll()}});
 
+function hasCurrentComposerDraft(){
+  const area=$("ntext"),sk=$("nskills"),et=$("etext"),hm=$("handMsg");
+  return Boolean(
+    (area&&area.value.trim())||quote||pendingPin||pendingRegion||styleOn
+    ||(sk&&sk.value.trim())||pptxSel.length||pptxPageOn||videoDraft
+    ||editingId!==null||(et&&et.value.trim())
+    ||($("hand")&&$("hand").classList.contains("on")&&hm&&hm.value.trim())
+  );
+}
+function hasPrivateUnsaved(){
+  if(!PRIVATE||FILE)return false;
+  return Boolean(
+    pend.get().length||failed.get().length||flushing
+    ||Object.keys(drafts).length||Object.keys(editBuf).length
+    ||hasCurrentComposerDraft()
+  );
+}
+function renderPrivateFileBlocked(){
+  uiLocale=resolveUi(activeChoice());
+  document.documentElement.lang=uiLocale;
+  document.title=tMsg("viewer.private.title");
+  const box=document.createElement("main");
+  box.className="private-file-block";
+  box.setAttribute("role","alert");
+  const card=document.createElement("section");
+  card.className="private-file-card";
+  const heading=document.createElement("h1");
+  heading.textContent=tMsg("viewer.private.fileBlockedTitle");
+  const hint=document.createElement("p");
+  hint.textContent=tMsg("viewer.private.fileBlockedHint");
+  card.append(heading,hint);
+  box.append(card);
+  document.body.replaceChildren(box);
+}
+if(PRIVATE&&!FILE){
+  addEventListener("beforeunload",e=>{
+    if(hasPrivateUnsaved()){e.preventDefault();e.returnValue=""}
+  });
+}
+
 (async function init(){
+  if(PRIVATE&&FILE){renderPrivateFileBlocked();return}
   applyLocale();
   if(OVERVIEW_HOME){
     // 总览首页：只有总览视图。没有对照页，就没有批注轮询、保存通道与「返回当前审阅」；列表自动刷新沿用 overviewRoute 里的定时器。
