@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""annotation-everything 统一管理命令：安装技能副本、体检、修复。
+"""annotation-everything 统一管理命令：维护技能副本与管理保险箱。
 
 用法：
   python3 ae.py install [--target 目录]
@@ -17,6 +17,11 @@
   python3 ae.py uninstall [--purge] [--stop-servers] [--target 目录]
                                     # 删除技能副本与指向它的链接；默认保留审阅台账（--purge 一并删除），
                                     # 任何情况下不动审阅目录；检测到 serve.py 在运行会拒绝（--stop-servers 先结束）
+
+  python3 ae.py vault {create,unlock,lock,status,config,passwd,destroy}
+  python3 ae.py vault move-in <审阅>
+  python3 ae.py vault move-out <审阅> --to <目录>
+                                    # 管理 macOS 保险箱，status / config 可加 --json
 
   以上命令都可加 --locale auto|zh-CN|en（也可写在子命令后面）：界面语言优先用显式参数，
   再是环境变量 AE_LOCALE，都没有则中文；只有 auto 才读 LC_ALL / LC_MESSAGES / LANG。
@@ -36,6 +41,7 @@ import contextlib
 import dataclasses
 import datetime
 import errno
+import getpass
 import hashlib
 import http.client
 import importlib
@@ -52,6 +58,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -2168,6 +2175,97 @@ def check_orphan_servers(ctx: DoctorContext) -> CheckResult:
     return CheckResult("orphan-servers", CATEGORY_RUNTIME, LEVEL_PASS, T("doctor.orphans.none") + suffix)
 
 
+def vault_fix(repo: Optional[Path], *subargs: str) -> str:
+    script = repo / "ae.py" if repo else Path("ae.py")
+    return " ".join([_python_cli(), _quote_cli(str(script)), "vault", *subargs])
+
+
+def _leftover_mount_result(mount: Path, repo: Optional[Path]) -> CheckResult:
+    """区分冲突挂载点、空的遗留挂载点与非空遗留目录/异常路径，给出安全的修复命令。"""
+    is_mount = False
+    with contextlib.suppress(OSError):
+        is_mount = mount.is_mount()
+    if is_mount:
+        fix = f"hdiutil detach {_quote_cli(str(mount))}" if sys.platform == "darwin" else vault_fix(repo, "lock")
+        return CheckResult("vault", CATEGORY_RUNTIME, LEVEL_FAIL, T("doctor.vault.mountConflict", path=mount), fix)
+    if not mount.is_symlink() and mount.is_dir():
+        try:
+            empty = not any(mount.iterdir())
+        except OSError:
+            empty = False
+        if empty:
+            return CheckResult(
+                "vault",
+                CATEGORY_RUNTIME,
+                LEVEL_FAIL,
+                T("doctor.vault.staleMountEmpty", path=mount),
+                f"rmdir {_quote_cli(str(mount))}",
+            )
+    return CheckResult(
+        "vault",
+        CATEGORY_RUNTIME,
+        LEVEL_FAIL,
+        T("doctor.vault.staleMountNonEmpty", path=mount),
+        f"ls -la {_quote_cli(str(mount))}",
+    )
+
+
+def check_vault(ctx: DoctorContext) -> CheckResult:
+    """检查保险箱平台支持、遗留挂载点与解锁态守护进程存活。只读，不创建目录。"""
+    try:
+        vault = skill_module("vault")
+        vault_daemon = skill_module("vault_daemon")
+    except ImportError:
+        return CheckResult(
+            "vault",
+            CATEGORY_RUNTIME,
+            LEVEL_PASS,
+            T("doctor.vault.incomplete", path=SKILL_SRC / "scripts" / "vault.py"),
+        )
+    if not vault.supported():
+        return CheckResult("vault", CATEGORY_RUNTIME, LEVEL_WARN, T("doctor.vault.unsupported"))
+    home = Path(ctx.ledger_home).expanduser().resolve() if ctx.ledger_home is not None else ledger_home()
+    image = home / vault.IMAGE_NAME
+    mount = home / vault.MOUNT_NAME
+    if not os.path.lexists(image) and not os.path.lexists(mount):
+        return CheckResult("vault", CATEGORY_RUNTIME, LEVEL_PASS, T("doctor.vault.absent"))
+    try:
+        box = vault.Vault(home)
+        status = box.status()
+    except vault.VaultError as exc:
+        if exc.code in ("mount-conflict", "unsafe-path") and os.path.lexists(mount):
+            return _leftover_mount_result(mount, ctx.repo)
+        if exc.code == "mount-conflict":
+            return CheckResult(
+                "vault",
+                CATEGORY_RUNTIME,
+                LEVEL_FAIL,
+                T("doctor.vault.mountConflict", path=mount),
+                vault_fix(ctx.repo, "status"),
+            )
+        return CheckResult(
+            "vault",
+            CATEGORY_RUNTIME,
+            LEVEL_FAIL,
+            T("doctor.vault.statusError", detail=exc.message()),
+            vault_fix(ctx.repo, "status"),
+        )
+    if not status.unlocked:
+        if os.path.lexists(mount):
+            return _leftover_mount_result(mount, ctx.repo)
+        return CheckResult("vault", CATEGORY_RUNTIME, LEVEL_PASS, T("doctor.vault.locked"))
+    daemon = vault_daemon.status(home)
+    if not daemon["running"]:
+        return CheckResult(
+            "vault",
+            CATEGORY_RUNTIME,
+            LEVEL_FAIL,
+            T("doctor.vault.noDaemon"),
+            vault_fix(ctx.repo, "lock"),
+        )
+    return CheckResult("vault", CATEGORY_RUNTIME, LEVEL_PASS, T("doctor.vault.unlocked", pid=daemon["pid"]))
+
+
 # ── 可选工具（缺失只警告，不影响退出码） ────────────────────────
 
 
@@ -2337,6 +2435,7 @@ CHECKS = (
     check_ledger_stale,
     check_port_pool,
     check_orphan_servers,
+    check_vault,
     check_fc_list,
     check_pdffonts,
     check_libreoffice,
@@ -3152,6 +3251,8 @@ def purge_guard(home_dir: Path) -> Optional[str]:
     resolved = home_dir.resolve()
     if resolved == Path.home().resolve() or resolved == Path(resolved.root):
         return T("cli.ae.purge.homeAbnormal", path=home_dir)
+    if skill_module("vault").has_artifacts(resolved):
+        return T("cli.ae.purge.vault")
     try:
         review_dirs = ledger_review_dirs(home_dir)
     except CommandError as exc:
@@ -3195,6 +3296,10 @@ def is_ledger_file(name: str) -> bool:
         in (
             "reviews.json",
             ".reviews.lock",
+            ".vault.lock",
+            "vault-config.json",
+            ".vault-daemon.json",
+            ".vault-daemon.lock",
             "overview-home.json",
             ".overview-home-status.json",
             ".overview-home.html",
@@ -3203,6 +3308,8 @@ def is_ledger_file(name: str) -> bool:
         )
         or (name.startswith(".reviews-") and name.endswith(".tmp"))
         or (name.startswith(".overview-home-") and name.endswith(".tmp"))
+        or (name.startswith(".vault-config-") and name.endswith(".tmp"))
+        or (name.startswith(".vault-daemon-") and name.endswith(".tmp"))
     )
 
 
@@ -3312,6 +3419,192 @@ def cmd_uninstall(args) -> int:
     return 0
 
 
+def _vault_confirm(prompt: str, phrase: str) -> None:
+    error = skill_module("vault").VaultError
+    try:
+        with open("/dev/tty", "r", encoding="utf-8") as terminal:
+            if not terminal.isatty():
+                raise error("terminal-required")
+            print(prompt, file=sys.stderr, end="", flush=True)
+            answer = terminal.readline()
+    except (OSError, UnicodeError):
+        raise error("terminal-required") from None
+    if answer.removesuffix("\n") != phrase:
+        raise error("cancelled")
+
+
+def _vault_password(prompt_key: str) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(T(prompt_key))
+        except (EOFError, OSError, UnicodeError, getpass.GetPassWarning):
+            raise skill_module("vault").VaultError("terminal-required") from None
+
+
+def _vault_new_password() -> str:
+    password = _vault_password("cli.ae.vault.prompt.newPassword")
+    if password != _vault_password("cli.ae.vault.prompt.repeatPassword"):
+        raise skill_module("vault").VaultError("password-mismatch")
+    return password
+
+
+def _vault_create(box) -> None:
+    vault = skill_module("vault")
+    if box.status().exists:
+        raise vault.VaultError("already-exists")
+    for key in vault.NOTICE_KEYS:
+        print(T(key), file=sys.stderr)
+    print(T("vault.notice.doc", url=T("vault.notice.docUrl")), file=sys.stderr)
+    _vault_confirm(T("cli.ae.vault.prompt.create"), "yes")
+    box.create(_vault_new_password())
+    print(T("cli.ae.vault.created"))
+
+
+def _format_vault_duration(seconds) -> str:
+    if isinstance(seconds, int) and seconds % 60 == 0:
+        return T("cli.ae.vault.duration.minutes", count=seconds // 60)
+    return T("cli.ae.vault.duration.seconds", seconds=seconds)
+
+
+def _vault_list_paths(message_key: str, paths, stream=None) -> None:
+    if paths:
+        print(T(message_key), *(f"  {path}" for path in paths), sep="\n", file=stream or sys.stderr)
+
+
+def _vault_list_interrupted(box) -> None:
+    """上次移动没清理完的明文目录。记录在保险箱内，只在解锁后给审阅人看，不进机器可读输出。"""
+    with contextlib.suppress(OSError, skill_module("ledger").LedgerError):
+        _vault_list_paths("cli.ae.vault.interrupted", skill_module("vault_move").interrupted(box.mount), sys.stdout)
+
+
+def _vault_move_in(key: str) -> None:
+    moved = skill_module("vault_move").move_in(key)
+    print(T("cli.ae.vault.moved.in", name=moved.name, rid=moved.review_id[:8], path=moved.directory, port=moved.port))
+    if moved.originals:
+        print(T("cli.ae.vault.moved.originals"))
+        for path in moved.originals:
+            print(f"  {path}")
+    if moved.previous_port is not None:
+        print(T("cli.ae.vault.moved.browser", url=f"http://127.0.0.1:{moved.previous_port}/"))
+    _vault_list_paths("cli.ae.vault.moved.leftover", moved.leftovers)
+    _vault_list_paths("viewer.overview.move.changed", moved.changed)
+
+
+def _vault_move_out(key: str, target: str) -> None:
+    vault_move = skill_module("vault_move")
+    rid, name, directory = vault_move.check_move_out(key, target)
+    _vault_confirm(T("cli.ae.vault.prompt.moveOut", name=name, path=directory), "yes")
+    _vault_confirm(T("cli.ae.vault.prompt.moveOutAgain", rid=rid[:8]), rid[:8])
+    moved = vault_move.move_out(rid, directory)
+    print(T("cli.ae.vault.moved.out", name=moved.name, rid=rid[:8], path=moved.directory, port=moved.port))
+    _vault_list_paths("cli.ae.vault.moved.kept", moved.leftovers)
+    _vault_list_paths("viewer.overview.move.changed", moved.changed)
+
+
+def cmd_vault(args) -> int:
+    vault = skill_module("vault")
+    vault_daemon = skill_module("vault_daemon")
+    try:
+        box = vault.Vault(ledger_home())
+        if args.vault_command == "create":
+            _vault_create(box)
+        elif args.vault_command == "unlock":
+            status = box.status()
+            if not status.exists:
+                raise vault.VaultError("absent")
+            if status.unlocked:
+                raise vault.VaultError("already-unlocked")
+            print(T(box.unlock(_vault_password("cli.ae.vault.prompt.unlock")).message_key()))
+            _vault_list_interrupted(box)
+        elif args.vault_command == "lock":
+            result = skill_module("vault_reviews").lock(box)
+            print(T(result.message_key()))
+        elif args.vault_command == "passwd":
+            box.require_locked()
+            old = _vault_password("cli.ae.vault.prompt.currentPassword")
+            box.change_password(old, _vault_new_password())
+            print(T("cli.ae.vault.passwordChanged"))
+        elif args.vault_command == "destroy":
+            with box.operation_lock():
+                box.require_locked()
+                phrase = vault.DESTROY_PHRASE
+                _vault_confirm(T("cli.ae.vault.prompt.destroy", phrase=phrase), phrase)
+                box.destroy()
+            vault_daemon.stop(box.home)
+            print(T("cli.ae.vault.destroyed"))
+        elif args.vault_command == "move-in":
+            _vault_move_in(args.review)
+        elif args.vault_command == "move-out":
+            _vault_move_out(args.review, args.to)
+        elif args.vault_command == "config":
+            if args.idle_timeout is not None:
+                minutes = vault_daemon.parse_idle_timeout_minutes(args.idle_timeout)
+                vault_daemon.set_idle_timeout_minutes(minutes, home=box.home)
+                summary = vault_daemon.config_summary(box.home)
+                if args.as_json:
+                    print(json.dumps(summary))
+                else:
+                    print(
+                        T(
+                            "cli.ae.vault.config.saved",
+                            duration=_format_vault_duration(summary["idleTimeoutSeconds"]),
+                        )
+                    )
+            else:
+                summary = vault_daemon.config_summary(box.home)
+                if args.as_json:
+                    print(json.dumps(summary))
+                else:
+                    print(
+                        T(
+                            "cli.ae.vault.config.current",
+                            duration=_format_vault_duration(summary["idleTimeoutSeconds"]),
+                        )
+                    )
+        else:
+            status = box.status()
+            payload = vault_daemon.vault_status_payload(status, box.home)
+            if args.as_json:
+                print(json.dumps(payload))
+            else:
+                print(T(status.message_key()))
+                print(
+                    T(
+                        "cli.ae.vault.config.current",
+                        duration=_format_vault_duration(payload["idleTimeoutSeconds"]),
+                    )
+                )
+                if status.unlocked:
+                    daemon = payload["daemon"]
+                    if daemon["running"]:
+                        print(T("cli.ae.vault.daemon.running", pid=daemon["pid"]))
+                    else:
+                        print(T("cli.ae.vault.daemon.stopped"))
+                    _vault_list_interrupted(box)
+    except KeyboardInterrupt:
+        print(T("vault.err.cancelled"), file=sys.stderr)
+        return 1
+    except vault.VaultError as exc:
+        print(exc.message(), file=sys.stderr)
+        for review in exc.reviews:
+            for component, code in review["reasons"].items():
+                component_key = f"viewer.stop.component.{component}"
+                component_label = T(component_key)
+                if component_label == component_key:
+                    component_label = component
+                reason_key = f"viewer.stop.reason.{code}"
+                reason = T(reason_key)
+                if reason == reason_key:
+                    reason = T("viewer.stop.reason.unknown", code=code)
+                print(
+                    T("vault.review.stopFailure", name=review["name"], component=component_label, reason=reason),
+                    file=sys.stderr,
+                )
+        return 1
+    return 0
+
+
 def _add_help(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS, help=T("cli.ae.opt.help"))
 
@@ -3379,6 +3672,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_uninstall.add_argument("--purge", action="store_true", help=T("cli.ae.cmd.uninstall.purge"))
     p_uninstall.add_argument("--stop-servers", action="store_true", help=T("cli.ae.cmd.uninstall.stopServers"))
     p_uninstall.set_defaults(handler=cmd_uninstall)
+    vault_errors = {
+        **ERROR_KEYS,
+        "invalid-choice": "cli.ae.vault.err.unknownCommand",
+        "missing-argument": "cli.ae.vault.err.missingCommand",
+    }
+    p_vault = sub.add_parser("vault", add_help=False, help=T("cli.ae.cmd.vault"), keys=vault_errors)
+    _add_help(p_vault)
+    _add_locale(p_vault)
+    vault_commands = p_vault.add_subparsers(dest="vault_command", required=True)
+    for name in ("create", "unlock", "lock", "passwd", "destroy"):
+        command = vault_commands.add_parser(name, add_help=False, help=T(f"cli.ae.cmd.vault.{name}"))
+        _add_help(command)
+        _add_locale(command)
+        command.set_defaults(handler=cmd_vault)
+    move_errors = {**ERROR_KEYS, "missing-argument": "cli.ae.vault.err.missingMoveArgument"}
+    for name in ("move-in", "move-out"):
+        command = vault_commands.add_parser(name, add_help=False, help=T(f"cli.ae.cmd.vault.{name}"), keys=move_errors)
+        _add_help(command)
+        _add_locale(command)
+        command.add_argument("review", help=T("cli.ae.cmd.vault.review"))
+        if name == "move-out":
+            command.add_argument("--to", required=True, metavar="DIR", help=T("cli.ae.cmd.vault.to"))
+        command.set_defaults(handler=cmd_vault)
+    p_status = vault_commands.add_parser("status", add_help=False, help=T("cli.ae.cmd.vault.status"))
+    _add_help(p_status)
+    _add_locale(p_status)
+    p_status.add_argument("--json", action="store_true", dest="as_json", help=T("cli.ae.cmd.vault.json"))
+    p_status.set_defaults(handler=cmd_vault)
+    p_config = vault_commands.add_parser("config", add_help=False, help=T("cli.ae.cmd.vault.config"))
+    _add_help(p_config)
+    _add_locale(p_config)
+    p_config.add_argument(
+        "--idle-timeout",
+        type=str,
+        default=None,
+        metavar="MINUTES",
+        help=T("cli.ae.cmd.vault.idleTimeout"),
+    )
+    p_config.add_argument("--json", action="store_true", dest="as_json", help=T("cli.ae.cmd.vault.configJson"))
+    p_config.set_defaults(handler=cmd_vault)
     return parser
 
 

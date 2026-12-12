@@ -39,6 +39,8 @@ import i18n
 import ledger
 import notes_store as store
 import pptx_reader as pr
+import vault
+import vault_reviews
 from build_viewer import BuildError, resolve_sources
 from docx_edit import EditError, SelectionError  # 同一错误契约：code / detail / item / errors
 
@@ -641,9 +643,9 @@ def _notes_paragraphs(shapes: list[Shape]) -> list[Para]:
     return [p for s in body for p in s.paras]
 
 
-def _read_model(raw: bytes) -> dict:
+def _read_model(raw: bytes, *, temp_dir: Path | None = None) -> dict:
     """在已核对字节的临时副本上跑读取层：包结构闸门 + 幻灯片/元素/备注模型。"""
-    with tempfile.TemporaryDirectory(prefix="ae-pptx-edit-") as td:
+    with tempfile.TemporaryDirectory(prefix="ae-pptx-edit-", dir=temp_dir) as td:
         spool = Path(td) / "source.pptx"
         spool.write_bytes(raw)
         try:
@@ -1483,106 +1485,114 @@ def writeback(
     两条路径共用同一套源文件指纹、二进制快照与原子替换闭环，任一条失败整组不写。
     """
     review = Path(review).resolve()
-    manifest = ledger.read_manifest(review)
-    if not manifest or ledger.unsupported_format(manifest) or (manifest.get("format") or {}).get("report") != "pptx":
-        raise EditError("review")
-    try:
-        sources = resolve_sources(review, manifest)
-    except BuildError:
-        raise EditError("source") from None
-    source = sources.get("report")
-    if source is None:
-        raise EditError("source")
-    fingerprint = (manifest.get("pptx") or {}).get("fingerprint", "")
-    with store.locked(review):
-        raw = de._source_check(source, fingerprint)
-        if ops is not None:
-            if batch is not None or ids:
-                raise EditError("arguments")
-            model = _read_model(raw)
-            changed, changes, warnings, checkers = _run_ops(raw, ops, model)
-            pages = sorted({c["page"] for c in changes})
-            result = {
-                "source": str(source),
-                "output": "",
-                "dryRun": dry_run,
-                "backup": None,
-                "ids": [c["id"] for c in changes],
-                "pages": pages,
-                "changes": changes,
-                "skipped": [],
-                "warnings": warnings,
-                "visual": {"status": "notRun", "pages": pages},
-            }
-        else:
-            edits, skipped = _selection(review, batch, ids, manifest, allow_notes=sources.get("script") is None)
-            if not edits:
-                raise EditError("empty")
-            stale = [
-                EditError("anchor", item=e["id"])
-                for e in edits
-                if e.get("anchor") and e["anchor"].get("fp") not in (None, "") and e["anchor"]["fp"] != fingerprint
-            ]
-            if stale:
-                raise SelectionError(stale)
-            model = _read_model(raw)
-            changed, tasks, expected = _run_edits(raw, edits, model)
-            checkers = {
-                part: partial(_validate_part, part=part, mode=expected[part][0], expected=expected[part][1])
-                for part in changed
-            }
-            result = {
-                "source": str(source),
-                "output": "",
-                "dryRun": dry_run,
-                "backup": None,
-                "ids": [t.id for t in tasks],
-                "pages": sorted({t.page for t in tasks}),
-                "changes": [
-                    {
-                        "id": t.id,
-                        "kind": t.kind,
-                        "slide": t.slide,
-                        "page": t.page,
-                        "part": t.part,
-                        "para": t.para,
-                        "element": t.element,
-                    }
-                    for t in tasks
-                ],
-                "skipped": skipped,
-                "warnings": [],
-            }
-        packed = raw
-        for part, data in changed.items():
-            packed = de.repack(packed, part, data)
-        destination = Path(output).absolute() if output else source
-        separate = destination != source
-        if destination.is_symlink() or (separate and destination.exists()):
-            raise EditError("output", str(destination))
-        result["output"] = str(destination)
-        if dry_run:
-            _validate(io.BytesIO(packed), raw, changed, checkers)
-            return result
-        # 先留下可靠原件；后续写入、fsync、校验或 replace 失败都不删除备份。
-        result["backup"] = str(de._backup(review, batch or 0, raw, writeback="pptx-writeback", suffix=".pptx"))
-        fd, temp_name = tempfile.mkstemp(prefix="." + destination.name + "-", suffix=".tmp", dir=destination.parent)
-        temp = Path(temp_name)
+    with vault_reviews.operation(review) as vault_root:
+        temp_dir = vault_reviews.temp_dir(vault_root) if vault_root is not None else None
+        manifest = ledger.read_manifest(review)
+        if (
+            not manifest
+            or ledger.unsupported_format(manifest)
+            or (manifest.get("format") or {}).get("report") != "pptx"
+        ):
+            raise EditError("review")
         try:
-            with os.fdopen(fd, "wb") as fh:
-                if not separate and hasattr(os, "fchmod"):
-                    os.fchmod(fh.fileno(), stat.S_IMODE(source.stat().st_mode))
-                fh.write(packed)
-                fh.flush()
-                os.fsync(fh.fileno())
-            _validate(temp, raw, changed, checkers)
-            de._source_check(source, fingerprint)  # PowerPoint 或别的进程在准备期间动过源文件就拒绝提交
-            if separate and destination.exists():
+            sources = resolve_sources(review, manifest)
+        except BuildError:
+            raise EditError("source") from None
+        source = sources.get("report")
+        if source is None:
+            raise EditError("source")
+        fingerprint = (manifest.get("pptx") or {}).get("fingerprint", "")
+        with store.locked(review):
+            raw = de._source_check(source, fingerprint)
+            if ops is not None:
+                if batch is not None or ids:
+                    raise EditError("arguments")
+                model = _read_model(raw, temp_dir=temp_dir)
+                changed, changes, warnings, checkers = _run_ops(raw, ops, model)
+                pages = sorted({c["page"] for c in changes})
+                result = {
+                    "source": str(source),
+                    "output": "",
+                    "dryRun": dry_run,
+                    "backup": None,
+                    "ids": [c["id"] for c in changes],
+                    "pages": pages,
+                    "changes": changes,
+                    "skipped": [],
+                    "warnings": warnings,
+                    "visual": {"status": "notRun", "pages": pages},
+                }
+            else:
+                edits, skipped = _selection(review, batch, ids, manifest, allow_notes=sources.get("script") is None)
+                if not edits:
+                    raise EditError("empty")
+                stale = [
+                    EditError("anchor", item=e["id"])
+                    for e in edits
+                    if e.get("anchor") and e["anchor"].get("fp") not in (None, "") and e["anchor"]["fp"] != fingerprint
+                ]
+                if stale:
+                    raise SelectionError(stale)
+                model = _read_model(raw, temp_dir=temp_dir)
+                changed, tasks, expected = _run_edits(raw, edits, model)
+                checkers = {
+                    part: partial(_validate_part, part=part, mode=expected[part][0], expected=expected[part][1])
+                    for part in changed
+                }
+                result = {
+                    "source": str(source),
+                    "output": "",
+                    "dryRun": dry_run,
+                    "backup": None,
+                    "ids": [t.id for t in tasks],
+                    "pages": sorted({t.page for t in tasks}),
+                    "changes": [
+                        {
+                            "id": t.id,
+                            "kind": t.kind,
+                            "slide": t.slide,
+                            "page": t.page,
+                            "part": t.part,
+                            "para": t.para,
+                            "element": t.element,
+                        }
+                        for t in tasks
+                    ],
+                    "skipped": skipped,
+                    "warnings": [],
+                }
+            packed = raw
+            for part, data in changed.items():
+                packed = de.repack(packed, part, data)
+            destination = Path(output).absolute() if output else source
+            if vault_root is not None and not vault.contains_path(destination):
+                raise vault.VaultError("unsafe-path")
+            separate = destination != source
+            if destination.is_symlink() or (separate and destination.exists()):
                 raise EditError("output", str(destination))
-            de._replace_file(temp, destination)
-        finally:
-            temp.unlink(missing_ok=True)
-        return result
+            result["output"] = str(destination)
+            if dry_run:
+                _validate(io.BytesIO(packed), raw, changed, checkers)
+                return result
+            # 先留下可靠原件；后续写入、fsync、校验或 replace 失败都不删除备份。
+            result["backup"] = str(de._backup(review, batch or 0, raw, writeback="pptx-writeback", suffix=".pptx"))
+            fd, temp_name = tempfile.mkstemp(prefix="." + destination.name + "-", suffix=".tmp", dir=destination.parent)
+            temp = Path(temp_name)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    if not separate and hasattr(os, "fchmod"):
+                        os.fchmod(fh.fileno(), stat.S_IMODE(source.stat().st_mode))
+                    fh.write(packed)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _validate(temp, raw, changed, checkers)
+                de._source_check(source, fingerprint)  # PowerPoint 或别的进程在准备期间动过源文件就拒绝提交
+                if separate and destination.exists():
+                    raise EditError("output", str(destination))
+                de._replace_file(temp, destination)
+            finally:
+                temp.unlink(missing_ok=True)
+            return result
 
 
 def _run_edits(raw: bytes, edits: list[dict], model: dict):
@@ -1698,6 +1708,9 @@ def main(argv: list[str] | None = None) -> int:
         if result["backup"] and not a.json:
             print(t("pptx.edit.backup", path=result["backup"]))
         return 0
+    except vault.VaultError as exc:
+        print(f"{exc.code}: {t(f'vault.err.{exc.code}')}", file=sys.stderr)
+        return 2
     except (EditError, pr.PptxError, BuildError, OSError, ValueError, KeyError, zipfile.BadZipFile, zlib.error) as exc:
         errors = exc.errors if isinstance(exc, SelectionError) else [exc]
         for error in errors:

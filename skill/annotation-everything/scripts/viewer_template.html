@@ -1,7 +1,8 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="__CSP__">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="generator" content="annotation-everything">
+<meta name="generator" content="annotation-everything">__PRIVATE_META__
+<meta name="ae-vault-viewer" content="1">
 <title>__TITLE__</title>
 <style>
 :root{
@@ -403,8 +404,9 @@ body.overview-mode>header,body.overview-mode>#archiveBanner,body.overview-mode>#
 .overview-dot.running{background:var(--ae-green)}.overview-dot.invalid{background:var(--ae-red)}.overview-dot.archived{background:var(--ae-amber)}
 .overview-row-meta{display:flex;gap:var(--ae-gap-6) var(--ae-gap-12);flex-wrap:wrap;color:var(--ae-mut);font-size:var(--ae-small);line-height:1.6;margin-top:var(--ae-gap-4)}
 .overview-current{font-size:var(--ae-badge);font-weight:400;color:var(--ae-accent);border:1px solid var(--ae-accent-line);border-radius:var(--ae-radius-xs);padding:0 var(--ae-gap-4);white-space:nowrap}
+.overview-private{font-size:var(--ae-badge);font-weight:500;color:var(--ae-purple);background:var(--ae-purple-bg);border:1px solid var(--ae-purple);border-radius:var(--ae-radius-xs);padding:0 var(--ae-gap-5);white-space:nowrap}
 .overview-detail{background:var(--ae-panel);border:1px solid var(--ae-line);border-radius:var(--ae-radius-xl);padding:var(--ae-gap-24);min-width:0;position:sticky;top:86px;overflow-wrap:anywhere}
-.overview-detail h2{margin:0 0 var(--ae-space);font-size:var(--ae-review-title);line-height:1.5;color:var(--ae-navy)}
+.overview-detail h2{margin:0 0 var(--ae-space);font-size:var(--ae-review-title);line-height:1.5;color:var(--ae-navy);display:flex;align-items:center;gap:var(--ae-space);flex-wrap:wrap}
 .overview-identity{font-size:var(--ae-small);color:var(--ae-mut);line-height:1.7;margin-bottom:var(--ae-space-lg)}
 .overview-metadata{padding:var(--ae-space-lg) 0;border-top:1px solid var(--ae-line);border-bottom:1px solid var(--ae-line)}
 .overview-metadata h3{font-size:var(--ae-small);font-weight:600;color:var(--ae-mut);margin:0 0 var(--ae-space)}
@@ -428,7 +430,41 @@ body.overview-mode>header,body.overview-mode>#archiveBanner,body.overview-mode>#
 #overviewBatchRetry:not([hidden]){margin-top:var(--ae-gap-7)}
 #overviewBatchRecovery:not([hidden]){margin-top:var(--ae-gap-7)}
 #overviewError{color:var(--ae-warning)}.overview-count{font-weight:400;margin-left:var(--ae-gap-6)}
-@media(max-width:800px){.overview-body{grid-template-columns:minmax(0,1fr);padding:var(--ae-gap-14);gap:var(--ae-gap-14)}.overview-top{padding:var(--ae-gap-12) var(--ae-gap-14);gap:var(--ae-gap-10)}.overview-batch{width:calc(100% - 2 * var(--ae-gap-14))}.overview-detail{position:static}.overview-detail dl{grid-template-columns:80px minmax(0,1fr)}}
+.overview-vault{width:calc(100% - 2 * var(--ae-gap-24));max-width:1192px;margin:var(--ae-gap-14) auto 0;padding:var(--ae-gap-14) var(--ae-gap-18);border:1px solid var(--ae-line);border-radius:var(--ae-radius-lg);background:var(--ae-panel);font-size:var(--ae-text);line-height:1.7;overflow-wrap:anywhere}
+.overview-vault[hidden],.overview-vault-form[hidden],.overview-filters[hidden]{display:none}
+.overview-vault-head{display:flex;align-items:center;justify-content:space-between;gap:var(--ae-gap-12);flex-wrap:wrap}
+#overviewVaultStatus{font-size:var(--ae-body);color:var(--ae-navy);display:inline-flex;align-items:center;gap:var(--ae-gap-7)}
+#overviewVaultStatus::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ae-mut);flex:none}
+#overviewVaultStatus[data-state=unlocked]::before{background:var(--ae-green)}
+#overviewVaultStatus[data-state=locked]::before{background:var(--ae-amber)}
+#overviewVaultStatus[data-state=error]::before{background:var(--ae-red)}
+.overview-vault-controls{display:flex;align-items:center;gap:var(--ae-space);flex-wrap:wrap}
+.overview-vault-form{display:flex;align-items:center;gap:var(--ae-space);flex-wrap:wrap}
+#overviewVaultPassword{font:inherit;font-size:var(--ae-text);border:1px solid var(--ae-line);border-radius:var(--ae-radius);padding:var(--ae-gap-7) var(--ae-gap-10);background:var(--ae-panel);color:var(--ae-ink);min-width:200px}
+#overview #overviewVaultUnlock{background:var(--ae-accent);color:var(--ae-panel);border-color:var(--ae-accent)}
+#overview #overviewVaultLock{color:var(--ae-warning);border-color:var(--ae-danger-line)}
+.overview-vault-hint{margin:var(--ae-gap-6) 0 0;color:var(--ae-mut);font-size:var(--ae-small)}
+.overview-vault-error{margin:var(--ae-gap-6) 0 0;color:var(--ae-warning);font-size:var(--ae-text);font-weight:500}
+.overview-vault-failures{margin:var(--ae-gap-6) 0 0;padding-inline-start:var(--ae-gap-22);color:var(--ae-warning);font-size:var(--ae-small)}
+.overview-vault-failures small{display:block;color:var(--ae-mut)}
+.overview-vault-notice{margin:var(--ae-gap-7) 0 0;padding-top:var(--ae-gap-7);border-top:1px solid var(--ae-line);color:var(--ae-mut);font-size:var(--ae-small);display:flex;align-items:baseline;gap:var(--ae-space);flex-wrap:wrap}
+#overview .overview-vault-link{border:0;padding:0;background:transparent;color:var(--ae-accent);text-decoration:underline;font-size:var(--ae-small);cursor:pointer}
+.overview-filters{width:calc(100% - 2 * var(--ae-gap-24));max-width:1192px;margin:var(--ae-gap-12) auto 0;display:flex;align-items:center;gap:var(--ae-gap-10);flex-wrap:wrap}
+.overview-workspace-filter{display:inline-flex;align-items:center;gap:var(--ae-space);font-size:var(--ae-small);color:var(--ae-mut)}
+#overviewMoveDialog .dlg{max-width:640px}
+#overviewMoveDialog .pad{line-height:1.8;font-size:var(--ae-body)}
+#overviewMoveDialog p{margin:0 0 var(--ae-space);overflow-wrap:anywhere}
+#overviewMoveDialog ul{margin:0 0 var(--ae-space);padding-inline-start:var(--ae-gap-22);overflow-wrap:anywhere}
+#overviewMoveTargetRow:not([hidden]){display:block;margin:var(--ae-space) 0;color:var(--ae-mut);font-size:var(--ae-small)}
+#overviewMoveTarget{display:block;width:100%;margin-top:var(--ae-gap-4);font:inherit;font-size:var(--ae-text);border:1px solid var(--ae-line);border-radius:var(--ae-radius);padding:var(--ae-gap-7) var(--ae-gap-10);background:var(--ae-panel);color:var(--ae-ink)}
+#overviewMoveError{color:var(--ae-warning);font-weight:500}
+#overviewMoveGo[data-danger=true]{background:var(--ae-red);border-color:var(--ae-red)}
+#overviewVaultNoticeDialog .pad{line-height:1.8;font-size:var(--ae-body)}
+#overviewVaultNoticeDialog h3{font-size:var(--ae-title);color:var(--ae-navy);margin:var(--ae-space-lg) 0 var(--ae-gap-6)}
+#overviewVaultNoticeDialog h3:first-child{margin-top:0}
+#overviewVaultNoticeDialog ul{margin:var(--ae-gap-6) 0;padding-inline-start:var(--ae-gap-22)}
+#overviewVaultNoticeDialog .vault-notice-ref{margin-top:var(--ae-space-lg);padding-top:var(--ae-space);border-top:1px solid var(--ae-line);color:var(--ae-mut);font-size:var(--ae-small)}
+@media(max-width:800px){.overview-body{grid-template-columns:minmax(0,1fr);padding:var(--ae-gap-14);gap:var(--ae-gap-14)}.overview-top{padding:var(--ae-gap-12) var(--ae-gap-14);gap:var(--ae-gap-10)}.overview-batch,.overview-vault,.overview-filters{width:calc(100% - 2 * var(--ae-gap-14))}.overview-detail{position:static}.overview-detail dl{grid-template-columns:80px minmax(0,1fr)}}
 
 /* 分析与批注共用控制台的三个区域、抽屉和设计变量。 */
 body.analysis-mode #panes,body.analysis-mode #bottomPanel>.panel-tabs,body.analysis-mode #panelBody,body.analysis-mode #sidebar>:not(#analysisSidebar){display:none}
@@ -490,6 +526,10 @@ body.panel-off #analysisTimeline{display:none}
 body.focus-mode.analysis-mode #analysisMain{display:flex;flex:1;padding:var(--ae-gap-28) 0 48px}
 body.focus-mode.analysis-mode #analysisPanel{display:none}
 @media(max-width:900px){#analysisBody{padding:var(--ae-space)}.analysis-heading{padding:var(--ae-space-lg)}#analysisError{padding:0 var(--ae-space)}#analysisTimeline{height:200px}}
+.private-file-block{flex:1;display:grid;place-items:center;padding:var(--ae-gap-24);background:var(--ae-bg);color:var(--ae-ink)}
+.private-file-card{max-width:460px;padding:var(--ae-gap-24);background:var(--ae-panel);border:1px solid var(--ae-line);border-radius:var(--ae-radius-lg);box-shadow:var(--ae-shadow);text-align:center}
+.private-file-card h1{margin:0 0 var(--ae-gap-10);font-size:var(--ae-heading);color:var(--ae-navy)}
+.private-file-card p{margin:0;font-size:var(--ae-body);line-height:1.6;color:var(--ae-mut)}
 </style></head><body>
 <header>
   <div class="brand" aria-hidden="true">AE</div><h1 id="reviewTitle">__TITLE__</h1>
@@ -549,6 +589,31 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
     <button id="overviewBatchRetry" type="button" data-msg="viewer.overview.batch.retry" hidden></button>
     <p id="overviewBatchRecovery" hidden></p>
   </section>
+  <section id="overviewVault" class="overview-vault" aria-labelledby="overviewVaultStatus" hidden>
+    <div class="overview-vault-head">
+      <strong id="overviewVaultStatus" role="status"></strong>
+      <div class="overview-vault-controls">
+        <div id="overviewVaultUnlockForm" class="overview-vault-form" role="group" hidden>
+          <input id="overviewVaultPassword" type="password" autocomplete="off" spellcheck="false" data-ph="viewer.overview.vault.passphrasePlaceholder" data-aria="viewer.overview.vault.passphraseLabel">
+          <button id="overviewVaultUnlock" type="button" data-msg="viewer.overview.vault.unlock"></button>
+        </div>
+        <button id="overviewVaultLock" type="button" hidden data-msg="viewer.overview.vault.lock"></button>
+      </div>
+    </div>
+    <p id="overviewVaultHint" class="overview-vault-hint" hidden></p>
+    <p id="overviewVaultError" class="overview-vault-error" role="alert" hidden></p>
+    <ul id="overviewVaultLockFailures" class="overview-vault-failures" hidden></ul>
+    <p id="overviewVaultNotice" class="overview-vault-notice">
+      <span data-msg="viewer.overview.vault.noticeShort"></span>
+      <button id="overviewVaultNoticeBtn" type="button" class="overview-vault-link" data-msg="viewer.overview.vault.noticeMore"></button>
+    </p>
+  </section>
+  <div id="overviewFilters" class="overview-filters" hidden>
+    <label class="overview-workspace-filter" for="overviewWorkspaceFilter">
+      <span data-msg="viewer.overview.workspaceFilter"></span>
+      <select id="overviewWorkspaceFilter" data-aria="viewer.overview.workspaceFilter"></select>
+    </label>
+  </div>
   <div class="overview-body">
     <div id="overviewList" class="overview-list" data-aria="viewer.overview.list"></div>
     <section id="overviewDetail" class="overview-detail" aria-live="polite" data-aria="viewer.overview.detail"></section>
@@ -613,6 +678,8 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
   <button id="shortcutsBtn" data-msg="viewer.layout.shortcuts"></button>
 </footer>
 <div id="skillList" role="listbox" data-aria="viewer.skill.candidates"></div>
+<div class="modal" id="overviewMoveDialog" role="dialog" aria-modal="true" aria-labelledby="overviewMoveTitle"><div class="dlg"><div class="bar"><h2 id="overviewMoveTitle"></h2><button class="primary" id="overviewMoveGo" type="button"></button><button id="overviewMoveClose" type="button"></button></div><div class="pad"><p id="overviewMoveText"></p><label id="overviewMoveTargetRow" for="overviewMoveTarget"><span data-msg="viewer.overview.move.target"></span><input id="overviewMoveTarget" type="text" autocomplete="off" spellcheck="false"></label><p id="overviewMoveError" role="alert" hidden></p><div id="overviewMoveResult" hidden></div></div></div></div>
+<div class="modal" id="overviewVaultNoticeDialog" role="dialog" aria-modal="true" aria-labelledby="overviewVaultNoticeTitle"><div class="dlg"><div class="bar"><h2 id="overviewVaultNoticeTitle" data-msg="viewer.overview.vault.noticeTitle"></h2><button data-close data-msg="viewer.close"></button></div><div class="pad"><h3 data-msg="viewer.overview.vault.noticeProtectedTitle"></h3><p data-msg="viewer.overview.vault.noticeProtectedBody"></p><h3 data-msg="viewer.overview.vault.noticeNotProtectedTitle"></h3><ul><li data-msg="vault.notice.modelProvider"></li><li data-msg="vault.notice.agentHistory"></li><li data-msg="vault.notice.externalApps"></li><li data-msg="vault.notice.noSecureErase"></li></ul><h3 data-msg="viewer.overview.vault.noticePlatformTitle"></h3><ul><li data-msg="vault.notice.noRecovery"></li><li data-msg="viewer.overview.vault.noticePlatformBody"></li></ul><p class="vault-notice-ref"><a id="overviewVaultNoticeDoc" target="_blank" rel="noopener noreferrer" data-href="vault.notice.docUrl" data-msg="viewer.overview.vault.noticeDocLink"></a></p></div></div></div>
 <div class="modal" id="analysisDraftDialog"><div class="dlg"><div class="bar"><h2 data-msg="viewer.analysis.draft"></h2><button class="primary" id="analysisDraftCreate" data-msg="viewer.analysis.createDraft"></button><button data-close data-msg="viewer.cancel"></button></div><div class="pad"><p class="hint" data-msg="viewer.analysis.draftHint"></p><textarea id="analysisDraftText" data-aria="viewer.analysis.draft"></textarea></div></div></div>
 <div class="modal" id="analysisPageDialog" role="dialog" aria-modal="true" aria-labelledby="analysisPageTitle"><div class="dlg"><div class="bar"><h2 id="analysisPageTitle" data-msg="viewer.analysis.resolution.pagePreview"></h2><button data-close data-msg="viewer.close"></button></div><div class="pad"><p class="hint" data-msg="viewer.analysis.resolution.pagePreviewHint"></p><div id="analysisPageWrap"><div id="analysisPageHost"></div></div></div></div></div>
 <div class="modal" id="analysisStartDialog"><div class="dlg"><div class="bar"><h2 data-msg="viewer.life.newTitle"></h2><button class="primary" id="analysisStartCreate" data-msg="viewer.life.new"></button><button data-close data-msg="viewer.cancel"></button></div><div class="pad"><label for="analysisStartText" data-msg="viewer.life.focus"></label><textarea id="analysisStartText" data-ph="viewer.life.focusPlaceholder"></textarea><label for="analysisStartPage" data-msg="viewer.life.page"></label><select id="analysisStartPage"></select></div></div></div>
@@ -684,13 +751,17 @@ const OVERVIEW_HOME=__OVERVIEW_HOME__;
 function pageSize(k){const p=P[k]||{};return{w:+p.w>0?+p.w:1280,h:+p.h>0?+p.h:720}}
 const PAGE_NS=new Set(P.map(q=>q.n));   // 报告页码：页面生命周期内不变，找失页批注时直接查
 const APP="annotation-everything", FILE=location.protocol==="file:";
+const PRIVATE=Boolean(document.querySelector('meta[name="ae-private"][content="1"]'));
 const CATALOGS=__CATALOGS__, REVIEW_LOCALE=__LOCALE__;
 const $=id=>document.getElementById(id);
-const LS={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},
-  set(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch(e){return false}},
-  del(k){try{localStorage.removeItem(k)}catch(e){}}};
+const memLS=new Map(), memSS=new Map();
+const LS={get(k,d){if(PRIVATE)return memLS.has(k)?JSON.parse(memLS.get(k)):d;try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},
+  set(k,v){if(PRIVATE){memLS.set(k,JSON.stringify(v));return true}try{localStorage.setItem(k,JSON.stringify(v));return true}catch(e){return false}},
+  del(k){if(PRIVATE){memLS.delete(k);return}try{localStorage.removeItem(k)}catch(e){}}};
 const K={notes:`ae.${RID}.notes`,meta:`ae.${RID}.meta`,page:`ae.${RID}.page`,pending:`ae.${RID}.queue`,legacyPending:`ae.${RID}.pending`,failed:`ae.${RID}.failed`,rejected:`ae.${RID}.rejected`,drafts:`ae.${RID}.drafts`,layout:`ae.${RID}.layout`,hide:"ae.hideResolved",lang:"ae.exportLang"};
-const SS={get(k,d){try{const v=sessionStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},set(k,v){try{sessionStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+const SS={get(k,d){if(PRIVATE)return memSS.has(k)?JSON.parse(memSS.get(k)):d;try{const v=sessionStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},
+  set(k,v){if(PRIVATE){memSS.set(k,JSON.stringify(v));return}try{sessionStorage.setItem(k,JSON.stringify(v))}catch(e){}},
+  del(k){if(PRIVATE){memSS.delete(k);return}try{sessionStorage.removeItem(k)}catch(e){}}};
 let i=0;{const s=+LS.get(K.page,0);if(s>0&&s<=N)i=s-1}
 let notes=FILE?LS.get(K.notes,[]):[]; if(!Array.isArray(notes))notes=[];
 let mode=FILE?"file":"offline", rev=null, idx0=null, busy=0, editingId=null, composing=false, listStale=false, hideDone=!!LS.get(K.hide,false);
@@ -729,7 +800,8 @@ function resolveUi(choice){
   }
   return "zh-CN";
 }
-function savedLocale(){try{return localStorage.getItem(LOCALE_STORE)}catch(e){return null}}
+let memLocale=null;
+function savedLocale(){if(PRIVATE)return memLocale;try{return localStorage.getItem(LOCALE_STORE)}catch(e){return null}}
 function activeChoice(){
   const saved=savedLocale();
   if(typeof saved==="string" && saved.trim()){
@@ -779,7 +851,7 @@ function targetLabel(v){
   return v||tMsg("viewer.target.unset");
 }
 function msgParams(el){const p={};for(const a of el.attributes){if(a.name.indexOf("data-p-")===0)p[a.name.slice("data-p-".length)]=a.value}return p}
-// 声明式本地化：data-msg 设可见文字，data-title 设提示，data-aria 设无障碍名称，data-ph 设占位符，data-p-* 传参数。
+// 声明式本地化：data-msg 设可见文字，data-title 设提示，data-aria 设无障碍名称，data-ph 设占位符，data-href 设按语言区分的链接，data-p-* 传参数。
 // 静态标记用这套；JS 动态生成的片段直接在模板字符串里调 tMsg。
 function applyMessages(root){
   const scope=root||document;
@@ -787,11 +859,13 @@ function applyMessages(root){
   scope.querySelectorAll("[data-title]").forEach(el=>{el.title=tMsg(el.dataset.title,msgParams(el))});
   scope.querySelectorAll("[data-aria]").forEach(el=>{el.setAttribute("aria-label",tMsg(el.dataset.aria,msgParams(el)))});
   scope.querySelectorAll("[data-ph]").forEach(el=>{el.placeholder=tMsg(el.dataset.ph,msgParams(el))});
+  scope.querySelectorAll("[data-href]").forEach(el=>{el.href=tMsg(el.dataset.href)});
   scope.querySelectorAll("[data-label-msg]").forEach(el=>{el.dataset.label=tMsg(el.dataset.labelMsg)});
 }
 function applyLocale(){
   uiLocale=resolveUi(activeChoice());
   document.documentElement.lang=uiLocale;
+  if(PRIVATE) document.title=tMsg("viewer.private.title");
   $("reviewTitle").textContent=NAME;$("reviewTitle").title=NAME;
   const pick=$("localePick");
   if(pick){
@@ -853,7 +927,8 @@ function applyLocale(){
   analysisRenderKey="";analysisRoute();
 }
 $("localePick").addEventListener("change",()=>{
-  try{localStorage.setItem(LOCALE_STORE, $("localePick").value)}catch(e){}
+  if(PRIVATE) memLocale=$("localePick").value;
+  else try{localStorage.setItem(LOCALE_STORE, $("localePick").value)}catch(e){}
   applyLocale();
 });
 const MOD=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent)?"⌘":"Ctrl";
@@ -921,8 +996,10 @@ function trailText(x,last){const t=Array.isArray(x.trail)?x.trail.slice(-(last||
     return tMsg("viewer.batch.trail.entry",{action:shown,who:escH(who),batch:escH(batch),note:escH(note)})}).join(" → ")}
 const nowIso=()=>new Date().toISOString();
 function toast(t,ms){const e=$("toast");e.textContent=t;e.style.display="block";clearTimeout(toast.h);toast.h=setTimeout(()=>e.style.display="none",ms||2200)}
-P.forEach((p,k)=>{const o=document.createElement("option");o.value=k;o.textContent=tMsg("viewer.page",{page:p.n});$("jump").appendChild(o)});
-S.forEach(s=>{const b=document.createElement("button");b.textContent=s[0];b.onclick=()=>{const k=P.findIndex(p=>p.n>=s[1]);if(k>=0)go(k)};$("secs").appendChild(b)});
+if(!(PRIVATE&&FILE)){
+  P.forEach((p,k)=>{const o=document.createElement("option");o.value=k;o.textContent=tMsg("viewer.page",{page:p.n});$("jump").appendChild(o)});
+  S.forEach(s=>{const b=document.createElement("button");b.textContent=s[0];b.onclick=()=>{const k=P.findIndex(p=>p.n>=s[1]);if(k>=0)go(k)};$("secs").appendChild(b)});
+}
 
 
 // ---------- 布局：只在本浏览器按审阅保存显式选择；未选择的抽屉跟随窄屏默认值 ----------
@@ -1425,7 +1502,7 @@ async function api(method,path,body,timeout=REQ_TIMEOUT,headers={}){
     const message=key?tMsg("serve.err."+key):r.status>=500
       ?tMsg("viewer.error.unknown",{status:r.status,code:j.code||"unknown"})
       :detail||tMsg("viewer.error.rejected",{status:r.status,code:j.code||"unknown"});
-    throw Object.assign(new Error(message),{status:r.status,code:j.code,params:j.params&&typeof j.params==="object"?j.params:{}})}
+    throw Object.assign(new Error(message),{status:r.status,code:j.code,params:j.params&&typeof j.params==="object"?j.params:{},retryAfter:j.retryAfter,reviews:Array.isArray(j.reviews)?j.reviews:undefined,vault:j.vault})}
   if(!ours)throw Object.assign(new Error(tMsg("viewer.error.format")),{status:0,mismatch:true});
   return j}
 // 只认同一份审阅的服务：端口被别的审阅目录或别的程序占用时，不读它、不往里写
@@ -1636,6 +1713,10 @@ function initSavePage(){
 }
 function savePageQueueEmpty(){
   queueSnap=null;
+  if(PRIVATE)return [K.pending,K.legacyPending,K.failed].every(key=>{
+    const value=LS.get(key,[]);
+    return Array.isArray(value)&&value.length===0;
+  });
   try{
     return [K.pending,K.legacyPending,K.failed].every(key=>{
       const value=JSON.parse(localStorage.getItem(key)??"[]");
@@ -1800,6 +1881,7 @@ function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().lengt
   const fb=$("dlFailed");if(fb)fb.style.display=f?"":"none";
   syncSrvBar();renderReviewStop();renderReceiver();analysisRouteLabels();renderFinalizeAll()}
 addEventListener("storage",e=>{
+  if(PRIVATE)return;
   invalidateExternal();   // 别的标签页改了这些键：外部审阅暂存的解析结果作废
   if(FILE&&e.key===K.notes){const v=LS.get(K.notes,[]);notes=Array.isArray(v)?v:[];refreshList()}   // 别的标签页改了：跟上
   else if(!FILE&&e.key===REVIEW_STOP_KEY){
@@ -1814,7 +1896,7 @@ addEventListener("storage",e=>{
 // 遍历与解析的结果缓存起来，storage 事件、本页导入或清理旧批注时失效；本页批注的变化只影响过滤，不必作废。
 let foundRaw=null, strayCache=null;
 function invalidateExternal(){foundRaw=null;strayCache=null}
-function foundRawSets(){if(foundRaw)return foundRaw;const out=[];
+function foundRawSets(){if(PRIVATE)return[];if(foundRaw)return foundRaw;const out=[];
   try{for(let k=0;k<localStorage.length;k++){const key=localStorage.key(k);
     const legacy=/^v7viewer\.notes\./.test(key), m=key&&key.match(/^ae\.(.+)\.notes$/);
     if(!legacy&&!(m&&m[1]!==RID))continue;
@@ -1827,7 +1909,7 @@ function foundSets(){const out=[],have=new Set(notes.map(x=>x.id)),keys=new Set(
     const fresh=s.arr.filter(x=>x&&x.page&&x.text&&!have.has(x.id)&&!keys.has(dedupKey(x)));
     if(fresh.length)out.push({key:s.key,items:fresh,title:s.meta&&s.meta.title||"",same:s.legacy||(s.meta&&s.meta.title===docTitle)})});
   return out}
-function strays(){if(strayCache)return strayCache;const by={};
+function strays(){if(PRIVATE)return[];if(strayCache)return strayCache;const by={};
   try{for(let k=0;k<localStorage.length;k++){const key=localStorage.key(k);
     const m=key&&key.match(/^ae\.([0-9a-f]{16})\.(queue|pending|failed)$/);if(!m||m[1]===RID)continue;
     let v=[];try{v=JSON.parse(localStorage.getItem(key)||"[]")}catch(e){}
@@ -3851,6 +3933,7 @@ function renderHandSource(){
   const el=$("handSource");if(!el)return;
   if(!VIDEO||handMode||mode!=="server"){el.style.display="none";return}
   el.style.display="";
+  if(PRIVATE){el.textContent=tMsg("viewer.private.sourceProjectDisabled");return}
   if(srvNoVideoSource){el.textContent=tMsg("viewer.video.sourceHint");return}
   const sp=videoSourceInfo;
   el.textContent=!sp?tMsg("viewer.hand.sourceMissing")
@@ -3862,6 +3945,7 @@ function sourceEntryLabel(entry){
 let videoSourceInfo=null;
 async function loadVideoSource(){
   if(!VIDEO||mode!=="server")return;
+  if(PRIVATE){videoSourceInfo=null;srvNoVideoSource=false;renderVideoSource();return}
   try{const d=await api("GET","/api/video/source-project");videoSourceInfo=d&&d.sourceProject||null;srvNoVideoSource=false}
   catch(e){if(e.code==="no-api"||e.status===404)srvNoVideoSource=true}
   renderVideoSource();
@@ -3870,13 +3954,15 @@ async function loadVideoSource(){
 function renderVideoSource(){
   if(!VIDEO)return;
   const btn=sr.getElementById("videoSourceBtn"),hint=sr.getElementById("videoSourceHint");
-  if(btn)btn.textContent=tMsg("viewer.video.source.btn");
+  if(btn){btn.textContent=tMsg("viewer.video.source.btn");btn.disabled=PRIVATE}
   if(!hint)return;
+  if(PRIVATE){hint.textContent=tMsg("viewer.private.sourceProjectDisabled");return}
   const sp=videoSourceInfo;
   hint.textContent=srvNoVideoSource||!sp?tMsg("viewer.video.sourceHint")
     :sp.status==="pending"?tMsg("viewer.video.source.statePending",{engine:sp.engine||"",entry:sourceEntryLabel(sp.entry)})
     :tMsg("viewer.video.source.stateLinked",{engine:sp.engine||"",entry:sourceEntryLabel(sp.entry),version:sp.versionId||""})}
 function openVsrc(){
+  if(PRIVATE){toast(tMsg("viewer.private.sourceProjectDisabled"),6000);return}
   if(FILE){toast(tMsg("viewer.hand.toast.fileMode"));return}
   if(mode!=="server"){toast(tMsg("viewer.hand.toast.needServer",{mode:$("mode").textContent.replace("● ","")}),4000);return}
   if(srvNoVideoSource){toast(tMsg("viewer.video.sourceHint"),7000);return}
@@ -4109,7 +4195,7 @@ function exportText(){
   const by={};sorted.forEach(x=>(by[x.page]=by[x.page]||[]).push(x));
   const pages=Object.keys(by).map(Number).sort((a,b)=>a-b), open=notes.filter(x=>!isDone(x)).length;
   const L=[g.marker];
-  L.push(...g.head({title:unH(document.title),total:notes.length,open,pages:pages.length,at:expStamp()}));
+  L.push(...g.head({title:PRIVATE?NAME:unH(document.title),total:notes.length,open,pages:pages.length,at:expStamp()}));
   if((alwaysSkills||[]).length)L.push(g.alwaysHead(alwaysSkills));
   pages.forEach(n=>{const t=P.find(p=>p.n===n);L.push("",g.pageHead(n,unH(t?t.title:by[n][0].title||"")));
     by[n].forEach((x,k)=>{const st=isDone(x)?"resolved":isDraft(x)?"drafted":"";
@@ -4211,7 +4297,7 @@ $("dlFailed").onclick=()=>{const f=failed.get();if(!f.length)return;
   download(`${uiLocale==="en"?"failed":"未能保存"}_${NS}_${stamp12()}.json`,JSON.stringify({version:1,reviewId:RID,name:NAME,notes:items,ops:f},null,2),"application/json");
   if(confirm(tMsg("viewer.recovery.confirmFailed"))){failed.clear();updateMode()}};
 $("clearAll").onclick=()=>{if(notes.length&&confirm(tMsg("viewer.recovery.confirmAll",{n:notes.length}))){notes=[];mirror();refreshList(true);openAll()}};
-document.querySelectorAll(".modal").forEach(m=>m.addEventListener("click",e=>{if(e.target===m||e.target.closest("[data-close]"))m.classList.remove("on")}));
+document.querySelectorAll(".modal:not(#overviewMoveDialog)").forEach(m=>m.addEventListener("click",e=>{if(e.target===m||e.target.closest("[data-close]"))m.classList.remove("on")}));
 
 // ---------- 翻页（每页的草稿、引用、标点各自保留） ----------
 function saveDraft(){const n=P[i].n,t=$("ntext").value;
@@ -4260,7 +4346,7 @@ $("jump").onchange=e=>go(+e.target.value);
 $("helpBtn").onclick=$("shortcutsBtn").onclick=()=>$("help").classList.toggle("on");
 $("allTab").onclick=openAll;$("historyBtn").onclick=$("batchesTab").onclick=openBatches;
 document.addEventListener("keydown",e=>{
-  if(overviewShown())return;
+  if(overviewShown()){if(e.key==="Escape"){if(overviewMove)closeOverviewMove();else $("overviewVaultNoticeDialog").classList.remove("on")}return}
   const source=e.composedPath?.()[0]||e.target;
   if(["SELECT","TEXTAREA","INPUT"].includes(source.tagName)||source.isContentEditable||e.isComposing||e.metaKey||e.ctrlKey||e.altKey)return;
   const k=e.key.toLowerCase();
@@ -4562,10 +4648,15 @@ addEventListener("resize",fitAnalysisPage);
 function analysisDraftKey(state,round,key){return [state.id,round.seq,key].join("|")}
 function analysisDraftFor(state,round,key){const answer=round.answers&&round.answers[key]||{};
   return {...(answer.kind==="text"?{text:answer.text}:{}),...(answer.kind==="verify"?{allowExternal:answer.allowExternal===true}:{}),...analysisAnswerDrafts.get(analysisDraftKey(state,round,key))}}
+function markAnalysisDraft(draft,saved){
+  draft.unsaved=(draft.text??"")!==(saved?.kind==="text"?saved.text:"")
+    ||!!draft.allowExternal!==(saved?.kind==="verify"&&saved.allowExternal===true);
+}
 function stashAnalysisInputs(){const state=analysisState,round=analysisCurrentRound(state);if(!state||!round)return;
   $("analysisBody").querySelectorAll("[data-analysis-text],[data-analysis-external]").forEach(input=>{
     const key=analysisDraftKey(state,round,input.dataset.analysisKey),draft=analysisAnswerDrafts.get(key)||{};
     if(input.hasAttribute("data-analysis-text"))draft.text=input.value;else draft.allowExternal=input.checked===true;
+    markAnalysisDraft(draft,round.answers?.[input.dataset.analysisKey]);
     analysisAnswerDrafts.set(key,draft)
   })
 }
@@ -4692,6 +4783,10 @@ async function analysisAction(op,body={}){
   try{
     const result=await api("POST","/api/analysis/"+op,{analysis:analysisSelected,...body,receiverBindingId:receiver&&receiver.bindingId});
     if(result.analysis){analysisState=result.analysis;analysisSelected=result.analysis.id;SS.set("ae."+RID+".analysis",analysisSelected)}
+    if(op==="answer"&&result.analysis&&body.key){
+      const draft=analysisAnswerDrafts.get(analysisDraftKey(before,{seq:body.round},body.key));
+      if(draft)markAnalysisDraft(draft,body.value);
+    }
     if(result.doc){setDoc(result.doc);refreshList(true)}
     if(typeof analysisHistorySelection!=="undefined")analysisHistorySelection=null;
     if(typeof analysisHistoryRequest!=="undefined")++analysisHistoryRequest;
@@ -4887,13 +4982,34 @@ function restoreOverviewBatch(){
       target.status=overviewStopFailure(target.reviewId,target.revision,"overview-batch-interrupted");
     }
   }
-  SS.set(OVERVIEW_BATCH_KEY,batch);
+  persistOverviewBatch(batch);
   return batch;
+}
+// 首页和普通对照页也能停止隐私审阅。只有普通目标可写入当前标签页的重试记录。
+function persistOverviewBatch(batch){
+  const targets=batch?.targets.filter(target=>!target.private);
+  if(targets?.length)SS.set(OVERVIEW_BATCH_KEY,{...batch,targets});
+  else SS.del(OVERVIEW_BATCH_KEY);
+}
+function updateBatchPrivacy(data,movedIn=null){
+  if(!overviewBatch)return;
+  const privateIds=new Set((data?.reviews||[]).filter(row=>row.private).map(row=>row.reviewId));
+  if(movedIn)privateIds.add(movedIn);
+  let changed=false;
+  for(const target of overviewBatch.targets){
+    if(!target.private&&privateIds.has(target.reviewId)){target.private=true;changed=true}
+  }
+  if(data?.vault?.state!=="unlocked"&&overviewBatch.targets.some(target=>target.private)){
+    overviewBatch.targets=overviewBatch.targets.filter(target=>!target.private);
+    if(!overviewBatch.targets.length)overviewBatch=null;
+    changed=true;
+  }
+  if(changed)persistOverviewBatch(overviewBatch);
 }
 function overviewBatchPending(target){return ["queued","stopping"].includes(target.status.state)}
 function overviewBatchActive(){return overviewBatchBusy||overviewBatch?.targets.some(overviewBatchPending)}
 function overviewBatchOwnsStop(row){
-  return overviewBatchActive()&&(row.current||overviewBatch.targets.some(target=>
+  return overviewBatchActive()&&(row.current||overviewBatch?.targets.some(target=>
     target.reviewId===row.reviewId&&overviewBatchPending(target)));
 }
 function overviewBatchScope(batch){
@@ -4918,7 +5034,13 @@ function renderOverviewBatch(){
   }
   const batch=overviewBatch;
   $("overviewBatch").hidden=!batch;
-  if(!batch)return;
+  if(!batch){
+    $("overviewBatchStatus").textContent="";
+    delete $("overviewBatchStatus").dataset.state;
+    $("overviewBatchTargets").textContent="";overviewBatchListHtml="";
+    $("overviewBatchRecovery").textContent="";
+    return;
+  }
   const count=batch.targets.length,stopped=batch.targets.filter(target=>target.status.state==="stopped").length;
   const active=overviewBatchActive(),failed=batch.targets.filter(target=>target.status.state==="incomplete").length;
   const state=active?"stopping":stopped===count?"stopped":"incomplete";
@@ -4949,7 +5071,7 @@ function renderOverviewBatch(){
     tMsg("viewer.overview.batch.recover",{command:SERVE_CMD});
 }
 function saveOverviewBatch(){
-  SS.set(OVERVIEW_BATCH_KEY,overviewBatch);
+  persistOverviewBatch(overviewBatch);
   renderOverviewBatch();
 }
 function reconcileOverviewBatch(batch,data){
@@ -5009,6 +5131,7 @@ async function runOverviewBatch(batch,rows=null){
   try{
     if(retry){
       const data=await readOverview(batch.scope);
+      updateBatchPrivacy(data);
       if(!hasFeature(data,"overview-stop")||(data.under??null)!==(batch.under??null))
         throw new Error("overview-stop-unavailable");
       reconcileOverviewBatch(batch,data);
@@ -5040,7 +5163,7 @@ function confirmOverviewBatch(){
   if($("overviewStopAll").disabled)return;
   const {scope,workspace,under}=overviewData;
   const rows=overviewData.reviews.filter(overviewStopEligible);
-  const targets=rows.map(row=>({reviewId:row.reviewId,name:row.name||row.reviewId,revision:row.stop?.revision,status:{state:"queued"}}));
+  const targets=rows.map(row=>({reviewId:row.reviewId,name:row.name||row.reviewId,private:!!row.private,revision:row.stop?.revision,status:{state:"queued"}}));
   const batch={scope,workspace,under,targets};
   const message=tMsg("viewer.overview.batch.confirm",{scope:overviewBatchScope(batch),count:targets.length});
   const warning=rows.some(row=>row.current)?"\n\n"+tMsg("viewer.overview.stopCurrentConfirm"):"";
@@ -5071,12 +5194,14 @@ function overviewTempStale(row){
 }
 function overviewPruneActions(group){
   if(!OVERVIEW_HOME||!hasFeature(overviewData,"overview-prune"))return "";
-  const temp=group.filter(overviewTempStale).length,mismatch=group.filter(row=>row.state==="mismatch").length;
+  const ordinary=group.filter(row=>!row.private);
+  if(!ordinary.length)return "";
+  const temp=ordinary.filter(overviewTempStale).length,mismatch=ordinary.filter(row=>row.state==="mismatch").length;
   const button=(kind,count,enabled)=>`<button type="button" data-overview-prune="${kind}" ${overviewPruneBusy||!enabled?"disabled":""}>${escH(tMsg("viewer.overview.prune."+kind,{count}))}</button>`;
-  return `<span class="overview-prune-actions">${button("temp",temp,temp)}${button("all",group.length,group.length)}${button("metadata",group.length,mismatch)}</span>`;
+  return `<span class="overview-prune-actions">${button("temp",temp,temp)}${button("all",ordinary.length,ordinary.length)}${button("metadata",ordinary.length,mismatch)}</span>`;
 }
 async function pruneOverview(kind){
-  const invalid=(overviewData?.reviews||[]).filter(row=>overviewState(row)==="invalid");
+  const invalid=(overviewData?.reviews||[]).filter(row=>overviewState(row)==="invalid"&&!row.private);
   const rows=kind==="temp"?invalid.filter(overviewTempStale):invalid;
   if(overviewPruneBusy||!["temp","all","metadata"].includes(kind)||!rows.length||
      (kind==="metadata"&&!invalid.some(row=>row.state==="mismatch")))return;
@@ -5105,20 +5230,192 @@ async function revealOverviewDirectory(row){
   try{await api("POST","/api/overview/reveal",{reviewId:row.reviewId})}
   catch(error){toast(tMsg("viewer.overview.revealError"),5000)}
 }
+let overviewVaultBusy=false,overviewVaultAction=null,overviewVaultError=null,overviewVaultLockFailures=[],overviewVaultFailuresHtml="";
+let overviewVaultCooldownUntil=0,overviewVaultTimer=null,overviewWorkspaceFilter="",overviewWorkspaceOptionsKey="";
+function overviewVaultCooldownSeconds(){
+  return Math.max(0,Math.ceil((overviewVaultCooldownUntil-Date.now())/1000));
+}
+function clearOverviewVaultCooldown(){
+  overviewVaultCooldownUntil=0;
+  if(overviewVaultTimer){clearInterval(overviewVaultTimer);overviewVaultTimer=null}
+}
+function startOverviewVaultCooldown(seconds){
+  clearOverviewVaultCooldown();
+  if(typeof seconds!=="number"||!Number.isFinite(seconds)||seconds<=0)return;
+  overviewVaultCooldownUntil=Date.now()+Math.ceil(seconds*1000);
+  overviewVaultTimer=setInterval(()=>{
+    if(Date.now()>=overviewVaultCooldownUntil)clearOverviewVaultCooldown();
+    renderOverviewVault();
+  },250);
+}
+function overviewVaultErrorText(err){
+  if(!err)return "";
+  const remaining=overviewVaultCooldownSeconds();
+  if(err.code==="wrong-password"){
+    const base=tMsg("vault.err.wrong-password");
+    return remaining>0?base+" "+tMsg("viewer.overview.vault.unlockWait",{seconds:remaining}):base;
+  }
+  if(err.code==="unlock-rate-limited"){
+    const seconds=remaining>0?remaining:(err.params?.seconds||1);
+    return tMsg("serve.err.vaultUnlockRateLimited",{seconds});
+  }
+  if(err.code==="host-mismatch")return tMsg("serve.err.hostMismatch");
+  const vaultKey="vault.err."+err.code;
+  if(err.code&&Object.prototype.hasOwnProperty.call(CATALOGS[uiLocale]||{},vaultKey))return tMsg(vaultKey);
+  return tMsg(err.action==="lock"?"viewer.overview.vault.lockError":"viewer.overview.vault.unlockError");
+}
+function renderOverviewVault(){
+  const panel=$("overviewVault");
+  const v=overviewData?.vault;
+  if(!v||(!OVERVIEW_HOME&&["absent","unsupported"].includes(v.state))){panel.hidden=true;return}
+  panel.hidden=false;
+  if(v.state==="locked"){
+    overviewVaultLockFailures=[];
+    if(overviewVaultError?.action==="lock")overviewVaultError=null;
+  }
+  if(v.state==="unlocked"&&overviewVaultError?.action==="unlock"){
+    overviewVaultError=null;clearOverviewVaultCooldown();
+  }
+  const state=["locked","unlocked","absent","unsupported","error"].includes(v.state)?v.state:"error";
+  const statusEl=$("overviewVaultStatus");
+  statusEl.dataset.state=state;
+  statusEl.textContent=tMsg("viewer.overview.vault."+state);
+  const canControl=OVERVIEW_HOME!==null&&hasFeature(overviewData,"overview-vault");
+  const unlockForm=$("overviewVaultUnlockForm");
+  unlockForm.hidden=!(canControl&&state==="locked");
+  if(unlockForm.hidden)$("overviewVaultPassword").value="";
+  const cooldown=overviewVaultCooldownSeconds();
+  const unlockBtn=$("overviewVaultUnlock");
+  unlockBtn.disabled=overviewVaultBusy||cooldown>0;
+  unlockBtn.textContent=tMsg(overviewVaultBusy&&overviewVaultAction==="unlock"?"viewer.overview.vault.unlocking":"viewer.overview.vault.unlock");
+  $("overviewVaultPassword").disabled=overviewVaultBusy;
+  const lockBtn=$("overviewVaultLock");
+  lockBtn.hidden=!(canControl&&state==="unlocked");
+  lockBtn.disabled=overviewVaultBusy;
+  lockBtn.textContent=tMsg(overviewVaultBusy&&overviewVaultAction==="lock"?"viewer.overview.vault.locking":"viewer.overview.vault.lock");
+  const hintKey=state==="absent"?"viewer.overview.vault.absentHint"
+    :state==="unsupported"?"viewer.overview.vault.unsupportedHint"
+    :state==="locked"&&!canControl?"viewer.overview.vault.lockedReviewHint"
+    :state==="unlocked"&&!canControl?"viewer.overview.vault.unlockedReviewHint":null;
+  const hintEl=$("overviewVaultHint");
+  hintEl.hidden=!hintKey;
+  if(hintKey)hintEl.textContent=tMsg(hintKey);
+  const errEl=$("overviewVaultError");
+  const statusError=state==="error"&&v.error?{code:v.error,action:"status"}:null;
+  const activeError=statusError||overviewVaultError;
+  errEl.hidden=!activeError;
+  if(activeError)errEl.textContent=overviewVaultErrorText(activeError);
+  const failEl=$("overviewVaultLockFailures");
+  const failures=state==="unlocked"?overviewVaultLockFailures:[];
+  failEl.hidden=!failures.length;
+  const html=failures.map(item=>{
+    const reasons=Object.entries(item.reasons||{}).map(([component,code])=>{
+      const compKey=STOP_COMPONENTS[component];
+      const compLabel=compKey?tMsg(compKey):component;
+      return tMsg("viewer.overview.vault.lockFailureLine",{component:compLabel,reason:overviewStopIssue(code)});
+    });
+    const shortId=typeof item.reviewId==="string"?item.reviewId.slice(0,8):"";
+    return `<li data-lock-review="${escH(item.reviewId||"")}"><strong lang="">${escH(item.name||shortId)}</strong>${shortId?` <small>${escH(shortId)}</small>`:""}${reasons.map(line=>`<small>${escH(line)}</small>`).join("")}</li>`;
+  }).join("");
+  if(overviewVaultFailuresHtml!==html){failEl.innerHTML=html;overviewVaultFailuresHtml=html}
+}
+async function submitOverviewVaultUnlock(){
+  if(overviewVaultBusy||overviewVaultCooldownSeconds()>0)return;
+  const input=$("overviewVaultPassword");
+  const password=input.value;
+  if(!password){
+    overviewVaultError={code:"invalid-password",action:"unlock"};
+    renderOverviewVault();
+    input.focus();
+    return;
+  }
+  overviewVaultBusy=true;overviewVaultAction="unlock";overviewVaultError=null;overviewVaultLockFailures=[];
+  renderOverviewVault();
+  try{
+    const result=await api("POST","/api/vault/unlock",{password},30000);
+    input.value="";
+    clearOverviewVaultCooldown();
+    if(overviewData&&result.vault)overviewData.vault=result.vault;
+    await loadOverview();
+  }catch(error){
+    input.value="";
+    overviewVaultError={code:error.code||"unlock-failed",params:error.params||{},action:"unlock"};
+    if(typeof error.retryAfter==="number"&&error.retryAfter>0)startOverviewVaultCooldown(error.retryAfter);
+    if(overviewData&&error.vault)overviewData.vault=error.vault;
+  }finally{
+    overviewVaultBusy=false;overviewVaultAction=null;
+    renderOverviewVault();
+  }
+}
+async function lockOverviewVault(){
+  if(overviewVaultBusy)return;
+  overviewVaultBusy=true;overviewVaultAction="lock";overviewVaultError=null;overviewVaultLockFailures=[];
+  renderOverviewVault();
+  try{
+    const result=await api("POST","/api/vault/lock",{},30000);
+    overviewVaultLockFailures=[];overviewVaultError=null;
+    clearPrivateOverview(result.vault);
+    await loadOverview();
+  }catch(error){
+    overviewVaultError={code:error.code||"lock-failed",params:error.params||{},action:"lock"};
+    overviewVaultLockFailures=Array.isArray(error.reviews)?error.reviews:[];
+    if(overviewData&&error.vault)overviewData.vault=error.vault;
+    void loadOverview();
+  }finally{
+    overviewVaultBusy=false;overviewVaultAction=null;
+    renderOverviewVault();
+  }
+}
+function overviewRowWorkspaceKey(row){
+  return row.private||row.workspaceKind==="vault"?"vault":(row.workspace?"dir:"+row.workspace:"");
+}
+function overviewRowWorkspaceLabel(row){
+  return row.private||row.workspaceKind==="vault"?tMsg("viewer.overview.vault.workspace"):(row.workspace||"—");
+}
+function overviewWorkspaceTitle(data){
+  if(!data)return "";
+  return data.workspaceKind==="vault"?tMsg("viewer.overview.vault.workspace"):(data.workspace||"");
+}
+function renderOverviewWorkspaceFilter(rows){
+  const wrap=$("overviewFilters"),select=$("overviewWorkspaceFilter");
+  const canFilter=!!overviewData&&(OVERVIEW_HOME!==null||overviewData.scope==="all");
+  const hasPrivate=rows.some(row=>row.private||row.workspaceKind==="vault");
+  const dirs=[...new Set(rows.filter(row=>!row.private&&row.workspaceKind!=="vault"&&row.workspace).map(row=>row.workspace))].sort((a,b)=>a.localeCompare(b));
+  if(!canFilter||(!hasPrivate&&dirs.length<2)){
+    wrap.hidden=true;overviewWorkspaceFilter="";select.textContent="";overviewWorkspaceOptionsKey="";return;
+  }
+  const options=[["",tMsg("viewer.overview.workspaceFilterAll")]];
+  if(hasPrivate)options.push(["vault",tMsg("viewer.overview.vault.workspace")]);
+  for(const dir of dirs)options.push(["dir:"+dir,dir]);
+  const validValues=new Set(options.map(([value])=>value));
+  if(!validValues.has(overviewWorkspaceFilter))overviewWorkspaceFilter="";
+  const key=uiLocale+"\0"+JSON.stringify(options);
+  if(overviewWorkspaceOptionsKey!==key){
+    select.innerHTML=options.map(([value,label])=>`<option value="${escH(value)}">${escH(label)}</option>`).join("");
+    overviewWorkspaceOptionsKey=key;
+  }
+  select.value=overviewWorkspaceFilter;
+  wrap.hidden=false;
+}
 function renderOverview(){
   if(!overviewShown())return;
+  renderOverviewMove();
   renderOverviewBatch();
+  renderOverviewVault();
   const title=tMsg("viewer.overview.title");
-  $("overviewTitle").textContent=title+(overviewData&&overviewData.workspace?" · "+overviewData.workspace:"");
-  if(!overviewData){$("overviewList").innerHTML=`<p class="overview-message">${escH(tMsg(FILE?"viewer.overview.needService":"viewer.overview.loading"))}</p>`;$("overviewDetail").textContent="";return}
-  const rows=overviewData.reviews||[];
+  const wsTitle=overviewWorkspaceTitle(overviewData);
+  $("overviewTitle").textContent=title+(wsTitle?" · "+wsTitle:"");
+  if(!overviewData){$("overviewFilters").hidden=true;$("overviewList").innerHTML=`<p class="overview-message">${escH(tMsg(FILE?"viewer.overview.needService":"viewer.overview.loading"))}</p>`;$("overviewDetail").textContent="";return}
+  const allRows=overviewData.reviews||[];
+  renderOverviewWorkspaceFilter(allRows);
+  const rows=overviewWorkspaceFilter?allRows.filter(row=>overviewRowWorkspaceKey(row)===overviewWorkspaceFilter):allRows;
   if(!rows.some(row=>row.reviewId===overviewSelected))overviewSelected=(rows.find(row=>row.current)||rows[0]||{}).reviewId;
   $("overviewList").innerHTML=["running","stopped","archived","invalid"].map(state=>{
     const group=rows.filter(row=>overviewState(row)===state).sort((a,b)=>(b.lastActivity||0)-(a.lastActivity||0));
     if(!group.length)return "";
     if(state==="archived"&&!$("overviewShowArchived").checked)return `<section class="overview-archived-hidden" data-overview-group="archived"><span id="overviewHiddenArchived">${escH(tMsg("viewer.overview.hiddenArchived",{count:group.length}))}</span><button id="overviewExpandArchived">${escH(tMsg("viewer.overview.expandArchived"))}</button></section>`;
     return `<section class="overview-group" data-overview-group="${state}"><h2><span class="overview-group-heading">${escH(tMsg("viewer.overview."+state))}<span class="overview-count">${group.length}</span></span>${state==="invalid"?overviewPruneActions(group):""}</h2>`+group.map(row=>
-      `<button class="overview-row" data-review-id="${escH(row.reviewId)}" aria-pressed="${row.reviewId===overviewSelected}"><span class="overview-row-title"><span class="overview-dot ${state}" aria-hidden="true"></span><span>${escH(row.name||row.reviewId.slice(0,8))}</span>${row.current?`<span class="overview-current">${escH(tMsg("viewer.overview.current"))}</span>`:""}</span><span class="overview-row-meta"><span>${escH(overviewTime(row.lastActivity))}</span><span>${escH(tMsg("viewer.overview.pending",{count:row.pending||0}))}</span><span>${escH(tMsg("viewer.overview.review",{count:row.review||0}))}</span>${overviewStopStatus(row)?.state==="incomplete"?`<span>${escH(tMsg("viewer.overview.stopState.incomplete"))}</span>`:""}</span></button>`).join("")+"</section>";
+      `<button class="overview-row" data-review-id="${escH(row.reviewId)}" aria-pressed="${row.reviewId===overviewSelected}"><span class="overview-row-title"><span class="overview-dot ${state}" aria-hidden="true"></span><span>${escH(row.name||row.reviewId.slice(0,8))}</span>${row.private?`<span class="overview-private">${escH(tMsg("viewer.overview.privateBadge"))}</span>`:""}${row.current?`<span class="overview-current">${escH(tMsg("viewer.overview.current"))}</span>`:""}</span><span class="overview-row-meta"><span>${escH(overviewTime(row.lastActivity))}</span><span>${escH(tMsg("viewer.overview.pending",{count:row.pending||0}))}</span><span>${escH(tMsg("viewer.overview.review",{count:row.review||0}))}</span>${overviewStopStatus(row)?.state==="incomplete"?`<span>${escH(tMsg("viewer.overview.stopState.incomplete"))}</span>`:""}</span></button>`).join("")+"</section>";
   }).join("")||`<p class="overview-message">${escH(tMsg("viewer.overview.empty"))}</p>`;
   const expand=$("overviewExpandArchived");if(expand)expand.onclick=()=>{$("overviewShowArchived").checked=true;renderOverview()};
   const row=rows.find(row=>row.reviewId===overviewSelected);
@@ -5132,7 +5429,7 @@ function renderOverview(){
     :!invalid&&stopped?`<button id="overviewStart" class="overview-open" ${starting?"disabled":""}>${escH(tMsg(starting?"viewer.overview.starting":"viewer.overview.start"))}</button>`
     :!invalid&&url?`<a class="overview-open" href="${escH(url)}" target="_blank" rel="noopener noreferrer">${escH(tMsg("viewer.overview.open"))}</a>`:"";
   const forget=invalid&&typeof row.forgetCommand==="string"?`<code class="overview-command">${escH(row.forgetCommand)}</code><button id="overviewForgetCopy">${escH(tMsg("viewer.overview.copyCommand"))}</button>`:"";
-  const inspect=invalid&&OVERVIEW_HOME&&typeof row.directory==="string"?
+  const inspect=invalid&&OVERVIEW_HOME&&!row.private&&typeof row.directory==="string"?
     `<button id="overviewCopyPath">${escH(tMsg("viewer.overview.copyPath"))}</button>${row.state==="mismatch"?`<button id="overviewReveal">${escH(tMsg("viewer.overview.reveal"))}</button>`:""}`:"";
   const summary=typeof row.summary==="string"&&row.summary.trim()?`<span lang="">${escH(row.summary)}</span>`
     :`<span class="overview-empty-summary">${escH(tMsg("viewer.overview.noSummary"))}</span>${typeof row.coverTitle==="string"&&row.coverTitle?` <span lang="">${escH(row.coverTitle)}</span>`:""}`;
@@ -5145,13 +5442,15 @@ function renderOverview(){
   const archive=invalid?"":`<button id="overviewArchive"${archiveBusy?" disabled":""}>${escH(tMsg(archiveBusy?"viewer.overview.archiveUpdating":row.archived?"viewer.overview.unarchive":"viewer.overview.archive"))}</button>`;
   const canStop=overviewStopEligible(row),supported=hasFeature(overviewData,"overview-stop");
   const stopAction=canStop&&supported?`<button id="overviewStop"${stopState==="stopping"||overviewBatchOwnsStop(row)?" disabled":""}>${escH(tMsg(stopState==="stopping"?"viewer.overview.stopState.stopping":stopState==="incomplete"?"viewer.overview.stopRetry":"viewer.overview.stopAction"))}</button>`:"";
+  const moveAction=overviewMoveAvailable()?`<button id="overviewMove">${escH(tMsg(row.private?"viewer.overview.move.out":"viewer.overview.move.in"))}</button>`:"";
   const label=overviewStateLabel(row),status=overviewStopFeedback(row,label)||escH(label);
   const stopUpgrade=canStop&&!supported?`<p class="overview-message">${escH(tMsg("viewer.overview.stopIssue.upgrade"))}</p>`:"";
-  $("overviewDetail").innerHTML=`<h2>${escH(row.name||row.reviewId.slice(0,8))}</h2><div class="overview-identity"><span>${escH(row.reviewId.slice(0,8))}</span><br><span>${escH(row.path||"")}</span></div>
+  const wsValue=row.private||row.workspaceKind==="vault"?escH(overviewRowWorkspaceLabel(row)):`<span lang="">${escH(overviewRowWorkspaceLabel(row))}</span>`;
+  $("overviewDetail").innerHTML=`<h2><span>${escH(row.name||row.reviewId.slice(0,8))}</span>${row.private?`<span class="overview-private">${escH(tMsg("viewer.overview.privateBadge"))}</span>`:""}</h2><div class="overview-identity"><span>${escH(row.reviewId.slice(0,8))}</span><br><span>${escH(row.path||"")}</span></div>
     ${metadata}
-    <dl><dt>${escH(tMsg("viewer.overview.status"))}</dt><dd>${status}</dd><dt>${escH(tMsg("viewer.overview.receiverLabel"))}</dt><dd>${escH(overviewReceiverText(row))}</dd><dt>${escH(tMsg("viewer.overview.submissions"))}</dt><dd>${escH(tMsg("viewer.overview.pending",{count:row.pending||0}))}<br>${escH(tMsg("viewer.overview.review",{count:row.review||0}))}</dd><dt>${escH(tMsg("viewer.overview.activity"))}</dt><dd>${escH(overviewTime(row.lastActivity))}</dd><dt>${escH(tMsg("viewer.overview.port"))}</dt><dd>${escH(row.port||"—")}${row.running&&row.running!==row.port?" · "+escH(tMsg("viewer.overview.actualPort",{port:row.running})):""}</dd></dl>
+    <dl><dt>${escH(tMsg("viewer.overview.status"))}</dt><dd>${status}</dd><dt>${escH(tMsg("viewer.overview.workspaceLabel"))}</dt><dd>${wsValue}</dd><dt>${escH(tMsg("viewer.overview.receiverLabel"))}</dt><dd>${escH(overviewReceiverText(row))}</dd><dt>${escH(tMsg("viewer.overview.submissions"))}</dt><dd>${escH(tMsg("viewer.overview.pending",{count:row.pending||0}))}<br>${escH(tMsg("viewer.overview.review",{count:row.review||0}))}</dd><dt>${escH(tMsg("viewer.overview.activity"))}</dt><dd>${escH(overviewTime(row.lastActivity))}</dd><dt>${escH(tMsg("viewer.overview.port"))}</dt><dd>${escH(row.port||"—")}${row.running&&row.running!==row.port?" · "+escH(tMsg("viewer.overview.actualPort",{port:row.running})):""}</dd></dl>
     ${typeof row.waitCommand==="string"&&row.waitCommand?`<div class="overview-wait"><code class="overview-command">${escH(row.waitCommand)}</code><button id="overviewWaitCopy">${escH(tMsg("viewer.overview.copyWait"))}</button><span class="overview-hint">${escH(tMsg("viewer.overview.waitHint"))}</span></div>`:""}
-    <div class="overview-actions">${invalid?forget+inspect:action+archive+stopAction}</div>${stopUpgrade}${startFailure?`<p id="overviewStartError" class="overview-message" role="alert">${escH(tMsg(startFailure))}</p>`:""}${overviewStartNotes.get(row.reviewId)?`<p id="overviewStartNote" class="overview-message" role="status">${escH(tMsg(overviewStartNotes.get(row.reviewId)))}</p>`:""}`;
+    <div class="overview-actions">${invalid?forget+inspect:action+archive+stopAction+moveAction}</div>${stopUpgrade}${startFailure?`<p id="overviewStartError" class="overview-message" role="alert">${escH(tMsg(startFailure))}</p>`:""}${overviewStartNotes.get(row.reviewId)?`<p id="overviewStartNote" class="overview-message" role="status">${escH(tMsg(overviewStartNotes.get(row.reviewId)))}</p>`:""}`;
   const copy=$("overviewForgetCopy");if(copy)copy.onclick=async()=>{await copyText(row.forgetCommand);toast(tMsg("viewer.overview.copied"))};
   const copyPath=$("overviewCopyPath");if(copyPath)copyPath.onclick=async()=>{await copyText(row.directory);toast(tMsg("viewer.overview.pathCopied"))};
   const reveal=$("overviewReveal");if(reveal)reveal.onclick=()=>revealOverviewDirectory(row);
@@ -5159,6 +5458,80 @@ function renderOverview(){
   const archiveButton=$("overviewArchive");if(archiveButton)archiveButton.onclick=()=>archiveReview(row.reviewId,!row.archived);
   const start=$("overviewStart");if(start)start.onclick=()=>startOverview(row);
   const stop=$("overviewStop");if(stop)stop.onclick=()=>confirmOverviewStop(row);
+  const move=$("overviewMove");if(move)move.onclick=()=>openOverviewMove(row);
+}
+// 移进、移出保险箱：只有总览首页提供入口。移出先由服务端核对目标目录并发放确认凭据，第二次确认才执行。
+let overviewMove=null;
+const MOVE_TIMEOUT=30*60*1000;   // 大视频的复制与校验可能要几分钟
+function overviewMoveAvailable(){return OVERVIEW_HOME!==null&&overviewData?.vault?.state==="unlocked"}
+function openOverviewMove(row){
+  overviewMove={rid:row.reviewId,name:row.name||row.reviewId.slice(0,8),out:Boolean(row.private),stage:"ask",busy:false,error:null,target:"",token:null,result:null};
+  $("overviewMoveTarget").value="";
+  renderOverviewMove();
+  $(overviewMove.out?"overviewMoveTarget":"overviewMoveGo").focus();
+}
+function closeOverviewMove(){
+  if(overviewMove?.busy)return;
+  overviewMove=null;renderOverviewMove();
+  const button=$("overviewMove");if(button)button.focus();
+}
+function overviewMoveErrorText(error){
+  const key="vault.err."+error.code;
+  if(error.code&&Object.prototype.hasOwnProperty.call(CATALOGS[uiLocale]||{},key))return tMsg(key);
+  return tMsg(error.code==="host-mismatch"?"serve.err.hostMismatch":error.status?"viewer.overview.move.error":"viewer.overview.move.unknown");
+}
+function renderOverviewMove(){
+  // 保险箱从别处上锁后，对话框里的审阅名和路径也不能继续留在页面上
+  if(overviewMove&&!overviewMove.busy&&overviewData?.vault&&overviewData.vault.state!=="unlocked")overviewMove=null;
+  const move=overviewMove,dialog=$("overviewMoveDialog");
+  dialog.classList.toggle("on",Boolean(move));
+  if(!move){for(const id of ["overviewMoveText","overviewMoveResult"])$(id).textContent="";$("overviewMoveTarget").value="";return}
+  const {out,stage,busy,name,target,result}=move;
+  const text=key=>tMsg("viewer.overview.move."+key,{name,target});
+  $("overviewMoveTitle").textContent=text(out?"out":"in");
+  $("overviewMoveText").textContent=text(stage==="done"?(out?"outDone":"inDone"):stage==="confirm"?"confirmText":out?"outText":"inText");
+  $("overviewMoveTargetRow").hidden=!(out&&stage==="ask");
+  $("overviewMoveTarget").disabled=busy;
+  const go=$("overviewMoveGo");
+  go.hidden=stage==="done";go.disabled=busy;go.dataset.danger=String(stage==="confirm");
+  go.textContent=text(busy?"working":stage==="confirm"?"confirm":out?"continue":"in");
+  const close=$("overviewMoveClose");
+  close.disabled=busy;close.textContent=tMsg(stage==="done"?"viewer.close":"viewer.cancel");
+  $("overviewMoveError").hidden=!move.error;
+  $("overviewMoveError").textContent=move.error?overviewMoveErrorText(move.error):"";
+  const paths=(key,items)=>items.length?`<p>${escH(text(key))}</p><ul lang="">${items.map(item=>`<li>${escH(item)}</li>`).join("")}</ul>`:"";
+  $("overviewMoveResult").hidden=!result;
+  $("overviewMoveResult").innerHTML=result?paths("originals",result.originals||[])
+    +(result.previousUrl?`<p>${escH(tMsg("viewer.overview.move.browser",{url:result.previousUrl}))}</p>`:"")
+    +paths(out?"leftoverInside":"leftoverOutside",result.leftovers||[])+paths("changed",result.changed||[]):"";
+}
+async function submitOverviewMove(){
+  const move=overviewMove;
+  if(!move||move.busy||move.stage==="done")return;
+  const body={reviewId:move.rid};
+  if(move.out){
+    body.to=move.stage==="confirm"?move.target:$("overviewMoveTarget").value.trim();
+    if(move.stage==="confirm")body.token=move.token;
+    if(!body.to){move.error={code:"move-target-invalid"};renderOverviewMove();$("overviewMoveTarget").focus();return}
+  }
+  move.busy=true;move.error=null;renderOverviewMove();
+  try{
+    const data=await api("POST",move.out?"/api/vault/move-out":"/api/vault/move-in",body,MOVE_TIMEOUT);
+    if(data.reviewId!==move.rid)throw new Error("overview-move-format");
+    if(data.stage==="confirm")Object.assign(move,{stage:"confirm",target:data.target,token:data.token});
+    else{
+      Object.assign(move,{stage:"done",result:data,target:data.target||move.target});
+      if(!move.out)updateBatchPrivacy(overviewData,move.rid);
+      overviewStopResults.delete(move.rid);overviewStartNotes.delete(move.rid);overviewStartFailures.delete(move.rid);
+    }
+  }catch(error){
+    // 凭据只能用一次：第二步失败后退回第一步，重新核对目标目录
+    move.error=error;
+    if(move.stage==="confirm")Object.assign(move,{stage:"ask",token:null});
+  }
+  move.busy=false;renderOverviewMove();
+  $(move.stage==="done"?"overviewMoveClose":move.out&&move.stage==="ask"?"overviewMoveTarget":"overviewMoveGo").focus();
+  await loadOverview();
 }
 async function startOverview(row){
   const rid=row.reviewId;
@@ -5191,6 +5564,7 @@ async function startOverview(row){
       "host-mismatch":"serve.err.hostMismatch",
       "overview-port-busy":"serve.err.overviewStartBusy",
       "overview-hook-conflict":"serve.err.overviewHookConflict",
+      "vault-ports-exhausted":"vault.err.review-ports-exhausted",
       "overview-start-failed":"serve.err.overviewStartFailed"}[error.code];
     overviewStartFailures.set(rid,key||"viewer.overview.startError");
   }finally{overviewStarting.delete(rid);renderOverview()}
@@ -5208,7 +5582,7 @@ async function archiveReview(reviewId,archived){
   await loadOverview();
 }
 async function readOverview(scope,timeout=REQ_TIMEOUT){
-  const data=await api("GET","/api/overview?scope="+encodeURIComponent(scope),undefined,timeout);
+  const data=await api("GET","/api/overview?scope="+encodeURIComponent(scope),undefined,timeout,{"X-AE-Vault-Viewer":"1"});
   if(OVERVIEW_HOME){
     // 首页宿主：按宿主种类与标识核对；范围由服务端按启动配置决定，页面只发 all
     if(data.hostKind!=="overview-home"||data.hostId!==OVERVIEW_HOME.id)
@@ -5216,6 +5590,17 @@ async function readOverview(scope,timeout=REQ_TIMEOUT){
     if(!Array.isArray(data.reviews))throw new Error("overview-format");
   }else if(data.reviewId!==RID||data.scope!==scope||!Array.isArray(data.reviews))throw new Error("overview-format");
   return data;
+}
+// 上锁已经成功时不能等下一次读取才隐藏隐私项，刷新失联时也不应留下旧快照。
+function clearPrivateOverview(vault=null){
+  if(overviewData){
+    overviewData={...overviewData,vault,reviews:overviewData.reviews.filter(row=>!row.private)};
+  }
+  updateBatchPrivacy(null);
+  overviewVaultLockFailures=[];overviewVaultFailuresHtml="";
+  $("overviewVaultLockFailures").textContent="";
+  if(!overviewMove?.busy){overviewMove=null;renderOverviewMove()}
+  renderOverview();
 }
 async function loadOverview(){
   if(FILE){renderOverview();return}
@@ -5232,6 +5617,7 @@ async function loadOverview(){
     }
     const changed=!$("overviewError").hidden||JSON.stringify(overviewData)!==JSON.stringify(data);
     const current=data.reviews.find(row=>row.current);if(current)setCurrentArchive(current.archived);
+    updateBatchPrivacy(data);
     overviewData=data;$("overviewError").hidden=true;if(changed)renderOverview();
     const batch=overviewBatch;
     if(batch?.scope===data.scope)reconcileOverviewBatch(batch,data);
@@ -5242,6 +5628,7 @@ async function loadOverview(){
     const wrongHost=error.code==="host-mismatch";
     $("overviewError").textContent=tMsg(wrongHost?"serve.err.hostMismatch":hostStopped?"viewer.overview.stopCurrentStopped":"viewer.overview.loadError");$("overviewError").hidden=false;
     if(wrongHost)overviewData=null;
+    if(wrongHost||overviewData?.vault?.state==="unlocked"||overviewBatch?.targets.some(target=>target.private))clearPrivateOverview();
     if(!overviewData){$("overviewList").textContent="";$("overviewDetail").textContent=""}
     if(overviewBatch)reconcileOverviewBatch(overviewBatch,null);
     renderOverviewBatch();
@@ -5259,15 +5646,73 @@ $("overviewRefresh").onclick=loadOverview;
 $("overviewStopAll").onclick=confirmOverviewBatch;
 $("overviewBatchRetry").onclick=()=>{if(!$("overviewBatchRetry").disabled)void runOverviewBatch(overviewBatch)};
 $("overviewShowArchived").onchange=renderOverview;
+$("overviewWorkspaceFilter").onchange=()=>{overviewWorkspaceFilter=$("overviewWorkspaceFilter").value;renderOverview()};
+$("overviewVaultUnlock").onclick=()=>{void submitOverviewVaultUnlock()};
+$("overviewVaultPassword").addEventListener("keydown",event=>{if(event.isComposing)return;if(event.key==="Enter"){event.preventDefault();void submitOverviewVaultUnlock()}});
+$("overviewVaultLock").onclick=()=>{void lockOverviewVault()};
+$("overviewMoveGo").onclick=()=>{void submitOverviewMove()};
+$("overviewMoveClose").onclick=closeOverviewMove;
+$("overviewMoveTarget").addEventListener("keydown",event=>{if(event.key==="Enter"&&!event.isComposing){event.preventDefault();void submitOverviewMove()}});
+$("overviewVaultNoticeBtn").onclick=()=>{$("overviewVaultNoticeDialog").classList.add("on")};
 $("archiveUnarchive").onclick=$("overviewUnarchive").onclick=()=>archiveReview(RID,false);
 $("overviewScope").onchange=()=>{overviewData=null;overviewSelected=null;renderOverview();loadOverview()};
 $("overviewList").onclick=event=>{const prune=event.target.closest("[data-overview-prune]");if(prune){void pruneOverview(prune.dataset.overviewPrune);return}const row=event.target.closest("[data-review-id]");if(row){overviewSelected=row.dataset.reviewId;renderOverview();const selected=$("overviewList").querySelector('[aria-pressed="true"]');if(selected)selected.focus({preventScroll:true})}};
 addEventListener("hashchange",overviewRoute);
-setInterval(()=>{if(overviewShown()&&!document.hidden&&!overviewLoading)loadOverview()},4000);
+setInterval(()=>{if(overviewShown()&&!document.hidden&&!overviewLoading&&!overviewMove?.busy)loadOverview()},4000);
 
-document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!FILE){pollSavePage();poll()}});
+document.addEventListener("visibilitychange",()=>{
+  if(document.hidden||FILE)return;
+  if(!OVERVIEW_HOME){pollSavePage();poll()}
+  if(overviewShown()&&!overviewLoading&&!overviewMove?.busy)loadOverview();
+});
+
+function hasCurrentComposerDraft(){
+  const area=$("ntext"),sk=$("nskills"),et=$("etext"),hm=$("handMsg");
+  return Boolean(
+    (area&&area.value.trim())||quote||pendingPin||pendingRegion||styleOn
+    ||(sk&&sk.value.trim())||pptxSel.length||pptxPageOn||videoDraft
+    ||editingId!==null||(et&&et.value.trim())
+    ||($("hand")&&$("hand").classList.contains("on")&&hm&&hm.value.trim())
+    ||($("repbox").classList.contains("on")&&$("repText").value!==(sel?.text||""))
+    ||[["analysisStartDialog","analysisStartText"],["analysisDraftDialog","analysisDraftText"],["imp","impText"]]
+      .some(([box,input])=>$(box).classList.contains("on")&&$(input).value.trim())
+    ||[...analysisAnswerDrafts.values()].some(draft=>draft.unsaved)
+    ||[videoReplyBuf,videoReturnBuf].some(buf=>Object.values(buf).some(draft=>draft.text.trim()))
+  );
+}
+function hasPrivateUnsaved(){
+  if(!PRIVATE||FILE)return false;
+  return Boolean(
+    pend.get().length||failed.get().length||flushing
+    ||Object.keys(drafts).some(page=>page!==String(P[i]?.n))||Object.keys(editBuf).length
+    ||hasCurrentComposerDraft()
+  );
+}
+function renderPrivateFileBlocked(){
+  uiLocale=resolveUi(activeChoice());
+  document.documentElement.lang=uiLocale;
+  document.title=tMsg("viewer.private.title");
+  const box=document.createElement("main");
+  box.className="private-file-block";
+  box.setAttribute("role","alert");
+  const card=document.createElement("section");
+  card.className="private-file-card";
+  const heading=document.createElement("h1");
+  heading.textContent=tMsg("viewer.private.fileBlockedTitle");
+  const hint=document.createElement("p");
+  hint.textContent=tMsg("viewer.private.fileBlockedHint");
+  card.append(heading,hint);
+  box.append(card);
+  document.body.replaceChildren(box);
+}
+if(PRIVATE&&!FILE){
+  addEventListener("beforeunload",e=>{
+    if(hasPrivateUnsaved()){e.preventDefault();e.returnValue=""}
+  });
+}
 
 (async function init(){
+  if(PRIVATE&&FILE){renderPrivateFileBlocked();return}
   applyLocale();
   if(OVERVIEW_HOME){
     // 总览首页：只有总览视图。没有对照页，就没有批注轮询、保存通道与「返回当前审阅」；列表自动刷新沿用 overviewRoute 里的定时器。

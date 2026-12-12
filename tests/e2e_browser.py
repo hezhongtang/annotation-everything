@@ -2086,6 +2086,677 @@ def overview_home_checks(browser, tmp: Path):
         desktop.close()
 
 
+class VaultSandbox:
+    """保险箱场景共用：独立 AE_HOME + fake 加密卷，负责建审阅、起服务和收尾上锁。"""
+
+    PASSWORD = "synthetic-e2e-vault-passphrase"
+
+    def __init__(self, tmp: Path, name: str):
+        self.home = tmp / (name + "-home")
+        self.home.mkdir()
+        self.mount = self.home / "mount.noindex"
+        self.procs: list[subprocess.Popen] = []
+        self.env = {
+            **os.environ,
+            "AE_HOME": str(self.home),
+            "AE_VAULT_BACKEND": "fake",
+            "AE_VAULT_FAKE_BUSY": "0",
+            "AE_VAULT_UNLOCK_BACKOFF_BASE": "0.1",
+        }
+        self.op(f"import vault; box = vault.Vault(); box.create({self.PASSWORD!r})")
+        self.unlock()
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess:
+        done = subprocess.run([sys.executable, *args], env=self.env, capture_output=True, text=True, timeout=30)
+        if done.returncode:
+            raise RuntimeError(f"保险箱场景命令失败（{args[0]}）：{done.stdout}{done.stderr}")
+        return done
+
+    def script(self, name: str, *args: str) -> subprocess.CompletedProcess:
+        return self._run(str(SCRIPTS / name), *args)
+
+    def op(self, code: str) -> None:
+        self._run("-c", f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); {code}")
+
+    def unlock(self) -> None:
+        self.op(f"import vault; vault.Vault().unlock({self.PASSWORD!r})")
+
+    def lock(self) -> None:
+        self.op("import vault, vault_reviews; vault_reviews.lock(vault.Vault())")
+
+    def build(self, directory: Path, name: str, locale: str = "zh-CN") -> str:
+        """用 fixtures/sample 建一份审阅（默认中文），返回审阅标识。"""
+        infix = "" if locale == "zh-CN" else ".en"
+        sample = ("--report", str(FIXTURE / f"report{infix}.html"), "--script", str(FIXTURE / f"script{infix}.md"))
+        self.script(
+            "build_viewer.py", *sample, "--out", str(directory), "--name", name, "--locale", locale, "--no-scan-skills"
+        )
+        return json.loads((directory / "review.json").read_text(encoding="utf-8"))["reviewId"]
+
+    def _serve(self, status_file: Path, *args: str) -> int:
+        """起真实 serve.py，按它自己写下的运行状态取端口（隐私审阅的端口由保险箱端口段分配）。"""
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPTS / "serve.py"), *args, "--no-open"],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        CLEANUP.add(proc)
+        self.procs.append(proc)
+        end = time.monotonic() + 15
+        while time.monotonic() < end and proc.poll() is None:
+            try:
+                info = json.loads(status_file.read_text(encoding="utf-8"))
+                if info.get("pid") == proc.pid:
+                    return info["port"]
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        _, err = stop(proc)
+        raise RuntimeError("保险箱场景的服务没有就绪：" + (err or ""))
+
+    def serve_home(self) -> int:
+        return self._serve(self.home / ".overview-home-status.json", "overview", "--port", str(free_port()))
+
+    def serve_review(self, directory: Path) -> int:
+        return self._serve(directory / ".annotation-server.json", str(directory))
+
+    def close(self) -> None:
+        while self.procs:
+            stop(self.procs.pop())
+        try:
+            self.lock()
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            print(f"保险箱场景收尾上锁失败：{error}", flush=True)
+
+
+def capture_vault(browser, tmp: Path, output: Path) -> None:
+    """README 配图：已解锁的保险箱与带「隐私」标记的合成审阅，中英各一张。"""
+    output.mkdir(parents=True, exist_ok=True)
+    box = VaultSandbox(tmp, "vault-capture")
+    ordinary, private = tmp / "vault-capture-ws" / "weekly", box.mount / "q3-review"
+    ordinary.parent.mkdir()
+    ctx = browser.new_context(viewport={"width": 1440, "height": 940})
+    try:
+        page = ctx.new_page()
+        for suffix, locale, ordinary_name, private_name in (
+            ("zh", "zh-CN", "示例咖啡 · 门店周报", "示例咖啡 · 三季度经营回顾"),
+            ("en", "en", "Sample Coffee · Store weekly", "Sample Coffee · Q3 review"),
+        ):
+            box.build(ordinary, ordinary_name, locale)
+            rid = box.build(private, private_name, locale)
+            if suffix == "zh":
+                page.goto(f"http://127.0.0.1:{box.serve_home()}/")
+            page.select_option("#localePick", locale)
+            page.click("#overviewRefresh")
+            page.locator(f'[data-review-id="{rid}"]', has_text=private_name).click()
+            page.get_by_role("heading", name=private_name).wait_for()
+            capture_screenshot(page, output / f"vault.{suffix}.png")
+    finally:
+        try:
+            ctx.close()
+        finally:
+            box.close()
+
+
+def vault_overview_checks(browser, tmp: Path):
+    """总览保险箱（issue #236）：独立临时 AE_HOME + fake 加密卷，验证总览首页上锁/解锁、
+    常驻告知与完整说明弹窗、隐私徽章与保险箱工作区筛选、归档、未能上锁逐份原因与对照页边界。"""
+    if os.name != "posix":
+        ok(True, "非 POSIX 平台跳过 fake 保险箱浏览器场景")
+        return
+
+    artifacts = os.environ.get("AE_VAULT_ARTIFACTS")
+    if artifacts:
+        capture_vault(browser, tmp, Path(artifacts))
+
+    workspace = tmp / "vault-overview-ws"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True, capture_output=True)
+    ordinary_name = "普通样例审阅"
+    private_name = "隐私样例审阅"
+    box = VaultSandbox(tmp, "vault-overview")
+    password = box.PASSWORD
+    ordinary_dir = workspace / "ordinary-review"
+    private_dir = box.mount / "private-review"
+    ordinary_rid = box.build(ordinary_dir, ordinary_name)
+    private_rid = box.build(private_dir, private_name)
+    identity = ("--harness", "synthetic", "--session", "e2e-vault-s1")
+    box.script("wakeup.py", "bind", private_rid, "--adapter", "wait", *identity)
+    box.lock()
+
+    ctx = browser.new_context(viewport={"width": 1440, "height": 1000})
+    try:
+        home_port = box.serve_home()
+        page = ctx.new_page()
+        page.goto(f"http://127.0.0.1:{home_port}/")
+        ready = wait_dom(
+            page,
+            "() => document.getElementById('overviewVaultStatus')?.dataset.state === 'locked'",
+            10,
+            condition="总览首页显示保险箱已上锁状态",
+        )
+        ok(ready, "上锁时总览首页显示「保险箱 · 已上锁」面板")
+        if not ready:
+            return
+        locked_text = page.inner_text("#overviewVault")
+        list_text = page.inner_text("#overviewList")
+        ok(
+            "保险箱 · 已上锁" in locked_text
+            and private_name not in locked_text
+            and private_name not in list_text
+            and private_rid not in list_text
+            and ordinary_name in list_text,
+            "上锁时仅显示状态项且不含隐私审阅名称、标识或数量",
+        )
+        # 常驻告知与完整说明弹窗
+        ok(page.is_visible("#overviewVaultNotice"), "保险箱面板常驻简短告知提示")
+        page.click("#overviewVaultNoticeBtn")
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewVaultNoticeDialog')?.classList.contains('on')",
+                5,
+                condition="完整说明弹窗打开",
+            ),
+            "点击入口可打开保险箱完整说明弹窗",
+        )
+        notice_text = page.inner_text("#overviewVaultNoticeDialog")
+        ok(
+            all(
+                k in notice_text
+                for k in ("模型服务商", "会话记录", "外部程序", "忘记口令", "macOS", "保险箱与隐私审阅说明")
+            ),
+            "完整说明弹窗覆盖保护范围、不保护范围、忘记口令与平台支持",
+        )
+        doc = page.evaluate(
+            "() => { const a = document.getElementById('overviewVaultNoticeDoc'); return [a.href, a.target, a.rel] }"
+        )
+        ok(
+            doc[0].endswith("/docs/vault-privacy.zh-CN.md")
+            and (ROOT / "docs" / doc[0].rsplit("/", 1)[1]).is_file()
+            and doc[1:] == ["_blank", "noopener noreferrer"],
+            "完整说明链接指向仓库里存在的中文文档，并在新标签页打开",
+        )
+        page.keyboard.press("Escape")
+        ok(
+            wait_dom(
+                page,
+                "() => !document.getElementById('overviewVaultNoticeDialog')?.classList.contains('on')",
+                5,
+                condition="Esc 关闭完整说明弹窗",
+            ),
+            "按 Escape 可关闭完整说明弹窗",
+        )
+
+        # 错误口令提示「口令不正确」并清空输入框
+        page.fill("#overviewVaultPassword", "wrong-e2e-pass")
+        page.click("#overviewVaultUnlock")
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewVaultError')?.textContent.includes('口令不正确')",
+                8,
+                condition="错误口令提示口令不正确",
+            )
+            and page.input_value("#overviewVaultPassword") == "",
+            "输入错误口令后提示「口令不正确」并清空口令框",
+        )
+        ok(
+            wait_dom(
+                page,
+                "() => !document.getElementById('overviewVaultUnlock')?.disabled",
+                8,
+                condition="退避冷却结束恢复解锁按钮",
+            ),
+            "退避冷却结束后解锁按钮恢复可用",
+        )
+
+        # 正确口令解锁：隐私审阅混排显示，带「隐私」徽章，工作区为「保险箱」，支持工作区筛选
+        page.fill("#overviewVaultPassword", password)
+        page.press("#overviewVaultPassword", "Enter")
+        unlocked = wait_dom(
+            page,
+            'rid => document.getElementById("overviewVaultStatus")?.dataset.state === "unlocked"'
+            ' && document.querySelector(`[data-review-id="${rid}"]`) != null',
+            10,
+            arg=private_rid,
+            condition="解锁后隐私审阅混排进入总览列表",
+        )
+        ok(unlocked, "输入正确口令解锁后，隐私审阅混排进入总览列表")
+        priv_row = page.locator(f'[data-review-id="{private_rid}"]')
+        ok("隐私" in priv_row.inner_text(), "隐私审阅列表行带「隐私」徽章")
+        priv_row.click()
+        detail_text = page.inner_text("#overviewDetail")
+        ok(
+            "隐私" in detail_text and "保险箱" in detail_text and workspace.name not in detail_text,
+            "隐私审阅详情显示隐私标记与「保险箱」工作区，不关联外部 git 仓库",
+        )
+        ok(page.is_visible("#overviewWorkspaceFilter"), "解锁后可按工作区筛选")
+        page.select_option("#overviewWorkspaceFilter", "vault")
+        ok(
+            page.locator(f'[data-review-id="{private_rid}"]').count() == 1
+            and page.locator(f'[data-review-id="{ordinary_rid}"]').count() == 0,
+            "按「保险箱」工作区筛选只保留隐私审阅",
+        )
+        page.select_option("#overviewWorkspaceFilter", "")
+        ok(
+            page.locator(f'[data-review-id="{private_rid}"]').count() == 1
+            and page.locator(f'[data-review-id="{ordinary_rid}"]').count() == 1,
+            "切回「全部工作区」恢复显示普通与隐私审阅",
+        )
+
+        # 归档与取消归档隐私审阅
+        page.click("#overviewArchive")
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewHiddenArchived') != null",
+                8,
+                condition="归档隐私审阅后折叠进入已归档分组",
+            ),
+            "总览首页可归档隐私审阅",
+        )
+        page.click("#overviewExpandArchived")
+        page.click(f'[data-review-id="{private_rid}"]')
+        page.click("#overviewArchive")
+        ok(
+            wait_dom(
+                page,
+                'rid => document.querySelector(`[data-overview-group="stopped"] [data-review-id="${rid}"]`) != null',
+                8,
+                arg=private_rid,
+                condition="取消归档后隐私审阅回到已停分组",
+            ),
+            "总览首页可取消归档隐私审阅",
+        )
+
+        # 切换英文核对保险箱与隐私审阅系统文案
+        page.select_option("#localePick", "en")
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewVaultStatus')?.textContent === 'Vault · Unlocked'"
+                " && document.getElementById('overviewVaultLock')?.textContent === 'Lock'"
+                " && document.getElementById('overviewDetail')?.textContent.includes('Private')"
+                " && document.getElementById('overviewDetail')?.textContent.includes('Vault')",
+                8,
+                condition="英文界面下保险箱与隐私审阅标签同步切换",
+            ),
+            "中英切换同步翻译保险箱面板、隐私徽章与工作区标签",
+        )
+        page.select_option("#localePick", "zh-CN")
+
+        # 混合批量停止时只有普通审阅能留在标签页的重试记录里。
+        box.serve_review(ordinary_dir)
+        box.serve_review(private_dir)
+        page.click("#overviewRefresh")
+        ok(
+            wait_dom(
+                page,
+                "() => document.querySelectorAll('[data-overview-group=running] [data-review-id]').length === 2",
+                10,
+                condition="普通和隐私审阅均运行中",
+            ),
+            "首页可同时停止两种审阅",
+        )
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.click("#overviewStopAll")
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewBatchStatus').dataset.state === 'stopped'",
+                20,
+                condition="混合批量停止完成",
+            )
+            and private_name in page.inner_text("#overviewBatchTargets")
+            and wait_until(
+                lambda: all(p.poll() is not None for p in box.procs[-2:]), page, 8, condition="两份服务退出"
+            ),
+            "解锁时可查看混合批次内的隐私审阅停止结果",
+        )
+        stored_batch = page.evaluate("() => JSON.stringify([localStorage, sessionStorage])")
+        ok(
+            ordinary_name in stored_batch and private_name not in stored_batch and private_rid not in stored_batch,
+            "混合批次的浏览器存储里只有普通审阅",
+        )
+
+        # 制造未完成批次，验证总览首页上锁失败时逐份展示原因，交回后正常上锁
+        priv_port = box.serve_review(private_dir)
+        health = ctx.request.get(f"http://127.0.0.1:{priv_port}/api/health").json()
+        binding_id = health["receiver"]["bindingId"]
+        priv_headers = {
+            "Origin": f"http://127.0.0.1:{priv_port}",
+            "Content-Type": "application/json",
+            "X-AE-Review": private_rid,
+        }
+        ctx.request.post(
+            f"http://127.0.0.1:{priv_port}/api/notes",
+            data={"page": 1, "text": "合成隐私批注"},
+            headers=priv_headers,
+        )
+        ctx.request.post(
+            f"http://127.0.0.1:{priv_port}/api/handoff",
+            data={"message": "提交占位", "receiverBindingId": binding_id},
+            headers=priv_headers,
+        )
+        box.script("notes.py", "claim", private_rid, "--harness", "synthetic", "--session", "e2e-vault-s1")
+
+        page.click("#overviewVaultLock")
+        lock_failed = wait_dom(
+            page,
+            "() => document.getElementById('overviewVaultError')?.textContent.includes('未能上锁')"
+            " && document.querySelectorAll('#overviewVaultLockFailures li').length === 1",
+            20,
+            condition="未能上锁时逐份显示失败隐私审阅与原因",
+        )
+        fail_text = page.inner_text("#overviewVaultLockFailures")
+        ok(
+            lock_failed
+            and private_name in fail_text
+            and page.get_attribute("#overviewVaultStatus", "data-state") == "unlocked",
+            "未能上锁时页面逐份展示审阅名与失败原因且保持解锁",
+        )
+
+        # 交回批次后再次从总览首页上锁，隐私审阅消失且恢复已上锁状态
+        box.script(
+            "notes.py",
+            "done",
+            private_rid,
+            "--seq",
+            "1",
+            "--summary",
+            "已处理",
+            "--harness",
+            "synthetic",
+            "--session",
+            "e2e-vault-s1",
+        )
+        page.click("#overviewVaultLock")
+        relocked = wait_dom(
+            page,
+            'rid => document.getElementById("overviewVaultStatus")?.dataset.state === "locked"'
+            ' && document.querySelector(`[data-review-id="${rid}"]`) == null',
+            20,
+            arg=private_rid,
+            condition="交回后首页上锁成功并隐藏隐私审阅",
+        )
+        ok(relocked and not page.is_visible("#overviewVaultLockFailures"), "首页上锁成功后恢复已上锁状态且隐藏隐私审阅")
+        ok(
+            private_name not in page.inner_text("body")
+            and not page.locator(f'[data-batch-review="{private_rid}"]').count()
+            and ordinary_name in page.inner_text("#overviewBatchTargets"),
+            "上锁后批量停止结果只保留普通审阅",
+        )
+        page.reload()
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewVaultStatus')?.dataset.state === 'locked'",
+                10,
+                condition="重载后仍显示已上锁",
+            )
+            and private_name not in page.inner_text("body")
+            and ordinary_name in page.inner_text("#overviewBatchTargets"),
+            "重载页面不会从批量停止记录恢复隐私审阅",
+        )
+        page.close()
+
+        # 对照页总览视图边界：展示上锁状态和引导提示，但不提供越权的解锁或上锁控件
+        ord_port = box.serve_review(ordinary_dir)
+        review_page = ctx.new_page()
+        review_page.goto(f"http://127.0.0.1:{ord_port}/#overview")
+        ok(
+            wait_dom(
+                review_page,
+                "() => document.getElementById('overviewVaultStatus')?.dataset.state === 'locked'",
+                10,
+                condition="对照页总览视图显示保险箱已上锁状态",
+            )
+            and not review_page.is_visible("#overviewVaultUnlockForm")
+            and not review_page.is_visible("#overviewVaultLock")
+            and review_page.is_visible("#overviewVaultHint"),
+            "对照页总览视图只展示状态与引导提示，不提供越权解锁/上锁控件",
+        )
+        review_page.close()
+    finally:
+        box.close()
+        ctx.close()
+
+
+def vault_move_checks(browser, tmp: Path):
+    """总览首页移进、移出保险箱（issue #238）：移进后的提示，移出的目标核对、两次确认与取消。"""
+    if os.name != "posix":
+        ok(True, "非 POSIX 平台跳过 fake 保险箱浏览器场景")
+        return
+
+    box = VaultSandbox(tmp, "vault-move")
+    name = "搬家样例审阅"
+    outside = tmp / "vault-move-ws" / "moving-review"
+    outside.parent.mkdir()
+    rid = box.build(outside, name)
+    target = outside.parent / "handed-over"
+    ctx = browser.new_context(viewport={"width": 1440, "height": 1000})
+    row = f'[data-review-id="{rid}"]'
+    dialog_on = "() => document.getElementById('overviewMoveDialog').classList.contains('on')"
+    private_is = (
+        '([rid, wanted]) => Boolean(document.querySelector(`[data-review-id="${rid}"] .overview-private`)) === wanted'
+    )
+    try:
+        # 先经服务打开过一次，才有旧地址可提醒
+        box.serve_review(outside)
+        box.script("serve.py", "stop", rid)
+        page = ctx.new_page()
+        page.goto(f"http://127.0.0.1:{box.serve_home()}/")
+        page.wait_for_selector(row)
+        page.click(row)
+        ok(page.inner_text("#overviewMove") == "移进保险箱", "普通审阅的详情提供「移进保险箱」")
+        page.click("#overviewMove")
+        ok(page.is_hidden("#overviewMoveTargetRow"), "移进只需确认，不要求目标目录")
+        page.keyboard.press("Escape")
+        ok(not page.evaluate(dialog_on) and outside.is_dir(), "按 Escape 取消移进，审阅原样保留")
+        page.click("#overviewMove")
+        page.click("#overviewMoveGo")
+        ok(
+            wait_dom(page, private_is, 15, arg=[rid, True], condition="移进后列表行带「隐私」徽章"),
+            "移进后审阅显示为隐私审阅",
+        )
+        result = page.inner_text("#overviewMoveResult")
+        ok(
+            str(FIXTURE / "report.html") in result and "http://127.0.0.1:" in result and "站点数据" in result,
+            "移进后列出可删除的卷外原件，并提醒清除旧地址的站点数据",
+        )
+        ok(not outside.exists() and (FIXTURE / "report.html").is_file(), "卷外审阅目录已删除，材料原件保留")
+        page.click("#overviewMoveClose")
+
+        page.click(row)
+        ok(page.inner_text("#overviewMove") == "移出保险箱", "隐私审阅的详情提供「移出保险箱」")
+        page.click("#overviewMove")
+        page.fill("#overviewMoveTarget", "relative/path")
+        page.press("#overviewMoveTarget", "Enter")
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewMoveError').textContent.includes('目标目录')",
+                8,
+                condition="相对路径被拒绝并说明目标目录要求",
+            ),
+            "目标目录不合要求时就地说明原因",
+        )
+        second = "() => document.getElementById('overviewMoveGo').dataset.danger === 'true'"
+        page.fill("#overviewMoveTarget", str(target))
+        page.click("#overviewMoveGo")
+        ok(
+            wait_dom(page, second, 8, condition="第一次确认后进入第二次确认")
+            and str(target) in page.inner_text("#overviewMoveText")
+            and "明文" in page.inner_text("#overviewMoveText")
+            and not target.exists(),
+            "第一次确认只核对目标，第二次确认前不写出任何内容",
+        )
+        page.click("#overviewMoveClose")
+        ok(not page.evaluate(dialog_on) and not target.exists(), "第二次确认时可以取消")
+        page.click("#overviewMove")
+        page.fill("#overviewMoveTarget", str(target))
+        page.click("#overviewMoveGo")
+        wait_dom(page, second, 8, condition="上锁前停在第二次确认")
+        box.lock()
+        hidden = """name => !document.getElementById('overviewMoveDialog').classList.contains('on')
+            && !document.getElementById('overview').textContent.includes(name)
+            && !document.getElementById('overviewMoveDialog').textContent.includes(name)"""
+        ok(
+            wait_dom(page, hidden, 12, arg=name, condition="保险箱上锁后对话框关闭并清空"),
+            "保险箱从别处上锁后，移动对话框关闭，页面不再显示隐私审阅名",
+        )
+        box.unlock()
+        page.wait_for_selector(row)
+        page.click(row)
+        page.click("#overviewMove")
+        page.fill("#overviewMoveTarget", str(target))
+        page.click("#overviewMoveGo")
+        wait_dom(page, second, 8, condition="重新进入第二次确认")
+        page.click("#overviewMoveGo")
+        ok(
+            wait_dom(page, private_is, 15, arg=[rid, False], condition="移出后列表行不再带「隐私」徽章")
+            and (target / "review.json").is_file(),
+            "两次确认后审阅移到目标目录，恢复为普通审阅",
+        )
+        page.click("#overviewMoveClose")
+        page.select_option("#localePick", "en")
+        page.click(row)
+        ok(page.inner_text("#overviewMove") == "Move into vault", "英文界面下移动入口同步切换")
+    finally:
+        try:
+            ctx.close()
+        finally:
+            box.close()
+
+
+def vault_private_review_checks(browser, tmp: Path):
+    """隐私审阅对照页（issue #235）：不留浏览器存储、固定标题、关页提醒、断线只在内存暂存、file:// 只给提示。"""
+    if os.name != "posix":
+        ok(True, "非 POSIX 平台跳过 fake 保险箱浏览器场景")
+        return
+
+    private_name = "隐私样例审阅"
+    stored = "() => [...Object.keys(localStorage), ...Object.keys(sessionStorage)]"
+    box = VaultSandbox(tmp, "vault-private")
+    private_dir = box.mount / "private-review"
+    ordinary_dir = tmp / "vault-private-ordinary"
+    box.build(private_dir, private_name)
+    ordinary_rid = box.build(ordinary_dir, "普通样例审阅")
+    ctx = browser.new_context(viewport={"width": 1440, "height": 1000})
+    try:
+        port = box.serve_review(private_dir)
+        url = f"http://127.0.0.1:{port}/"
+        page = ctx.new_page()
+        dialogs: list[str] = []
+        page.on("dialog", lambda dialog: (dialogs.append(dialog.type), dialog.dismiss()))
+        response = page.goto(url)
+        ok(wait_mode(page, "server", condition="隐私审阅连上本机服务"), "隐私审阅经本机服务正常打开")
+        api = ctx.request.get(url + "api/notes")
+        ok(
+            response.headers.get("cache-control") == api.headers.get("cache-control") == "no-store",
+            "隐私审阅的页面与接口响应都带 no-store",
+        )
+        ok(
+            page.title() == "隐私审阅" and private_name in page.inner_text("#reviewTitle"),
+            "标签页标题固定为「隐私审阅」，审阅名只显示在页面内",
+        )
+        page.select_option("#localePick", "en")
+        ok(page.title() == "Private review", "切到英文后标签页标题仍不含审阅名")
+        page.select_option("#localePick", "zh-CN")
+
+        go_page(page, 3)
+        add_note(page, "隐私审阅的合成批注")
+        ok(
+            wait_until(lambda: len(disk_notes(private_dir)) == 1, page, 8, condition="批注写入保险箱内的审阅目录"),
+            "批注照常写入保险箱内的审阅目录",
+        )
+        ok(page.evaluate(stored) == [], "翻页、切换语言和写批注后，浏览器存储里没有任何内容")
+
+        # 没写完的草稿：关页提醒；清空后不再拦
+        page.click("#ntext")
+        page.fill("#ntext", "没写完的隐私草稿")
+        page.close(run_before_unload=True)
+        ok(
+            wait_until(lambda: dialogs == ["beforeunload"], page, 5, condition="草稿未提交时关页出现提醒")
+            and not page.is_closed()
+            and page.evaluate(stored) == [],
+            "有未写完的草稿时关页前提醒，草稿不进浏览器存储",
+        )
+        page.fill("#ntext", "")
+
+        ok(
+            wait_dom(page, "() => !hasPrivateUnsaved()", 5, condition="清空批注草稿后不再提醒"),
+            "清空当前草稿后不再拦截关页",
+        )
+        page.click("#pageAnalysisStart")
+        page.fill("#analysisStartText", "合成分析草稿")
+        page.close(run_before_unload=True)
+        ok(
+            wait_until(lambda: len(dialogs) == 2, page, 5, condition="分析草稿未提交时关页出现提醒")
+            and not page.is_closed()
+            and page.evaluate(stored) == [],
+            "新建分析时的草稿只放在内存，关页前提醒",
+        )
+        page.click("#analysisStartDialog [data-close]")
+        ok(page.evaluate("() => !hasPrivateUnsaved()"), "取消分析后不再提示未提交的分析草稿")
+
+        # 服务断线：批注只在内存排队，关页提醒；服务恢复后自动补传
+        stop(box.procs.pop())
+        add_note(page, "断线时写的合成批注")
+        ok(
+            wait_dom(page, "() => pend.get().length === 1", 10, condition="断线批注进入内存队列")
+            and page.evaluate(stored) == [],
+            "断线批注只在内存排队，不进浏览器存储",
+        )
+        page.close(run_before_unload=True)
+        ok(
+            wait_until(lambda: len(dialogs) == 3, page, 5, condition="有未送达批注时关页出现提醒"),
+            "有未送达的批注时关页前提醒",
+        )
+        ok(box.serve_review(private_dir) == port, "重新启动后沿用原来的专属端口")
+        ok(
+            wait_until(lambda: len(disk_notes(private_dir)) == 2, page, 20, condition="服务恢复后补传断线批注")
+            and wait_dom(page, "() => pend.get().length === 0", 10, condition="补传后内存队列清空"),
+            "服务恢复后自动补传断线时的批注",
+        )
+        page.close(run_before_unload=True)
+        closed = time.monotonic() + 5
+        while not page.is_closed() and time.monotonic() < closed:
+            ctx.request.get(url + "api/health")  # 让 playwright 处理关页事件
+        ok(page.is_closed() and len(dialogs) == 3, "没有草稿和未送达批注时直接关页，不提醒")
+
+        # file:// 直接打开：只有提示，不展示内容
+        blocked = ctx.new_page()
+        blocked.goto((private_dir / "index.html").as_uri())
+        text = blocked.inner_text("body")
+        ok(
+            "请通过本机服务打开" in text
+            and private_name not in text
+            and blocked.locator("#slide, #nlist").count() == 0
+            and blocked.title() == "隐私审阅"
+            and blocked.evaluate(stored) == [],
+            "file:// 打开隐私审阅只显示提示，不展示内容，也不写存储",
+        )
+        blocked.close()
+
+        # 普通审阅不受影响：标题照旧，仍按审阅保存阅读位置
+        ordinary = ctx.new_page()
+        ordinary.goto(f"http://127.0.0.1:{box.serve_review(ordinary_dir)}/")
+        wait_mode(ordinary, "server", condition="普通审阅连上本机服务")
+        go_page(ordinary, 3)
+        ok(
+            ordinary.title() != "隐私审阅" and f"ae.{ordinary_rid}.page" in ordinary.evaluate(stored),
+            "普通审阅的标题和浏览器存储行为不变",
+        )
+        ordinary.close()
+    finally:
+        ctx.close()
+        box.close()
+
+
 def skill_search_checks(browser, tmp: Path):
     """通过真实浏览器验证技能输入；目录内容均为合成数据。"""
     d = tmp / "skill_search"
@@ -11111,6 +11782,9 @@ SCENARIO_RUNNERS = {
     "server-mode": server_mode_checks,
     "poll-repaint": poll_repaint_checks,
     "overview-home": overview_home_checks,
+    "vault-overview": vault_overview_checks,
+    "vault-private-review": vault_private_review_checks,
+    "vault-move": vault_move_checks,
 }
 
 SCENARIO_STATUS_LABELS = {

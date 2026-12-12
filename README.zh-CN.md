@@ -82,6 +82,18 @@ JSON 与 Markdown 导出都不包含分析问答、事件和问题树，JSON 不
 
 </details>
 
+### 隐私审阅：把敏感审阅锁进保险箱
+
+<p align="center"><img src="docs/assets/vault.zh.png" alt="总览首页显示已解锁的保险箱，一份合成的隐私审阅带「隐私」标记，详情里可移出保险箱" width="92%"></p>
+
+- **一处存放，整体上锁**。保险箱是 macOS 上的 AES-256 加密卷。上锁后，隐私审阅的材料、批注、审阅名和路径只以密文保存，审阅总览只显示「保险箱 · 已上锁」，不显示份数。
+- **解锁后照常审阅**。审阅人在总览首页或终端输入口令，口令不经过 Agent。HTML、DOCX、PPTX 和本地 MP4 审阅可以照常批注、交给 Agent 改稿和做分析，改稿只改保险箱内的原件。
+- **自动上锁**。没有批注写入、也没有 Agent 工作的状态持续 30 分钟后自动上锁，时长可调。上锁前先停止运行中的隐私审阅，未能完全停止时逐份说明原因。
+- **移进与移出**。已停止的普通审阅可以移进保险箱，隐私审阅确认两次后可以移出。审阅标识、批注、批次和分析记录保持不变，移动失败时恢复原状。
+- **明确的限制**。隐私审阅不支持 Word 原生审阅，也不支持关联源工程和引擎渲染。首版只支持 macOS。
+
+解锁期间，接收会话可以读取明文，内容会发往模型服务商。忘记口令后，保险箱中的内容无法恢复。创建前请阅读[保险箱与隐私审阅说明](docs/vault-privacy.zh-CN.md)。
+
 ## 快速开始
 
 **1. 用合成样例试用**
@@ -140,6 +152,9 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 | 命令 | 作用 |
 |---|---|
 | `ae.py install` / `upgrade` / `doctor` / `repair` / `uninstall` | 仓库根目录的管理命令：安装技能副本到 `~/.claude/skills/`（`--target <目录>` 装到其他技能目录的根；`--link codex,agents,zcode` 或 `名称=路径` 为其他 Agent 建指向副本的软链接）；`upgrade` 先检查并拒绝/停止运行中的服务后从仓库可靠手动升级（Windows 首期专用升级入口）；`doctor` 体检安装状态、运行状态、可选工具、开发环境（`--json` 输出结构化结果，含语言无关的 `status` / `category_id` 判定字段）；`repair` 先列计划，安全项自动修，`--forget-stale`/`--stop-orphans`/`--replace-with-links` 显式执行破坏性操作，`--dry-run` 只看计划；`uninstall` 删除技能副本和指向它的链接，默认保留审阅台账（`--purge` 一并删除，审阅目录任何情况下都不动；有 `serve.py` 在运行时拒绝，`--stop-servers` 先停止）。各子命令都接受 `--target <目录>` 定位自定义位置的副本；都可加 `--locale auto\|zh-CN\|en` 或设 `AE_LOCALE` 选界面语言 |
+| `ae.py vault create` / `unlock` / `lock` / `status [--json]` / `passwd` / `destroy` | 创建、解锁、上锁、查看、改口令和永久删除 macOS 保险箱。改口令或删除前先上锁。口令由审阅人在可交互终端输入 |
+| `ae.py vault config [--idle-timeout 分钟] [--json]` | 查看或设置保险箱的闲置自动上锁时长，默认 30 分钟 |
+| `ae.py vault move-in <审阅>` / `move-out <审阅> --to <目录>` | 把已停止的审阅移进或移出保险箱。移出须由审阅人在可交互终端确认两次，目标须为新目录或空目录 |
 | `update.py auto` / `check` / `now` | 在 macOS/Linux 技能副本中检查正式版本并自动更新 / 只检查 / 立即检查并安装（Windows 首期跳过自动原地更新并引导改用 `ae.py upgrade`）；`auto` 由技能入口触发，最多每天一次 |
 | `verify.py plan` / `run` / `report` | 仓库根目录的统一验证入口：`plan` 解释将执行哪些组与命令，不启动测试（`plan --phase development` 还给出当前改动选测建议与回退原因）；`run` 执行并把结构化记录和原始日志写进 `.verify/`（已忽略），默认影子模式记录选测建议与完整检查的对照，并把当前仍有效的通过证据跨阶段引用给后续阶段（`--no-reuse` 强制全部重跑）；`report` 只读记录并展示证据链。组有 `unit`（完整单元）、`unit-related`（显式指定的相关单元，自动附带 `tests/test_i18n_catalog_contract.py` 的全局词典一致性契约）、`browser`（完整浏览器）、`serve-check`（服务安全自检）、`lint`（锁定 `ruff==0.17.5` 的全仓只读静态与格式检查；复现命令 `python3 verify.py _lint-runner` 依次执行 `ruff check .` 和 `ruff format --check .`，任一项失败返回 `1`）、`all`（按 `unit` → `serve-check` → `browser` 顺序执行）。字段契约见 [docs/verify/record-contract.md](docs/verify/record-contract.md)，选测策略见 [docs/verify/selection-strategy.md](docs/verify/selection-strategy.md) |
 | `build_viewer.py --report … [--script …] --out 审阅目录` | 从 HTML、DOCX、PPTX、本地 MP4 或单引擎视频工程生成对照页，文档可附讲稿。`--rebuild 审阅目录` 按上次记录的参数重新生成；`--locale auto`、`zh-CN` 或 `en` 设定界面语言，省略时新审阅保持中文，重建沿用已保存的选择 |
@@ -327,7 +342,7 @@ Markdown 的第一行是格式标记（`<!-- annotation-everything export v1 lan
 
 ## 安装与维护
 
-管理命令是仓库根目录的 `ae.py`（只用 Python 标准库），四个子命令：`install` 安装、`doctor` 体检、`repair` 修复、`uninstall` 卸载。本工具是 Agent Skills 技能：任何采纳 Agent Skills 开放标准的 Agent 都能加载 `SKILL.md` 并按它工作。默认装进 Claude Code 的技能目录，其余 Agent 的技能目录用 `--target` 和 `--link` 覆盖（见下）。
+管理命令是仓库根目录的 `ae.py`（只用 Python 标准库），子命令包括：`install` 安装、`upgrade` 手动升级、`doctor` 体检、`repair` 修复、`uninstall` 卸载、`vault` 管理 macOS 保险箱。本工具是 Agent Skills 技能：任何采纳 Agent Skills 开放标准的 Agent 都能加载 `SKILL.md` 并按它工作。默认装进 Claude Code 的技能目录，其余 Agent 的技能目录用 `--target` 和 `--link` 覆盖（见下）。
 
 ### 安装命令与维护选项
 
@@ -387,7 +402,16 @@ Agent 自动执行修复前，遇到 `--purge`、`--forget-stale`、`--stop-orph
 | 只开放必要的内容 | 只提供 `index.html` 和 `/api/*` 接口，审阅目录里的其他文件无法通过服务访问 |
 | 不依赖第三方 Python 库 | 运行时只用 Python 标准库；字体核查会调用 `fc-list`（Windows 缺 `fc-list` 时回退读取 Windows 字体注册表）和 `pdffonts`，缺少工具时会给出安装提示 |
 | 网络访问范围 | 审阅服务通过本机回环接口协调同机审阅。更新检查访问安装来源的 Git 远端，不上传审阅数据或遥测。页面嵌入本地图片和字体，阻止加载报告引用的外部资源 |
-| 数据留在本地 | 批注和对照页都保存在审阅人指定的审阅目录；本机的审阅台账 `~/.annotation-everything/` 只记录审阅标识、目录路径和端口 |
+| 数据留在本地 | 批注和对照页都保存在审阅人指定的审阅目录；本机的审阅台账 `~/.annotation-everything/` 只记录审阅标识、目录路径和端口。隐私审阅只登记在保险箱内 |
+
+隐私审阅存放在保险箱里，保险箱使用 macOS 的 AES-256 加密卷：
+
+- **上锁时**：材料、批注、审阅名、标题和路径只以密文保存。审阅台账只记录保险箱预留的端口段。
+- **解锁时**：对照页不读写 localStorage 和 sessionStorage，响应不写入浏览器缓存，标签页标题固定为「隐私审阅」。保险箱不显示在 Finder 侧栏，Spotlight 索引已关闭。
+- **口令**：由审阅人在总览首页或终端输入，不写入日志、文件或钥匙串，也不经过 Agent。忘记口令后无法恢复。
+- **不在保护范围内**：发往模型服务商的内容、Agent 宿主的会话记录、解锁期间本机其他程序的读取、外部程序打开文件留下的痕迹、SSD 上的残留数据。
+
+检测到保险箱时，`ae.py uninstall --purge` 会拒绝清除审阅台账。完整的保护范围、限制和操作见[保险箱与隐私审阅说明](docs/vault-privacy.zh-CN.md)。
 
 PR review 的全量验证包含 `serve.py check`，逐项检查以上约束；实现阶段不单独提前运行服务安全自检。
 
@@ -536,12 +560,16 @@ skill/annotation-everything/       技能本体，安装时整体复制
 │   ├── analysis_store.py          分析存储：只追加事件、轮次推导与批注联动
 │   ├── export_format.py           批注交换格式：带标记的 Markdown 文法与 JSON 备份
 │   ├── ledger.py                  审阅台账：审阅标识、审阅目录和专属端口（含总览首页的保留端口）；服务状态文件与存活判断、复制目录判断
+│   ├── vault.py                   macOS 保险箱的加密卷后端、生命周期与路径检查
+│   ├── vault_reviews.py           隐私审阅的登记、查找、材料副本与上锁流程
+│   ├── vault_daemon.py            保险箱闲置计时与自动上锁的守护进程
+│   ├── vault_move.py              审阅移进、移出保险箱：复制校验、路径改写、转登记与回滚
 │   ├── match.py                   在报告与讲稿之间查找对应句子
 │   ├── skill_sources.py           发现本机的技能目录
 │   ├── fsutil.py                  原子写入、文件锁和 CSP 脚本哈希的公共小工具
 │   └── check_pptx_fonts.py        PPTX 与 PDF 字体核查
 └── evals/                         技能评测用例，含生成、核验与改稿（供 skill-creator 使用）
-ae.py                             统一管理命令：install 安装技能副本，upgrade 手动升级，doctor 体检，repair 修复，uninstall 卸载
+ae.py                             统一管理命令：install 安装技能副本，upgrade 手动升级，doctor 体检，repair 修复，uninstall 卸载，vault 管理 macOS 保险箱
 verify.py                         统一验证入口：plan 解释范围，run 执行并记录，report 只读记录
 verify_selection.py               阶段选测与影子对照策略：版本化映射、保守回退与遗漏对照
 verify_evidence.py                证据复用策略：同输入同环境且当前有效的通过记录跨阶段引用
