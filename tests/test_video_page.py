@@ -87,7 +87,7 @@ class VideoSourceDialogTests(unittest.TestCase):
         result = interaction_program(
             [("function sourceEntryLabel(", "// ---------- 导出 / 导入")],
             """
-            const VIDEO=true,mode='server',sr={getElementById:$},renderHandSource=()=>{};
+            const VIDEO=true,PRIVATE=false,mode='server',sr={getElementById:$},renderHandSource=()=>{};
             let srvNoVideoSource=false;
             for(const name of ['Confirm','Root','Engine','Entry','Frames','Duration','Fps','Width','Height']){
               const el=$('vsrc'+name);el.style={};el.value='';
@@ -344,7 +344,7 @@ class VideoPagePureTests(unittest.TestCase):
         result = interaction_program(
             [
                 (
-                    'document.addEventListener("keydown",e=>{\n  if(overviewShown())return;',
+                    'document.addEventListener("keydown",e=>{\n  if(overviewShown())',
                     "// ---------- Analysis view helpers ----------",
                 )
             ],

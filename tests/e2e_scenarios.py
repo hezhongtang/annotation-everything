@@ -326,6 +326,32 @@ SCENARIOS: list[Scenario] = [
         isolation="独立浏览器上下文与审阅目录；台账为入口的临时 AE_HOME（与同进程场景共享同一临时目录），"
         "首页与审阅服务（含代启动的）按运行状态文件核对后在场景结束全部回收，沿用 host-state 锁",
     ),
+    Scenario(
+        id="vault-overview",
+        title="总览保险箱：上锁态只显示状态无数量、常驻告知与完整说明弹窗、错误口令提示与冷却、"
+        "总览首页解锁后隐私审阅混排带隐私徽章且工作区为保险箱、按工作区筛选、归档/取消归档、"
+        "未能上锁时逐份展示失败原因、交回后首页上锁回收隐私审阅、双语切换、对照页总览不提供越权控件",
+        fixture="独立临时 AE_HOME 与 fake 加密卷后端，按 fixtures/sample 构建一份普通审阅（独立 git 仓库）"
+        "与一份卷内隐私审阅；首页由 serve.py overview 真实子进程提供，提交与认领走真实 notes.py",
+        isolation="独立临时 AE_HOME、浏览器上下文与审阅目录；不修改全局 os.environ['AE_HOME']，"
+        "所有首页与审阅服务子进程在场景结束全部回收并确保卷已上锁，沿用 host-state 锁",
+    ),
+    Scenario(
+        id="vault-private-review",
+        title="隐私审阅对照页：响应不缓存、标签页标题固定、批注与草稿不进浏览器存储、有草稿或未送达批注时关页提醒、"
+        "断线批注只在内存排队并在服务恢复后补传、file:// 打开只显示提示，普通审阅行为不变",
+        fixture="独立临时 AE_HOME 与 fake 加密卷后端，按 fixtures/sample 构建一份卷内隐私审阅和一份普通审阅；"
+        "服务为真实 serve.py 子进程",
+        isolation="独立临时 AE_HOME、浏览器上下文与审阅目录；服务子进程在场景结束全部回收并确保卷已上锁，沿用 host-state 锁",
+    ),
+    Scenario(
+        id="vault-move",
+        title="总览首页移进、移出保险箱：移进后列出卷外原件并提醒清除旧地址的站点数据，移出先核对目标目录，"
+        "两次确认后才写出，任一次都可取消，双语切换",
+        fixture="独立临时 AE_HOME 与 fake 加密卷后端，按 fixtures/sample 构建一份普通审阅；"
+        "首页由 serve.py overview 真实子进程提供",
+        isolation="独立临时 AE_HOME、浏览器上下文与审阅目录；服务子进程在场景结束全部回收并确保卷已上锁，沿用 host-state 锁",
+    ),
 ]
 
 SCENARIO_IDS: tuple[str, ...] = tuple(scenario.id for scenario in SCENARIOS)

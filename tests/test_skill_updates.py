@@ -48,6 +48,11 @@ class SkillUpdateTests(unittest.TestCase):
             "CODEX_HOME": str(self.home / ".codex"),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
+            # 提交和本地推送触发的后台维护可能在临时目录清理时仍写入 .git。
+            # 安装器、更新器和它们启动的 Git 子进程也须继承同一设置。
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "maintenance.auto",
+            "GIT_CONFIG_VALUE_0": "false",
             "GIT_TERMINAL_PROMPT": "0",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -69,6 +74,12 @@ class SkillUpdateTests(unittest.TestCase):
         link_args = ("--link", "codex") if self.can_symlink else ()
         installed = self.run_command(self.repo / "ae.py", "install", "--target", str(self.skills), *link_args)
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+
+    def test_synthetic_git_disables_background_maintenance(self):
+        for path in (self.repo, self.remote):
+            with self.subTest(repo=path.name):
+                setting = self.git("-C", str(path), "config", "--bool", "--get", "maintenance.auto")
+                self.assertEqual(setting.stdout.strip(), "false")
 
     def _probe_symlink(self) -> bool:
         if os.name != "nt":

@@ -601,7 +601,7 @@ def _private_evidence_directory(directory, *, create):
 
     try:
         if create:
-            ledger._ensure_home()
+            ledger.ensure_home()
             directory.mkdir(mode=0o700, exist_ok=True)
         fsutil.check_private_dir(directory, exact_mode=0o700)
     except OSError as exc:
@@ -755,8 +755,11 @@ def resolve_source(
     declaration}；cleanup 只在渲染路径给出（调用方登记 V1 后负责删除暂存），
     root / entry / declaration 供调用方写入 #193 的 video.sourceProject 关联。
     """
+    import vault
     import video_review
 
+    if vault.contains_path(Path(root)) or vault.contains_path(Path(review_dir)):
+        raise vault.VaultError("private-engine")
     existing = existing or {}
     if existing.get("format", {}).get("report") == "video":
         raise EngineError("alreadyRegistered", str(review_dir / "review.json"))
@@ -936,6 +939,10 @@ def remove_render_staging(path: Path) -> None:
 
 def inspect(project: Path, render_timeout: float | None = None, *, locale: str | None = None) -> dict[str, Any]:
     """给审阅人 / Agent 的候选与差异证据；只读，不渲染、不写审阅目录。"""
+    import vault
+
+    if vault.contains_path(Path(project)):
+        raise vault.VaultError("private-engine")
     _resolve_timeout(render_timeout)  # 只做参数校验，巡检本身不渲染
     info = detect_project(project, locale=locale)
     compositions = list_compositions(info)
@@ -986,7 +993,13 @@ def main(argv: list[str] | None = None) -> int:
     viewer.add_argument("--render-timeout", type=float, default=None)
     args = ap.parse_args(argv)
     try:
+        import vault
+
         report = inspect(args.project, render_timeout=args.render_timeout, locale=locale)
+    except vault.VaultError as exc:
+        message = t(f"vault.err.{exc.code}")
+        print(json.dumps({"error": exc.code, "detail": None, "message": message}, ensure_ascii=False))
+        return 2
     except EngineError as exc:
         message = t("build.video." + exc.code, path=args.project, detail=exc.detail or "—")
         print(json.dumps({"error": exc.code, "detail": exc.detail, "message": message}, ensure_ascii=False))

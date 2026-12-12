@@ -54,6 +54,9 @@ uv run --no-project --with playwright python tests/e2e_browser.py --skills-only 
 | `review_overview_stop_checks`（#144 总览单项停止、保存保护和实际退出确认） | `review-overview-stop` | — |
 | `review_overview_stop_scope_checks`（#145 总览按范围批量停止、固定目标、部分完成和失败重试） | `review-overview-stop-scope` | — |
 | `overview_home_checks`（#160 总览首页：零运行审阅直接打开、默认与 `--under` 范围、按组排序、无返回与顶栏停止、视图内双语、失效清理命令、新标签页打开对照页、接收提示与可复制等待命令、桌面事件绑定展示、过滤后的批量停止与全部回收） | `overview-home` | — |
+| `vault_overview_checks`（#236 总览保险箱：上锁与解锁、错误口令冷却、隐私徽章与工作区筛选、未能上锁的逐份原因、对照页不提供控件） | `vault-overview` | — |
+| `vault_private_review_checks`（#235 隐私审阅对照页：浏览器存储为空、固定标题、关页提醒、断线批注只在内存排队、`file://` 只显示提示） | `vault-private-review` | — |
+| `vault_move_checks`（#238 总览首页移进、移出保险箱：卷外原件与站点数据提示、目标目录核对、两次确认与取消、上锁后清空对话框） | `vault-move` | — |
 | `docx_review_checks`（#135：DOCX 原分页、限制清单、点 / 框与只读提示；#136：段落定位、文本反查、保存重试、同文异段导入、旧服务阻断；#137：可回写提示及选区不可读时的只读结构提示） | `docx-review` | — |
 | `video_review_checks`（#198：从工程或 MP4 进入，逐帧框选、音段对照、选择性领取、删镜剪口、人工重定位与同一批注三版返工） | `video-review` | — |
 | main() 内联段 3–8（服务模式全流程、断线补传、写入失败、服务卡死、同一端口换审阅、恶意网页与导入） | `server-mode` | — |
@@ -71,6 +74,7 @@ uv run --no-project --with playwright python tests/e2e_browser.py --skills-only 
   `locale-live-controls` 再判断参数；现在别名只执行原定目标场景，目标行为本身不变。
 - #53 改造保留原有检查；后续新增的 `current-task-controls` 在全量模式中执行，也可通过 `--only current-task-controls` 单独运行。不能用通过数下降证明性能。
 - `overview-home`（#160）随总览首页功能加入：临时台账（入口的临时 `AE_HOME`）加七份合成审阅（运行中、两份已停、归档、失效、桌面事件绑定与 `--under` 范围外），首页由 `serve.py overview` 真实子进程提供，默认与 `--under` 各启一次；场景结束回收首页与全部审阅服务（含代启动的）。该场景可在总览首页工单的验证交付里单独运行（`--only overview-home`），等待全部基于可观察状态。
+- `vault-overview`（#236）、`vault-private-review`（#235）和 `vault-move`（#238）共用 `VaultSandbox`：独立临时 `AE_HOME` 加 `AE_VAULT_BACKEND=fake`，不挂载真实加密卷，也不改全局 `AE_HOME`。场景结束时回收全部服务并上锁。真实 `hdiutil` 后端由 `tests/test_vault_cli.py` 和 `tests/test_vault_move.py` 在 macOS 本机覆盖（`AE_TEST_REAL_VAULT=1`，CI 跳过）。`vault-overview` 设置 `AE_VAULT_ARTIFACTS` 时另存 README 用的 `vault.zh.png` 与 `vault.en.png`。
 
 ## 视频场景的媒体与证据
 

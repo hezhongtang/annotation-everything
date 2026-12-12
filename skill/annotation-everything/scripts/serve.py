@@ -42,10 +42,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import html
 import http.client
 import json
+import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -56,6 +59,7 @@ import threading
 import time
 import webbrowser
 from collections import Counter
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -70,6 +74,8 @@ import notes_store as store  # noqa: E402
 import review_overview  # noqa: E402
 import review_save  # noqa: E402
 import review_stop  # noqa: E402
+import vault  # noqa: E402
+import vault_reviews  # noqa: E402
 import video_review  # noqa: E402
 import video_source  # noqa: E402
 import wakeup  # noqa: E402
@@ -96,6 +102,7 @@ FEATURES = [
     "overview",
     "overview-stop",
     "overview-prune",
+    "overview-vault",
     "analysis",
     "finalize-all",
     "docx",
@@ -199,6 +206,9 @@ MANIFEST = "review.json"
 MAX_BODY = 2 * 1024 * 1024
 MAX_RANGE_DIGITS = 20  # 足以表示 64 位文件偏移量
 HOST = "127.0.0.1"
+MOVE_ROLLBACK_WAIT = 30.0  # 总览首页退出时，等进行中的移动回滚的上限（秒）
+VAULT_UNLOCK_BACKOFF_BASE = 1.0
+VAULT_UNLOCK_BACKOFF_CAP = 30.0
 NOTE_PATH = re.compile(r"^/api/notes/([A-Za-z0-9_-]{1,64})$")
 NOTE_VIDEO_RELOCATE_PATH = re.compile(r"^/api/notes/([A-Za-z0-9_-]{1,64})/video-relocate$")
 NOTE_VIDEO_DECISION_PATH = re.compile(r"^/api/notes/([A-Za-z0-9_-]{1,64})/video-decision$")
@@ -207,10 +217,44 @@ VIDEO_VERSION_PATH = re.compile(r"^/api/video/versions/(V[1-9][0-9]*)$")
 SAFE_CHARS = re.compile(r"[^A-Za-z0-9._:/?=&%+@-]")
 # 总览首页宿主：页面、运行状态、日志与启动锁都在台账目录，不写进任何审阅目录（文件名只在 ledger 定义一次）
 HOST_KIND_OVERVIEW = ledger.HOST_KIND_OVERVIEW  # /api/health 的宿主种类；审阅宿主不带宿主种类字段（行为不变）
+VAULT_PORT_OWNER = "vault"
 OVERVIEW_PAGE_FILE = ledger.OVERVIEW_PAGE_FILE  # 仅总览视图的首页页面（由 build_overview_home 生成）
 OVERVIEW_LOG_FILE = ledger.OVERVIEW_LOG_FILE  # 首页服务日志
 OVERVIEW_STATUS_FILE = ledger.OVERVIEW_STATUS_FILE  # 首页运行状态（pid/端口/宿主标识），退出时删除
 OVERVIEW_START_LOCK_FILE = ledger.OVERVIEW_START_LOCK_FILE  # 并发首次启动的串行化锁（台账目录）
+
+
+_PRIVATE_META = '<meta name="ae-private" content="1">'
+_VAULT_VIEWER = '<meta name="ae-vault-viewer" content="1">'
+_HEAD_TAG = re.compile(r"<head\b[^>]*>", re.I)
+_TITLE_TAG = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+
+
+def private_page(html_text: str, locale: str) -> str:
+    """确保隐私审阅的对照页带隐私标记且标题不泄露真实审阅名。"""
+    # 旧版页面脚本不会识别隐私标记，仍会写入浏览器存储并允许 file:// 查看。
+    if _VAULT_VIEWER not in html_text[:4096].split("<title>", 1)[0]:
+        raise vault.VaultError("private-rebuild-required")
+    if _PRIVATE_META not in html_text:
+        generator = '<meta name="generator" content="annotation-everything">'
+        if generator in html_text:
+            html_text = html_text.replace(generator, generator + "\n" + _PRIVATE_META, 1)
+        elif _HEAD_TAG.search(html_text):
+            html_text = _HEAD_TAG.sub(lambda m: m.group(0) + "\n" + _PRIVATE_META, html_text, count=1)
+        else:
+            html_text = _PRIVATE_META + "\n" + html_text
+    allowed = {i18n.Translator(lang)("viewer.private.title") for lang in i18n.SUPPORTED}
+    expected = html.escape(i18n.Translator(locale)("viewer.private.title"))
+    matched = _TITLE_TAG.search(html_text)
+    if matched and html.unescape(matched.group(1)).strip() not in allowed:
+        html_text = _TITLE_TAG.sub(lambda _: f"<title>{expected}</title>", html_text, count=1)
+    return html_text
+
+
+def public_page(html_text: str, title: str) -> str:
+    """移出保险箱后还原对照页：去掉隐私标记，标题换回审阅自己的标题。"""
+    html_text = html_text.replace("\n" + _PRIVATE_META, "").replace(_PRIVATE_META, "")
+    return _TITLE_TAG.sub(lambda _: f"<title>{html.escape(title)}</title>", html_text, count=1)
 
 
 def csp_for(html_text: str) -> str:
@@ -238,6 +282,95 @@ class Reject(Exception):
         super().__init__(msg)
         self.status, self.code, self.msg = status, code, msg
         self.params = params
+
+
+def _vault_unlock_backoff_base() -> float:
+    """真实后端固定使用默认退避基数；仅在显式 fake 测试后端下允许覆盖基数。"""
+    if os.environ.get("AE_VAULT_BACKEND") == "fake" and os.environ.get("AE_HOME"):
+        raw = os.environ.get("AE_VAULT_UNLOCK_BACKOFF_BASE")
+        if raw:
+            try:
+                value = float(raw)
+                if value > 0:
+                    return value
+            except ValueError:
+                pass
+    return VAULT_UNLOCK_BACKOFF_BASE
+
+
+class _VaultUnlockThrottle:
+    """连续解锁失败的指数退避限流（仅驻留内存，不落盘，不记录口令）。"""
+
+    def __init__(
+        self, *, base: float | None = None, cap: float = VAULT_UNLOCK_BACKOFF_CAP, clock: Any = time.monotonic
+    ):
+        self._base = _vault_unlock_backoff_base() if base is None else base
+        self._cap = max(self._base, cap)
+        self._clock = clock
+        self._failures = 0
+        self._blocked_until = 0.0
+
+    def remaining(self) -> float:
+        return max(0.0, self._blocked_until - self._clock())
+
+    def record_failure(self) -> float:
+        self._failures += 1
+        delay = min(self._cap, self._base * (2 ** (self._failures - 1)))
+        self._blocked_until = self._clock() + delay
+        return delay
+
+    def reset(self) -> None:
+        self._failures = 0
+        self._blocked_until = 0.0
+
+
+class _MoveOutConfirmations:
+    """移出保险箱的两步确认：第一步发放凭据，第二步凭它执行。凭据绑定审阅和目标目录，用一次即作废。"""
+
+    LIFETIME = 300.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[str, tuple[str, Path, float]] = {}
+
+    def issue(self, rid: str, target: Path) -> str:
+        now, token = time.monotonic(), secrets.token_urlsafe(24)
+        with self._lock:
+            self._pending = {key: item for key, item in self._pending.items() if item[2] > now}
+            self._pending[token] = (rid, target, now + self.LIFETIME)
+        return token
+
+    def redeem(self, token: str, rid: str, target: Path) -> bool:
+        with self._lock:
+            item = self._pending.pop(token, None)
+        return item is not None and item[:2] == (rid, target) and item[2] > time.monotonic()
+
+
+class _MoveGate:
+    """总览首页正在执行的移动。退出时先让它停下并回滚，再结束进程，免得留下半份明文。"""
+
+    def __init__(self) -> None:
+        self._cancel = threading.Event()
+        self._changed = threading.Condition()
+        self._running = 0
+
+    @contextlib.contextmanager
+    def running(self) -> Iterator[threading.Event]:
+        with self._changed:
+            if self._cancel.is_set():
+                raise vault.VaultError("cancelled")
+            self._running += 1
+        try:
+            yield self._cancel
+        finally:
+            with self._changed:
+                self._running -= 1
+                self._changed.notify_all()
+
+    def close(self, timeout: float) -> bool:
+        self._cancel.set()
+        with self._changed:
+            return self._changed.wait_for(lambda: not self._running, timeout)
 
 
 class _RequestReads:
@@ -331,6 +464,9 @@ class ReviewServer(ThreadingHTTPServer):
         self.home_id = home_id  # 非 None：总览首页宿主（无审阅目录）；None：审阅宿主，行为与从前一致
         self.overview_under = Path(overview_under).expanduser().resolve() if overview_under else None
         self.review_dir = review_dir
+        self.is_private = (
+            review_dir is not None and home_id is None and vault_reviews.review_root(review_dir) is not None
+        )
         self.debug = debug
         if home_id is not None:
             # 首页宿主没有审阅：不读接收方绑定、不建保存保护登记；钩子参数只随配置记录，由 #159 的代启动继承。
@@ -357,6 +493,10 @@ class ReviewServer(ThreadingHTTPServer):
         self._stop_reply_count = 0
         self.log_to_file = log_to_file
         self._log_lock = threading.Lock()
+        self._vault_unlock_lock = threading.Lock()
+        self._vault_throttle = _VaultUnlockThrottle()
+        self._move_out_confirmations = _MoveOutConfirmations()
+        self._moves = _MoveGate()
         self._cache: dict[str, tuple[tuple[int, int, int], Any]] = {}
         super().__init__((HOST, port), Handler)
         self.port = self.server_address[1]
@@ -627,7 +767,14 @@ class ReviewServer(ThreadingHTTPServer):
             if f is None:
                 return None
             raw = f.read_bytes()
-            return raw, csp_for(raw.decode("utf-8", errors="replace"))
+            text = raw.decode("utf-8", errors="replace")
+            if self.is_private:
+                try:
+                    text = private_page(text, self.locale)
+                except vault.VaultError:
+                    return None
+                raw = text.encode("utf-8")
+            return raw, csp_for(text)
 
         return self._cached("index.html", read)
 
@@ -641,9 +788,16 @@ class Handler(BaseHTTPRequestHandler):
     _reads: "_RequestReads | None" = None
 
     # ---------- 通用 ----------
+    def _log_path(self) -> str:
+        raw = self.path or ""
+        path_only = raw.split("?", 1)[0]
+        if path_only.startswith("/api/vault/") or self.server.home_id is not None:
+            return clean(path_only)
+        return clean(raw)
+
     def log_message(self, fmt: str, *args: Any) -> None:  # 默认访问日志
         if self.server.debug:
-            self.server.log("debug", f"{self.command} {clean(self.path)} {clean(args[1] if len(args) > 1 else '')}")
+            self.server.log("debug", f"{self.command} {self._log_path()} {clean(args[1] if len(args) > 1 else '')}")
 
     def _send(self, code: int, body: bytes, ctype: str, extra: dict[str, str] | None = None) -> None:
         self.send_response(code)
@@ -660,7 +814,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, code: int, obj: Any) -> None:
+    def _json(self, code: int, obj: Any, *, extra: dict[str, str] | None = None) -> None:
         if (
             self.server.review_dir is not None
             and isinstance(obj, dict)
@@ -672,13 +826,18 @@ class Handler(BaseHTTPRequestHandler):
                 obj = video_review.public_review_response(
                     obj, video, handoff if isinstance(handoff, dict) else {}, self.server.locale
                 )
-        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+        self._send(
+            code,
+            json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+            "application/json; charset=utf-8",
+            extra=extra,
+        )
 
     def _reject(self, e: Reject) -> None:
         self.server.log(
             "reject",
             f"code={e.code} status={e.status} method={clean(self.command, 12)} "
-            f"path={clean(self.path)} host={clean(self.headers.get('Host'))} "
+            f"path={self._log_path()} host={clean(self.headers.get('Host'))} "
             f"origin={clean(self.headers.get('Origin'))} site={clean(self.headers.get('Sec-Fetch-Site'), 20)}",
         )
         self.close_connection = True
@@ -795,10 +954,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, detail)
         except store.NotFound:
             self._json(404, {"error": self._t("serve.err.noNote"), "code": "no-note", "app": APP})
-        except Exception as e:  # 服务端错误也写日志，方便排障
+        except Exception as e:  # 服务端错误也写日志，方便排障；总览首页日志不记异常原文（防泄露隐私路径或口令）
+            detail = type(e).__name__ if self.server.home_id is not None else f"{type(e).__name__}: {e}"
             self.server.log(
                 "error",
-                f"code=server-error method={clean(self.command, 12)} path={clean(self.path)} {type(e).__name__}: {e}",
+                f"code=server-error method={clean(self.command, 12)} path={self._log_path()} {detail}",
             )
             # 只说明类型与恢复动作，不回显异常内容（可能含请求数据）
             self._json(
@@ -819,6 +979,8 @@ class Handler(BaseHTTPRequestHandler):
     def _index(self) -> None:
         got = self.server.index()
         if got is None:
+            if self.server.is_private:
+                raise Reject(409, "private-rebuild-required", self._t("vault.err.private-rebuild-required"))
             raise Reject(404, "no-index", self._t("serve.err.noIndex"))
         body, csp = got
         self._send(200, body, "text/html; charset=utf-8", {"Content-Security-Policy": csp})
@@ -861,7 +1023,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _ident(self) -> dict[str, Any]:
         # name：审阅名。别的审阅的旧标签页连到这个端口时，据此告诉用户「这里现在是哪一份」（无 CORS 头，只有同源页面读得到）
-        return {
+        ident: dict[str, Any] = {
             "app": APP,
             "reviewId": self.server.review_id(),
             "name": self.server.review_name(),
@@ -870,6 +1032,9 @@ class Handler(BaseHTTPRequestHandler):
             "features": FEATURES,
             "receiver": self._receiver(self.server.agent_binding),
         }
+        if self.server.is_private:
+            ident["private"] = True
+        return ident
 
     def _stop_status(self) -> None:
         d = self.server.review_dir
@@ -1265,6 +1430,8 @@ class Handler(BaseHTTPRequestHandler):
         return {}
 
     def _link_source_project(self, body: dict[str, Any]) -> None:
+        if self.server.is_private:
+            raise Reject(403, "private-source-project", self._t("vault.err.private-source-project"))
         entry = body.get("entry")
         payload = {"engine": body.get("engine"), "root": body.get("root"), "entry": entry}
         for key in ("media", "filename", "candidates"):
@@ -1278,6 +1445,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"sourceProject": sp, **self._ident()})
 
     def _confirm_source_project(self, body: dict[str, Any]) -> None:
+        if self.server.is_private:
+            raise Reject(403, "private-source-project", self._t("vault.err.private-source-project"))
         choice = body.get("choice")
         revision = body.get("proposalRevision")
         if not isinstance(revision, str) or not revision or (choice is not None and not isinstance(choice, str)):
@@ -1387,11 +1556,25 @@ class Handler(BaseHTTPRequestHandler):
             store.release_video_repair(d, seq=seq, version_id=version, review_id=claimed)
             self._json(200, {"handoff": self._handoff_state(full=False), **self._ident()})
         elif path == "/api/video/source-project" and cmd == "GET":
-            video = self.server.manifest().get("video")
-            self._json(
-                200,
-                {"sourceProject": video_source.public(video) if isinstance(video, dict) else None, **self._ident()},
-            )
+            if self.server.is_private:
+                self._json(
+                    200,
+                    {
+                        "sourceProject": None,
+                        "disabled": True,
+                        "reason": "private-source-project",
+                        **self._ident(),
+                    },
+                )
+            else:
+                video = self.server.manifest().get("video")
+                self._json(
+                    200,
+                    {
+                        "sourceProject": video_source.public(video) if isinstance(video, dict) else None,
+                        **self._ident(),
+                    },
+                )
         elif path == "/api/video/source-project" and cmd == "POST":
             body = self._expect_obj(self._body())
             self._link_source_project(body)
@@ -1829,7 +2012,14 @@ class Handler(BaseHTTPRequestHandler):
                     "app": APP,
                     "reviewId": self.server.review_id(),
                     "features": FEATURES,
-                    **review_overview.snapshot(d, self.server.review_id(), scopes[0], review_row),
+                    # 旧对照页会把整份停止批次存入 sessionStorage，不能将隐私行交给它。
+                    **review_overview.snapshot(
+                        d,
+                        self.server.review_id(),
+                        scopes[0],
+                        review_row,
+                        include_private=self.server.is_private or self.headers.get("X-AE-Vault-Viewer") == "1",
+                    ),
                 },
             )
         elif path == "/api/overview/stop" and cmd == "POST":
@@ -1877,12 +2067,13 @@ class Handler(BaseHTTPRequestHandler):
             target, archived = body.get("reviewId"), body.get("archived")
             if not isinstance(target, str) or not ledger.RID.fullmatch(target) or not isinstance(archived, bool):
                 raise Reject(400, "bad-archive", self._t("serve.err.archivePayload"))
-            entry = ledger.get(target)
-            if entry is None:
-                raise Reject(404, "archive-unknown", self._t("serve.err.archiveUnknown"))
-            if ledger.entry_state(target, entry) != "ok":
-                raise Reject(409, "archive-unavailable", self._t("serve.err.archiveUnavailable"))
-            review_overview.set_archived(Path(entry["dir"]), archived)
+            with vault_reviews.lifecycle_read():
+                entry = vault_reviews.get(target)
+                if entry is None:
+                    raise Reject(404, "archive-unknown", self._t("serve.err.archiveUnknown"))
+                if ledger.entry_state(target, entry) != "ok":
+                    raise Reject(409, "archive-unavailable", self._t("serve.err.archiveUnavailable"))
+                review_overview.set_archived(Path(entry["dir"]), archived)
             self._json(200, {"app": APP, "reviewId": target, "archived": archived})
         else:
             raise Reject(404 if cmd == "GET" else 405, "no-api", self._t("serve.err.noApi"))
@@ -1927,6 +2118,16 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if path == "/api/vault/status" and cmd in ("GET", "HEAD"):
+            self._json(200, {"app": APP, "vault": review_overview.vault_status()})
+            return
+        if path in ("/api/vault/unlock", "/api/vault/lock", "/api/vault/move-in", "/api/vault/move-out"):
+            if cmd != "POST":
+                raise Reject(405, "method-not-allowed", self._t("serve.err.noApi"))
+            if self.headers.get("X-AE-Host") != server.home_id:
+                raise Reject(409, "host-mismatch", self._t("serve.err.hostMismatch"))
+            self._vault_write(path)
+            return
         if cmd != "GET" and path in (
             "/api/overview/start",
             "/api/overview/archive",
@@ -1940,6 +2141,213 @@ class Handler(BaseHTTPRequestHandler):
             self._overview_write(path)
             return
         raise Reject(404 if cmd == "GET" else 405, "review-only-api", self._t("serve.err.reviewOnlyApi"))
+
+    def _vault_error_status(self, code: str) -> int:
+        if code in ("unsupported", "invalid-password", "move-target-invalid"):
+            return 400
+        if code in ("absent", "move-unknown-review"):
+            return 404
+        if code in (
+            "already-unlocked",
+            "busy",
+            "reviews-not-stopped",
+            "mount-conflict",
+            "unsafe-path",
+            "lock-required",
+            "review-ledger-unavailable",
+            "vault-locked",
+            "already-private",
+            "cancelled",
+            "not-private",
+            "move-busy",
+            "move-conflict",
+            "move-material-missing",
+            "move-material-unreadable",
+            "move-not-stopped",
+            "move-out-confirm",
+            "move-review-unavailable",
+            "move-shared-directory",
+            "move-source-changed",
+            "move-source-project",
+            "move-unsupported-file",
+            "private-rebuild-required",
+            "review-ports-exhausted",
+        ):
+            return 409
+        return 500
+
+    def _send_vault_error(self, exc: vault.VaultError) -> None:
+        status_code = self._vault_error_status(exc.code)
+        self.server.log(
+            "reject",
+            f"code={exc.code} status={status_code} method={clean(self.command, 12)} path={self._log_path()}",
+        )
+        payload: dict[str, Any] = {
+            "app": APP,
+            "code": exc.code,
+            "error": self._t(f"vault.err.{exc.code}"),
+            "vault": review_overview.vault_status(),
+        }
+        if exc.reviews:
+            payload["reviews"] = exc.reviews
+        self._json(status_code, payload)
+
+    def _vault_write(self, path: str) -> None:
+        server = self.server
+        body = self._body()
+        if "?" in self.path and self.path.partition("?")[2]:
+            raise Reject(400, "bad-vault-request", self._t("serve.err.vaultUnlockBody"))
+        if path == "/api/vault/unlock":
+            if not isinstance(body, dict) or set(body) != {"password"} or not isinstance(body["password"], str):
+                raise Reject(400, "bad-vault-unlock", self._t("serve.err.vaultUnlockBody"))
+            password = body["password"]
+            if not password or "\0" in password:
+                raise Reject(400, "invalid-password", self._t("vault.err.invalid-password"))
+            with server._vault_unlock_lock:
+                remaining = server._vault_throttle.remaining()
+                if remaining > 0:
+                    seconds = max(1, math.ceil(remaining))
+                    self.server.log(
+                        "reject",
+                        f"code=unlock-rate-limited status=429 method={clean(self.command, 12)} path={self._log_path()}",
+                    )
+                    self._json(
+                        429,
+                        {
+                            "app": APP,
+                            "code": "unlock-rate-limited",
+                            "error": self._t("serve.err.vaultUnlockRateLimited", seconds=seconds),
+                            "params": {"seconds": seconds},
+                            "retryAfter": round(remaining, 3),
+                        },
+                        extra={"Retry-After": str(seconds)},
+                    )
+                    return
+                try:
+                    box = vault.Vault()
+                    status = box.unlock(password)
+                except vault.VaultError as exc:
+                    if exc.code == "wrong-password":
+                        delay = server._vault_throttle.record_failure()
+                        seconds = max(1, math.ceil(delay))
+                        self.server.log(
+                            "reject",
+                            f"code=wrong-password status=403 method={clean(self.command, 12)} path={self._log_path()}",
+                        )
+                        self._json(
+                            403,
+                            {
+                                "app": APP,
+                                "code": "wrong-password",
+                                "error": self._t("vault.err.wrong-password"),
+                                "retryAfter": round(delay, 3),
+                            },
+                            extra={"Retry-After": str(seconds)},
+                        )
+                        return
+                    self._send_vault_error(exc)
+                    return
+                server._vault_throttle.reset()
+                self._json(
+                    200,
+                    {
+                        "app": APP,
+                        "vault": {
+                            "supported": True,
+                            "exists": status.exists,
+                            "unlocked": status.unlocked,
+                            "state": "unlocked",
+                        },
+                    },
+                )
+            return
+        if path in ("/api/vault/move-in", "/api/vault/move-out"):
+            self._vault_move(path, body)
+            return
+        # /api/vault/lock（复用 #234 的 vault_reviews.lock，与命令行上锁走同一流程）
+        if not isinstance(body, dict) or body:
+            raise Reject(400, "bad-vault-lock", self._t("serve.err.vaultLockBody"))
+        try:
+            box = vault.Vault()
+            status = vault_reviews.lock(box)
+        except vault.VaultError as exc:
+            self._send_vault_error(exc)
+            return
+        self._json(
+            200,
+            {
+                "app": APP,
+                "vault": {
+                    "supported": True,
+                    "exists": status.exists,
+                    "unlocked": status.unlocked,
+                    "state": "locked",
+                },
+            },
+        )
+
+    def _vault_move(self, path: str, body: Any) -> None:
+        """移进、移出保险箱。目标目录只取自当场的请求；移出要先取得确认凭据，再凭它执行。"""
+        import vault_move
+
+        server, out = self.server, path == "/api/vault/move-out"
+        fields = {"reviewId", "to"} if out else {"reviewId"}
+        if (
+            not isinstance(body, dict)
+            or set(body) not in ((fields, fields | {"token"}) if out else (fields,))
+            or any(not isinstance(value, str) for value in body.values())
+            or not ledger.RID.fullmatch(body["reviewId"])
+        ):
+            raise Reject(400, "bad-vault-move", self._t("serve.err.vaultMoveBody"))
+        rid = body["reviewId"]
+        try:
+            overview_start_target(rid, self._t, under=server.overview_under)
+            if not out:
+                with server._moves.running() as cancel:
+                    moved = vault_move.move_in(rid, cancel=cancel)
+                port = moved.previous_port
+                self._json(
+                    200,
+                    {
+                        "app": APP,
+                        "reviewId": rid,
+                        "originals": [str(item) for item in moved.originals],
+                        "leftovers": [str(item) for item in moved.leftovers],
+                        "changed": [str(item) for item in moved.changed],
+                        "previousUrl": f"http://127.0.0.1:{port}/" if port is not None else None,
+                    },
+                )
+                return
+            if not Path(body["to"]).expanduser().is_absolute():
+                raise vault.VaultError("move-target-invalid")
+            _rid, _name, target = vault_move.check_move_out(rid, body["to"])
+            if "token" not in body:
+                token = server._move_out_confirmations.issue(rid, target)
+                self._json(
+                    200, {"app": APP, "reviewId": rid, "stage": "confirm", "target": str(target), "token": token}
+                )
+                return
+            if not server._move_out_confirmations.redeem(body["token"], rid, target):
+                raise vault.VaultError("move-out-confirm")
+            with server._moves.running() as cancel:
+                moved = vault_move.move_out(rid, target, cancel=cancel)
+        except vault.VaultError as exc:
+            self._send_vault_error(exc)
+            return
+        except (OSError, RuntimeError, ledger.LedgerError):
+            self._send_vault_error(vault.VaultError("move-failed"))
+            return
+        self._json(
+            200,
+            {
+                "app": APP,
+                "reviewId": rid,
+                "stage": "done",
+                "target": str(moved.directory),
+                "leftovers": [str(item) for item in moved.leftovers],
+                "changed": [str(item) for item in moved.changed],
+            },
+        )
 
     def _overview_write(self, path: str) -> None:
         server = self.server
@@ -1957,14 +2365,15 @@ class Handler(BaseHTTPRequestHandler):
             target, archived = body.get("reviewId"), body.get("archived")
             if not isinstance(target, str) or not ledger.RID.fullmatch(target) or not isinstance(archived, bool):
                 raise Reject(400, "bad-archive", self._t("serve.err.archivePayload"))
-            entry = ledger.get(target)
-            if entry is None:
-                raise Reject(404, "archive-unknown", self._t("serve.err.archiveUnknown"))
-            if ledger.entry_state(target, entry) != "ok":
-                raise Reject(409, "archive-unavailable", self._t("serve.err.archiveUnavailable"))
-            directory = Path(entry["dir"]).resolve()
-            _check_overview_under(directory, server.overview_under, self._t)
-            review_overview.set_archived(directory, archived)
+            with vault_reviews.lifecycle_read():
+                entry = vault_reviews.get(target)
+                if entry is None:
+                    raise Reject(404, "archive-unknown", self._t("serve.err.archiveUnknown"))
+                if ledger.entry_state(target, entry) != "ok":
+                    raise Reject(409, "archive-unavailable", self._t("serve.err.archiveUnavailable"))
+                directory = Path(entry["dir"]).resolve()
+                _check_overview_under(directory, server.overview_under, self._t)
+                review_overview.set_archived(directory, archived)
             self._json(200, {"app": APP, "reviewId": target, "archived": archived})
             return
         if path == "/api/overview/reveal":
@@ -2194,9 +2603,9 @@ def bind_home(
 ) -> tuple[ReviewServer | None, list[str]]:
     """绑定空闲地址。实例复用统一由当前台账的运行状态与健康检查决定。"""
     notes: list[str] = []
-    for p in range(port, min(port + PORT_TRIES, 65536)):
+    for p in _candidate_ports(port, PORT_TRIES, avoid):
         if p in avoid:
-            notes.append(T("serve.bind.skipReserved", port=p, rid=avoid[p][:8]))
+            notes.append(_reserved_port_message(p, avoid[p]))
             continue
         found = probe(p)
         if found is not None:
@@ -2302,14 +2711,16 @@ def _prepare_overview_home(
                 return 3
             print(T("serve.overview.portOwned", port=reserved), file=sys.stderr)
             first, owned = reserved, reserved
-    server, trail = bind_home(
-        first if first is not None else DEFAULT_PORT,
-        home_id=home_id,
-        debug=debug,
-        on_handoff=on_handoff,
-        avoid=avoid,
-        under=under,
-    )
+    with _port_binding_reservations() as pool:
+        avoid.update(dict.fromkeys(pool, VAULT_PORT_OWNER))
+        server, trail = bind_home(
+            first if first is not None else DEFAULT_PORT,
+            home_id=home_id,
+            debug=debug,
+            on_handoff=on_handoff,
+            avoid=avoid,
+            under=under,
+        )
     for t in trail:
         print(T("serve.port.trail", detail=t), file=sys.stderr)
     if server is None:
@@ -2394,6 +2805,11 @@ def _serve_overview_home(server: ReviewServer, url: str, on_handoff: list[str] |
     except KeyboardInterrupt:
         pass
     finally:
+        for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):  # 等移动回滚期间，再次中断也不提前退出
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                signal.signal(sig, signal.SIG_IGN)
+        server._moves.close(MOVE_ROLLBACK_WAIT)
         server.log("info", T("serve.serve.stoppedLog"))
         server.server_close()
         clear_home_status()
@@ -2412,6 +2828,18 @@ def overview_home(
     set_locale(locale or cli_locale(None))
     if under is not None and fsutil.is_unc_or_device_path(under, allow_local_extended=True):
         raise SystemExit(T("serve.msg.error", detail=f"Unsupported UNC or device path: {under}"))
+    # 总览配置会持久化到卷外。只允许它引用普通路径，避免保存隐私审阅名和目录。
+    try:
+        if (under is not None and vault.contains_path(under)) or (on_handoff and vault.contains_path(Path.cwd())):
+            raise vault.VaultError("unsafe-path")
+        for arg in on_handoff or ():
+            # 钩子可以是程序路径、位置参数或 --file=路径，均会随配置保存和回显。
+            candidate = arg.partition("=")[2] if arg.startswith("-") and "=" in arg else arg
+            if str(vault.mount_path()) in arg or (os.sep in candidate and vault.contains_path(Path(candidate))):
+                raise vault.VaultError("unsafe-path")
+    except vault.VaultError as exc:
+        print(f"{exc.code}: {exc.message()}", file=sys.stderr)
+        return 2
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(ledger.update_lock())  # 运行期间沿用服务的更新锁，技能更新可识别该占用
@@ -2444,7 +2872,11 @@ def overview_home(
                 time.sleep(min(0.05, remaining))
             else:
                 break
-        outcome = _prepare_overview_home(under, port, debug, on_handoff, config)
+        try:
+            outcome = _prepare_overview_home(under, port, debug, on_handoff, config)
+        except vault.VaultError as exc:
+            print(exc.message(), file=sys.stderr)
+            return 2
         if isinstance(outcome, int):
             return outcome
         server, url = outcome
@@ -2473,7 +2905,7 @@ def overview_start_target(rid: Any, translate: Any, *, under: Path | None = None
     """只按完整台账标识找目标；路径和目录中的身份必须仍然有效。"""
     if not isinstance(rid, str) or not ledger.RID.fullmatch(rid):
         raise Reject(400, "bad-overview-start", translate("serve.err.overviewStartBody"))
-    entry = ledger.get(rid)
+    entry = vault_reviews.get(rid)
     if entry is None:
         raise Reject(404, "overview-review-unknown", translate("serve.err.overviewStartUnknown"))
     directory = Path(entry["dir"]).resolve()
@@ -2611,15 +3043,17 @@ def start_overview_review(
     hook：启动本服务的命令行解析后的钩子参数（只来自首页启动命令，绝不来自 HTTP），
     只在新建服务时继承；复用已在运行的服务时不替换进程，结果里以 note=hook-not-applied 提示。
     """
-    overview_start_target(rid, translate, under=under)
     deadline = time.monotonic() + 5
     # 每份审阅一把启动锁，跨托管服务串行化；不能持台账写锁等子进程登记。
     try:
-        with fsutil.flocked(
-            ledger.home() / f".overview-start.{rid}.lock", exclusive=True, nofollow=True, deadline=deadline
-        ):
-            return _start_overview_review_locked(rid, translate, deadline, hook, hook_cwd, under=under)
-    except OSError:
+        with vault_reviews.lifecycle_read():
+            directory, _ = overview_start_target(rid, translate, under=under)
+            root = vault_reviews.review_root(directory) or ledger.home()
+            with fsutil.flocked(root / f".overview-start.{rid}.lock", exclusive=True, nofollow=True, deadline=deadline):
+                return _start_overview_review_locked(rid, translate, deadline, hook, hook_cwd, under=under)
+    except ledger.VaultPortsUnavailable:
+        raise Reject(409, "vault-ports-exhausted", translate("vault.err.review-ports-exhausted")) from None
+    except (OSError, ledger.LedgerError, vault.VaultError):
         raise Reject(503, "overview-start-failed", translate("serve.err.overviewStartFailed")) from None
 
 
@@ -2648,7 +3082,14 @@ def _start_overview_review_locked(
                     raise Reject(503, "overview-start-failed", translate("serve.err.resumeFailed"))
     if hook is not None and _binding_conflicts_with_hook(directory):
         raise Reject(409, "overview-hook-conflict", translate("serve.err.overviewHookConflict"))
-    port = ledger.assign_port(rid, directory, is_free=lambda candidate: probe(candidate, timeout=0.2) is None)
+    root = vault_reviews.review_root(directory)
+    port = ledger.assign_port(
+        rid,
+        directory,
+        is_free=lambda candidate: probe(candidate, timeout=0.2) is None,
+        root=root,
+        port_pool=ledger.vault_port_range() if root is not None else None,
+    )
     if probe(port, timeout=0.2) is not None:
         raise Reject(409, "overview-port-busy", translate("serve.err.overviewStartBusy"))
     if time.monotonic() >= deadline:
@@ -2666,7 +3107,7 @@ def _start_overview_review_locked(
                 command += ["--overview-hook-cwd", os.path.abspath(hook_cwd)]
         child = subprocess.Popen(
             command,
-            cwd=str(directory),
+            cwd=str(directory if root is None else ledger.home()),
             stdin=subprocess.DEVNULL,
             env={**os.environ, "AE_HOME": str(ledger.home())},
             stdout=subprocess.DEVNULL,
@@ -2708,6 +3149,7 @@ def bind(
     avoid: dict[int, str] | None = None,
     locale: str | None = None,
     hook_cwd: str | None = None,
+    allowed_ports: range | None = None,
 ) -> tuple[ReviewServer | None, str | None, list[str]]:
     """返回 (服务, 已在运行的 URL, 过程记录)。本目录已有旧版本服务在跑时抛 StaleServer（不静默复用）。
 
@@ -2729,18 +3171,25 @@ def bind(
             )
 
     info = read_status(review_dir)
-    if info and ledger.pid_alive(int(info.get("pid") or 0)) and info.get("port"):
+    if (
+        info
+        and ledger.pid_alive(int(info.get("pid") or 0))
+        and info.get("port")
+        and (allowed_ports is None or info["port"] in allowed_ports)
+    ):
         found = probe(int(info["port"]))
         if found and same_dir(found, review_dir):
             check_version(found, int(info["port"]))
             notes.append(T("serve.bind.runningHere", port=info["port"], pid=info.get("pid")))
             return None, f"http://127.0.0.1:{info['port']}/", notes
-    for p in range(port, port + tries):
+    candidates = (
+        [p for p in (port, *(x for x in allowed_ports if x != port)) if p in allowed_ports][:tries]
+        if allowed_ports
+        else _candidate_ports(port, tries, avoid)
+    )
+    for p in candidates:
         if p in avoid:
-            if avoid[p] == HOST_KIND_OVERVIEW:
-                notes.append(T("serve.bind.skipReservedHome", port=p))
-            else:
-                notes.append(T("serve.bind.skipReserved", port=p, rid=avoid[p][:8]))
+            notes.append(_reserved_port_message(p, avoid[p]))
             continue
         found = probe(p)
         if found is not None:
@@ -2791,21 +3240,57 @@ class ClaimRefused(Exception):
     """--claim-port 不成立（端口归别的审阅、范围不对、台账不可用）：不启动，免得占了别人的地址。"""
 
 
-def _others_ports(rid: str | None) -> dict[int, str]:
+def _reserved_port_message(port: int, owner: str) -> str:
+    if owner == VAULT_PORT_OWNER:
+        return T("vault.err.reserved-port", port=port)
+    if owner == HOST_KIND_OVERVIEW:
+        return T("serve.bind.skipReservedHome", port=port)
+    return T("serve.bind.skipReserved", port=port, rid=owner[:8])
+
+
+def _candidate_ports(port: int, tries: int, avoid: dict[int, str]):
+    """Skip the entire vault reservation without using up the ordinary fallback attempts."""
+    for candidate in range(port, 65536):
+        if tries == 0:
+            break
+        yield candidate
+        if avoid.get(candidate) != VAULT_PORT_OWNER:
+            tries -= 1
+
+
+@contextlib.contextmanager
+def _port_binding_reservations():
+    with contextlib.ExitStack() as stack:
+        try:
+            pool = stack.enter_context(ledger.port_binding_reservations())
+        except (ledger.LedgerError, OSError):
+            if vault.has_artifacts():
+                raise vault.VaultError("operation-failed") from None
+            pool = range(0)
+        yield pool
+
+
+def _others_ports(rid: str | None, *, root: Path | None = None) -> dict[int, str]:
     """别的审阅的专属端口与首页保留端口（台账读不了就只能空着）。复制来的副本连原审阅（同一标识）的端口也要避开，所以 rid 传 None。"""
     try:
-        owners = ledger.owners()
+        owners = ledger.owners(root=root)
+        if root is not None:
+            return {pt: k for pt, k in owners.items() if k != rid}
+        for port in ledger.vault_port_range():
+            owners[port] = VAULT_PORT_OWNER
         reserved = ledger.overview_reserved_port()
         # 旧副本的同号登记优先于首页保留记录，当前审阅拥有该端口时也一样。
         if reserved is not None:
             owners.setdefault(reserved, HOST_KIND_OVERVIEW)
         return {pt: k for pt, k in owners.items() if k != rid}
     except (ledger.LedgerError, OSError):
+        if root is not None or vault.has_artifacts():
+            raise vault.VaultError("operation-failed") from None
         return {}
 
 
 def plan_port(
-    review_dir: Path, rid: str | None, port: int | None, claim: int | None
+    review_dir: Path, rid: str | None, port: int | None, claim: int | None, *, root: Path | None = None
 ) -> tuple[int, int | None, dict[int, str]]:
     """决定本次先试哪个端口。返回 (首选端口, 专属端口, 要避开的别人的专属端口)。
 
@@ -2816,20 +3301,35 @@ def plan_port(
     但仍避开台账里别人的专属端口，只给警告。
     """
     fallback = port or DEFAULT_PORT
+    pool = ledger.vault_port_range() if root is not None else None
+    if pool is not None:
+        if not rid:
+            raise vault.VaultError("invalid-review")
+        if not pool or (port is not None and port not in pool):
+            raise vault.VaultError("invalid-review-port")
     if claim and not rid:
         raise ClaimRefused(T("serve.port.claimNoRid"))
     if not rid:
         print(T("serve.port.noRid"), file=sys.stderr)
         return fallback, None, _others_ports(None)
+    if root is not None:
+        try:
+            already_registered = ledger.get(rid, root=root) is not None
+        except (ledger.LedgerError, OSError):
+            raise vault.VaultError("operation-failed") from None
+        if not already_registered:
+            vault_reviews.require_materials(review_dir)
     if claim:
         try:
-            ledger.claim_port(rid, review_dir, claim)
+            ledger.claim_port(rid, review_dir, claim, root=root, port_pool=pool)
         except (ledger.LedgerError, OSError) as e:
             raise ClaimRefused(str(e)) from None
         print(T("serve.port.claimed", port=claim), file=sys.stderr)
     try:
-        ledger.register(rid, review_dir)
-        owned = (ledger.get(rid) or {}).get("port")
+        ledger.register(rid, review_dir, root=root)
+        owned = (ledger.get(rid, root=root) or {}).get("port")
+        if owned and pool is not None and owned not in pool:
+            raise vault.VaultError("invalid-review-port")
         if not owned:
             info = read_status(review_dir)
             running = (
@@ -2840,15 +3340,21 @@ def plan_port(
                 found = probe(p, timeout=0.5)
                 return found is None or same_dir(found, review_dir)
 
-            owned = ledger.assign_port(rid, review_dir, prefer=running, is_free=free)
+            owned = ledger.assign_port(rid, review_dir, prefer=running, is_free=free, root=root, port_pool=pool)
             print(T("serve.port.owned", port=owned), file=sys.stderr)
+    except ledger.VaultPortsUnavailable:
+        raise vault.VaultError("review-ports-exhausted") from None
     except ledger.CopiedDir as e:
+        if root is not None:
+            raise ClaimRefused(str(e)) from None
         print(T("serve.port.copied", detail=e, port=fallback), file=sys.stderr)
         return fallback, None, _others_ports(None)
     except (ledger.LedgerError, OSError) as e:
+        if root is not None:
+            raise vault.VaultError("operation-failed") from None
         print(T("serve.port.fallback", detail=e, port=fallback), file=sys.stderr)
         return fallback, None, _others_ports(rid)
-    return (port if port else owned), owned, _others_ports(rid)
+    return (port if port else owned), owned, _others_ports(rid, root=root)
 
 
 def serve(
@@ -2884,9 +3390,27 @@ def serve(
         except OSError:
             print(T("serve.serve.updateRestart"), file=sys.stderr)
             return 6
-        return _serve_locked(
-            review_dir, port, open_browser, debug, on_handoff, claim, locale, overview_start, hook_cwd, overview_under
-        )
+        try:
+            with contextlib.ExitStack() as startup:
+                root = startup.enter_context(vault_reviews.operation(review_dir))
+                return _serve_locked(
+                    review_dir,
+                    port,
+                    open_browser,
+                    debug,
+                    on_handoff,
+                    claim,
+                    locale,
+                    overview_start,
+                    hook_cwd,
+                    overview_under,
+                    startup=startup,
+                    lifetime=stack,
+                    root=root,
+                )
+        except vault.VaultError as exc:
+            print(f"{exc.code}: {exc.message()}", file=sys.stderr)
+            return 2
 
 
 def _serve_locked(
@@ -2900,6 +3424,10 @@ def _serve_locked(
     overview_start: str | None = None,
     hook_cwd: str | None = None,
     overview_under: Path | None = None,
+    *,
+    startup: contextlib.ExitStack,
+    lifetime: contextlib.ExitStack,
+    root: Path | None,
 ) -> int:
     review_dir = review_dir.resolve()
     set_locale(locale or cli_locale(None, review_dir))
@@ -2930,8 +3458,11 @@ def _serve_locked(
         print(T("serve.serve.copiedHint", orig=orig, dir=review_dir), file=sys.stderr)
     rid = m.get("reviewId")
     with review_stop.operation(review_dir) if rid else contextlib.nullcontext():
+        if not (review_dir / "index.html").is_file():  # 等锁期间，目录可能已被移进保险箱
+            print(T("serve.serve.noIndex", dir=review_dir), file=sys.stderr)
+            return 2
         try:
-            first, owned, avoid = plan_port(review_dir, rid, port, claim)
+            first, owned, avoid = plan_port(review_dir, rid, port, claim, root=root)
         except ClaimRefused as e:
             print(T("serve.serve.claimRefused", port=claim, detail=e), file=sys.stderr)
             return 2
@@ -2939,16 +3470,20 @@ def _serve_locked(
             print(T("serve.err.overviewStartFailed"), file=sys.stderr)
             return 3
         try:
-            server, running_url, trail = bind(
-                review_dir,
-                first,
-                debug,
-                tries=1 if overview_start else PORT_TRIES,
-                on_handoff=on_handoff,
-                avoid=avoid,
-                locale=i18n.current_locale(),
-                hook_cwd=hook_cwd,
-            )
+            with _port_binding_reservations() as vault_ports:
+                if root is None:
+                    avoid.update(dict.fromkeys(vault_ports, VAULT_PORT_OWNER))
+                server, running_url, trail = bind(
+                    review_dir,
+                    first,
+                    debug,
+                    tries=1 if overview_start else PORT_TRIES,
+                    on_handoff=on_handoff,
+                    avoid=avoid,
+                    locale=i18n.current_locale(),
+                    hook_cwd=hook_cwd,
+                    allowed_ports=vault_ports if root is not None else None,
+                )
         except StaleServer as e:
             print(T("serve.serve.stale", detail=e), file=sys.stderr)
             return 6
@@ -2972,6 +3507,12 @@ def _serve_locked(
             elif not owned and server.port != first:
                 print(T("serve.port.firstBusy", first=first, port=server.port), file=sys.stderr)
             if rid:
+                if vault.supported():
+                    try:
+                        lifetime.enter_context(fsutil.flocked(review_dir / vault_reviews.SERVING_LOCK, nofollow=True))
+                    except OSError as exc:
+                        server.server_close()
+                        raise vault.VaultError("operation-failed") from exc
                 server.shutdown_complete = threading.Event()
                 review_stop.start(review_dir)
                 review_stop.configure_hooks(review_dir, bool(server.on_handoff))
@@ -3027,6 +3568,7 @@ def _serve_locked(
         threading.Timer(0.3, webbrowser.open, args=(url,)).start()
     try:
         with _windows_stop_event(server):
+            startup.close()
             server.serve_forever(poll_interval=0.3)
     except KeyboardInterrupt:
         pass
@@ -3056,7 +3598,7 @@ def status(review_dir: Path, locale: str | None = None) -> int:
     out["reviewId"] = m.get("reviewId")
     out["name"] = ledger.review_name(m) or None
     try:
-        e = ledger.get(out["reviewId"]) if out["reviewId"] else None
+        e = ledger.get(out["reviewId"], root=vault_reviews.review_root(review_dir)) if out["reviewId"] else None
         out["owned_port"] = (e or {}).get("port")
     except (ledger.LedgerError, OSError) as err:
         out["owned_port"] = T("serve.status.ledgerDown", detail=err)
@@ -3309,9 +3851,13 @@ def list_reviews(under: Path | None, as_json: bool, locale: str | None = None) -
         print(T("serve.msg.error", detail=f"Unsupported UNC or device path: {under}"), file=sys.stderr)
         return 2
     try:
-        items = ledger.entries()
+        with vault_reviews.lifecycle_read():
+            items = vault_reviews.entries()
     except (ledger.LedgerError, OSError) as e:
         print(T("serve.msg.error", detail=e), file=sys.stderr)
+        return 2
+    except vault.VaultError as exc:
+        print(f"{exc.code}: {exc.message()}", file=sys.stderr)
         return 2
     root = under.expanduser().resolve() if under else None
     rows = [
@@ -3366,9 +3912,12 @@ def list_reviews(under: Path | None, as_json: bool, locale: str | None = None) -
 def forget(key: str, locale: str | None = None) -> int:
     set_locale(locale or cli_locale(None))
     try:
-        rid, e = ledger.forget(key)
+        rid, e = vault_reviews.forget(key)
     except (ledger.LedgerError, OSError) as err:
         print(T("serve.msg.error", detail=err), file=sys.stderr)
+        return 2
+    except vault.VaultError as exc:
+        print(f"{exc.code}: {exc.message()}", file=sys.stderr)
         return 2
     print(
         T("serve.msg.forgetDone", rid=rid, dir=e["dir"])
@@ -3421,9 +3970,11 @@ def prune(
 def resolve_arg(arg: str) -> Path:
     """审阅目录参数也接受审阅标识（或至少 4 位的前缀）：从台账里查目录。"""
     try:
-        return ledger.resolve_dir(arg)
+        return vault_reviews.resolve_dir(arg)
     except (ledger.LedgerError, OSError) as e:
         raise SystemExit(T("serve.msg.error", detail=e)) from None
+    except vault.VaultError as exc:
+        raise SystemExit(T("serve.msg.error", detail=exc.message())) from None
 
 
 # ---------- 自检 ----------
@@ -3817,6 +4368,18 @@ def check(locale: str | None = None) -> int:
                     s == expected and "access-control-allow-origin" not in h,
                     T("serve.check.overviewGuard", guard=guard, status=s),
                 )
+                for vault_path, vault_body in (
+                    ("/api/vault/unlock", {"password": "synthetic-check-pass"}),
+                    ("/api/vault/move-in", {"reviewId": "0" * 16}),
+                    ("/api/vault/move-out", {"reviewId": "0" * 16, "to": "/synthetic-check-pass"}),
+                ):
+                    sv, hv, bv = _req(home_port, "POST", vault_path, headers, vault_body)
+                    ok(
+                        sv == expected
+                        and "access-control-allow-origin" not in hv
+                        and b"synthetic-check-pass" not in bv,
+                        T("serve.check.overviewVaultGuard", path=vault_path, guard=guard, status=sv),
+                    )
             # 审阅专属路由与台账外标识：稳定原因码；进程创建哨兵在进程边界兜底
             with patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected overview child")) as spawned:
                 s, _, raw = _req(home_port, "GET", "/api/notes", hg)
@@ -4019,7 +4582,7 @@ def check(locale: str | None = None) -> int:
     return 1 if failed else 0
 
 
-def _stop_review_from_cli(review_dir: Path, timeout: float) -> dict[str, Any]:
+def _stop_review_from_cli(review_dir: Path, timeout: float, *, wait_for_exit: bool = False) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     with review_stop.stop_attempt(review_dir, deadline=deadline) as owns_attempt:
         state = review_stop.load(review_dir)
@@ -4046,7 +4609,7 @@ def _stop_review_from_cli(review_dir: Path, timeout: float) -> dict[str, Any]:
             review_stop.mark(review_dir, "hooks", "incomplete", "background-hooks-unconfirmed")
             return review_stop.mark(review_dir, "http", "incomplete", "http-status-unconfirmed")
 
-    return _request_live_review_stop(review_dir, port, state, deadline)
+    return _request_live_review_stop(review_dir, port, state, deadline, wait_for_exit=wait_for_exit)
 
 
 def _request_live_review_stop(
@@ -4130,7 +4693,12 @@ def main(argv: list[str] | None = None) -> int:
         d = resolve_arg(a.dir)
         # 目录解析出来后还有一级兜底：审阅里保存的 locale
         set_locale(cli_locale(locale_choice, d))
-        return status(d, locale=i18n.current_locale())
+        try:
+            with vault_reviews.operation(d):
+                return status(d, locale=i18n.current_locale())
+        except vault.VaultError as exc:
+            print(f"{exc.code}: {exc.message()}", file=sys.stderr)
+            return 2
     if rest[:1] in (["stop"], ["stop-status"]):
         ap = i18n.LocalizedParser(
             prog="serve.py stop", add_help=False, description=T("serve.desc.stop"), keys=ERROR_KEYS, translate=T
@@ -4142,11 +4710,15 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument("--timeout", type=float, default=10.0, help=T("serve.opt.stopTimeout"))
         a = ap.parse_args(rest[1:])
         try:
-            d = ledger.resolve_dir(a.dir).resolve()
-            set_locale(cli_locale(locale_choice, d))
-            return stop_review_command(d, query=a.status or rest[0] == "stop-status", timeout=a.timeout)
+            d = vault_reviews.resolve_dir(a.dir)
+            with vault_reviews.operation(d):
+                set_locale(cli_locale(locale_choice, d))
+                return stop_review_command(d, query=a.status or rest[0] == "stop-status", timeout=a.timeout)
         except (ledger.LedgerError, OSError, ValueError) as error:
             print(T("serve.msg.error", detail=error), file=sys.stderr)
+            return 2
+        except vault.VaultError as exc:
+            print(f"{exc.code}: {exc.message()}", file=sys.stderr)
             return 2
     if rest[:1] == ["list"]:
         ap = i18n.LocalizedParser(

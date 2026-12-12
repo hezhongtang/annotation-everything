@@ -31,6 +31,8 @@ import fsutil
 import i18n
 import ledger
 import notes_store as store
+import vault
+import vault_reviews
 from build_viewer import BuildError, resolve_sources
 
 MAX_PACKAGE = 256 * 1024 * 1024
@@ -598,73 +600,80 @@ def writeback(
 ) -> dict:
     """公开入口：验证整组修改并写入（或预演），返回文件、备份、逐条修改和警告；不改批注。"""
     review = Path(review).resolve()
-    manifest = ledger.read_manifest(review)
-    if not manifest or ledger.unsupported_format(manifest) or (manifest.get("format") or {}).get("report") != "docx":
-        raise EditError("review")
-    try:
-        source = resolve_sources(review, manifest)["report"]
-    except BuildError:
-        raise EditError("source") from None
-    if source is None:
-        raise EditError("source")
-    fingerprint = (manifest.get("docx") or {}).get("fingerprint", "")
-    with store.locked(review):
+    with vault_reviews.operation(review) as vault_root:
+        manifest = ledger.read_manifest(review)
         if (
-            replacement is not None
-            and batch is not None
-            and not any(i.get("seq") == batch for i in store.handoff_load(review)["items"])
+            not manifest
+            or ledger.unsupported_format(manifest)
+            or (manifest.get("format") or {}).get("report") != "docx"
         ):
-            raise EditError("batch", str(batch))
-        edits = [replacement] if replacement is not None else _selection(review, batch, ids)
-        if not edits:
-            raise EditError("empty")
-        raw = _source_check(source, fingerprint)
-        stale = [
-            EditError("anchor", item=e.get("id", ""))
-            for e in edits
-            if e.get("anchor") and e["anchor"].get("fp") != fingerprint
-        ]
-        if stale:
-            raise SelectionError(stale)
-        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-            main, xml, restrictions, tracked = inspect_package(zf, allow_untracked)
-        document, expected = edit_document(xml, edits, restrictions)
-        packed = repack(raw, main, document)
-        destination = Path(output).absolute() if output else source
-        separate = destination != source
-        if destination.is_symlink() or (separate and destination.exists()):
-            raise EditError("output", str(destination))
-        result = {
-            "source": str(source),
-            "output": str(destination),
-            "dryRun": dry_run,
-            "backup": None,
-            "ids": [e.get("id", "") for e in edits],
-            "paragraphs": sorted(expected),
-            "warnings": ["untracked"] if tracked else [],
-        }
-        if dry_run:
-            _validate(io.BytesIO(packed), raw, main, document, expected)
-            return result
-        # 先留下可靠原件；后续写入、fsync、校验或 replace 失败都不删除备份。
-        result["backup"] = str(_backup(review, batch or 0, raw, writeback="docx-writeback", suffix=".docx"))
-        fd, temp_name = tempfile.mkstemp(prefix="." + destination.name + "-", suffix=".tmp", dir=destination.parent)
-        temp = Path(temp_name)
+            raise EditError("review")
         try:
-            with os.fdopen(fd, "wb") as fh:
-                if not separate and hasattr(os, "fchmod"):
-                    os.fchmod(fh.fileno(), stat.S_IMODE(source.stat().st_mode))
-                fh.write(packed)
-                fh.flush()
-                os.fsync(fh.fileno())
-            _validate(temp, raw, main, document, expected)
-            _source_check(source, fingerprint)  # Word 或别的进程在准备期间动过源文件就拒绝提交
-            if separate and destination.exists():
+            source = resolve_sources(review, manifest)["report"]
+        except BuildError:
+            raise EditError("source") from None
+        if source is None:
+            raise EditError("source")
+        fingerprint = (manifest.get("docx") or {}).get("fingerprint", "")
+        with store.locked(review):
+            if (
+                replacement is not None
+                and batch is not None
+                and not any(i.get("seq") == batch for i in store.handoff_load(review)["items"])
+            ):
+                raise EditError("batch", str(batch))
+            edits = [replacement] if replacement is not None else _selection(review, batch, ids)
+            if not edits:
+                raise EditError("empty")
+            raw = _source_check(source, fingerprint)
+            stale = [
+                EditError("anchor", item=e.get("id", ""))
+                for e in edits
+                if e.get("anchor") and e["anchor"].get("fp") != fingerprint
+            ]
+            if stale:
+                raise SelectionError(stale)
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                main, xml, restrictions, tracked = inspect_package(zf, allow_untracked)
+            document, expected = edit_document(xml, edits, restrictions)
+            packed = repack(raw, main, document)
+            destination = Path(output).absolute() if output else source
+            if vault_root is not None and not vault.contains_path(destination):
+                raise vault.VaultError("unsafe-path")
+            separate = destination != source
+            if destination.is_symlink() or (separate and destination.exists()):
                 raise EditError("output", str(destination))
-            _replace_file(temp, destination)
-        finally:
-            temp.unlink(missing_ok=True)
-        return result
+            result = {
+                "source": str(source),
+                "output": str(destination),
+                "dryRun": dry_run,
+                "backup": None,
+                "ids": [e.get("id", "") for e in edits],
+                "paragraphs": sorted(expected),
+                "warnings": ["untracked"] if tracked else [],
+            }
+            if dry_run:
+                _validate(io.BytesIO(packed), raw, main, document, expected)
+                return result
+            # 先留下可靠原件；后续写入、fsync、校验或 replace 失败都不删除备份。
+            result["backup"] = str(_backup(review, batch or 0, raw, writeback="docx-writeback", suffix=".docx"))
+            fd, temp_name = tempfile.mkstemp(prefix="." + destination.name + "-", suffix=".tmp", dir=destination.parent)
+            temp = Path(temp_name)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    if not separate and hasattr(os, "fchmod"):
+                        os.fchmod(fh.fileno(), stat.S_IMODE(source.stat().st_mode))
+                    fh.write(packed)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _validate(temp, raw, main, document, expected)
+                _source_check(source, fingerprint)  # Word 或别的进程在准备期间动过源文件就拒绝提交
+                if separate and destination.exists():
+                    raise EditError("output", str(destination))
+                _replace_file(temp, destination)
+            finally:
+                temp.unlink(missing_ok=True)
+            return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -738,6 +747,9 @@ def main(argv: list[str] | None = None) -> int:
         if result["backup"] and not a.json:
             print(t("docx.edit.backup", path=result["backup"]))
         return 0
+    except vault.VaultError as exc:
+        print(f"{exc.code}: {t(f'vault.err.{exc.code}')}", file=sys.stderr)
+        return 2
     except (EditError, dr.DocxError, BuildError, OSError, ValueError, KeyError, zipfile.BadZipFile, zlib.error) as exc:
         errors = exc.errors if isinstance(exc, SelectionError) else [exc]
         for error in errors:

@@ -142,6 +142,10 @@ def parse_receipt(receipt):
 
 
 def return_suggestions(review, seq, receipt, harness=None, session=None):
+    import vault
+
+    if vault.contains_path(Path(review)):
+        raise vault.VaultError("private-word")
     summary, suggestions = parse_receipt(receipt)
     require(type(seq) is int and len(suggestions) <= 100, "invalid-word-suggestions")
     with store.locked(review):
@@ -342,6 +346,11 @@ def main(argv=None):
     parser.add_argument("--session")
     args = parser.parse_args(argv)
     try:
+        import i18n
+        import vault
+
+        if vault.contains_path(args.review):
+            raise vault.VaultError("private-word")
         with args.input.open("rb") as source:
             data = source.read(MAX_BYTES + 1)
         require(len(data) <= MAX_BYTES)
@@ -352,6 +361,10 @@ def main(argv=None):
             result["summary"] = summary
         print(json.dumps(result))
         return 0
+    except vault.VaultError as exc:
+        lang = i18n.cli_locale(None)
+        print(f"{exc.code}: {i18n.Translator(lang)(f'vault.err.{exc.code}')}", file=sys.stderr)
+        return 2
     except (ValueError, OSError, TypeError, KeyError, RecursionError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

@@ -52,6 +52,7 @@ skills.json
 .annotation-wait.*.json
 .annotation-listener.*.lock
 .annotation-server.json
+.annotation-serving.lock
 .annotation-stop.json
 .annotation-stop.lock
 .annotation-stop-operation.lock
