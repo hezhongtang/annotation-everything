@@ -448,6 +448,8 @@ class Vault:
             return VaultStatus(True, False)
 
     def unlock(self, password: str) -> VaultStatus:
+        import vault_daemon
+
         secret = _password_bytes(password)
         with self.operation_lock():
             status = self.status()
@@ -459,20 +461,28 @@ class Vault:
                 self._volume.attach(self.image, self.mount, secret)
             except OSError:
                 raise VaultError("unlock-failed") from None
-            return VaultStatus(True, True)
+        if getattr(self._held, "pid", None) is None:
+            vault_daemon.start(self.home)
+        return VaultStatus(True, True)
 
     def lock(self) -> VaultStatus:
+        import vault_daemon
+
         with self.operation_lock():
             status = self.status()
             if not status.exists:
                 raise VaultError("absent")
             if not status.unlocked:
-                return status
-            try:
-                self._volume.detach(self.image, self.mount)
-            except OSError:
-                raise VaultError("lock-failed") from None
-            return VaultStatus(True, False)
+                already_locked = True
+            else:
+                already_locked = False
+                try:
+                    self._volume.detach(self.image, self.mount)
+                except OSError:
+                    raise VaultError("lock-failed") from None
+        if getattr(self._held, "pid", None) is None:
+            vault_daemon.stop(self.home)
+        return status if already_locked else VaultStatus(True, False)
 
     def require_locked(self) -> VaultStatus:
         status = self.status()
@@ -494,6 +504,7 @@ class Vault:
 
     def destroy(self) -> VaultStatus:
         import ledger
+        import vault_daemon
 
         with self.operation_lock():
             self.require_locked()
@@ -502,6 +513,10 @@ class Vault:
                     self.mount.rmdir()
                 shutil.rmtree(self.image)
                 ledger.release_vault_ports(root=self.home)
+                with contextlib.suppress(OSError):
+                    (self.home / vault_daemon.STATE_FILE).unlink(missing_ok=True)
             except (OSError, ledger.LedgerError):
                 raise VaultError("destroy-failed") from None
-            return VaultStatus(False, False)
+        if getattr(self._held, "pid", None) is None:
+            vault_daemon.stop(self.home)
+        return VaultStatus(False, False)

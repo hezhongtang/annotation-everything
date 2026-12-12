@@ -26,6 +26,7 @@ LEDGER_MODULES = {
     "review_overview",
     "review_stop",
     "vault",
+    "vault_daemon",
     "vault_reviews",
     "video_engines",
 }
@@ -72,6 +73,8 @@ class LedgerIsolationContractTests(unittest.TestCase):
             "from build_viewer import main",
             "import vault",
             "from vault import Vault",
+            "import vault_daemon",
+            "from vault_daemon import status",
             "import vault_reviews",
             "from vault_reviews import resolve_dir",
             "import video_engines",

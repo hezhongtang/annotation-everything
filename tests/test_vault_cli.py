@@ -52,6 +52,10 @@ class _VaultCLITestCase(unittest.TestCase):
                     timeout=30,
                 )
             self.assertFalse(self.mount.is_mount(), f"合成保险箱仍挂载在 {self.mount}")
+        elif (self.home / ".vault-daemon.json").exists():
+            # 清理后台守护进程，避免解锁态结束的测试遗留孤儿进程
+            self.env["AE_VAULT_FAKE_BUSY"] = "0"
+            self.run_ae("vault", "lock")
         shutil.rmtree(self.root)
 
     def run_ae(self, *args, input_text=""):
@@ -119,7 +123,13 @@ class _VaultCLITestCase(unittest.TestCase):
     def assert_status(self, *, exists, unlocked):
         status = self.run_ae("vault", "status", "--json")
         self.assertEqual(status.returncode, 0, status.stderr)
-        self.assertEqual(json.loads(status.stdout), {"exists": exists, "unlocked": unlocked})
+        payload = json.loads(status.stdout)
+        self.assertEqual(
+            {"exists": payload["exists"], "unlocked": payload["unlocked"]}, {"exists": exists, "unlocked": unlocked}
+        )
+        self.assertIn("idleTimeoutMinutes", payload)
+        self.assertIn("idleTimeoutSeconds", payload)
+        self.assertIn("daemon", payload)
 
 
 @unittest.skipUnless(os.name == "posix", "假保险箱用例需要 POSIX")
@@ -127,7 +137,12 @@ class VaultCLI(_VaultCLITestCase):
     def test_status_without_a_vault_does_not_create_storage(self):
         result = self.run_ae("vault", "status", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"exists": False, "unlocked": False})
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["exists"], False)
+        self.assertEqual(payload["unlocked"], False)
+        self.assertEqual(payload["idleTimeoutMinutes"], 30)
+        self.assertEqual(payload["idleTimeoutSeconds"], 1800)
+        self.assertEqual(payload["daemon"], {"running": False, "pid": None, "unlockedAt": None})
         self.assertFalse(self.home.exists())
 
     def test_create_requires_disclosure_confirmation_and_matching_passwords(self):
@@ -154,7 +169,10 @@ class VaultCLI(_VaultCLITestCase):
         self.assertNotIn(password, output)
         status = self.run_ae("vault", "status", "--json")
         self.assertEqual(status.returncode, 0, status.stderr)
-        self.assertEqual(json.loads(status.stdout), {"exists": True, "unlocked": False})
+        payload = json.loads(status.stdout)
+        self.assertEqual(
+            {"exists": payload["exists"], "unlocked": payload["unlocked"]}, {"exists": True, "unlocked": False}
+        )
 
         duplicate = self.run_ae("vault", "create")
         self.assertNotEqual(duplicate.returncode, 0)
@@ -229,7 +247,7 @@ class VaultCLI(_VaultCLITestCase):
     @unittest.skipUnless(sys.platform == "linux", "检查 Linux 默认后端")
     def test_linux_production_vault_commands_are_unsupported(self):
         self.env.pop("AE_VAULT_BACKEND")
-        for action in ("create", "unlock", "lock", "status", "passwd", "destroy"):
+        for action in ("create", "unlock", "lock", "status", "config", "passwd", "destroy"):
             with self.subTest(action=action):
                 result = self.run_ae("vault", action)
                 self.assertNotEqual(result.returncode, 0)

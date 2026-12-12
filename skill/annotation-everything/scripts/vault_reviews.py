@@ -214,51 +214,57 @@ def lock(box: vault.Vault, *, timeout: float = 10.0) -> vault.VaultStatus:
     import notes_store
     import review_stop
     import serve
+    import vault_daemon
 
     with box.operation_lock():
         if not box.status().unlocked:
-            return box.lock()
-        failed: list[dict] = []
-        try:
-            registered = ledger.entries(root=box.mount)
-        except (OSError, ledger.LedgerError):
-            raise vault.VaultError("review-ledger-unavailable") from None
-        for rid, entry in registered.items():
-            directory = Path(entry["dir"])
-            name = rid
+            result = box.lock()
+        else:
+            failed: list[dict] = []
             try:
-                if review_root(directory, box.home) != box.mount:
-                    raise vault.VaultError("unsafe-path")
-                if not directory.is_dir():
-                    continue  # Forgettable ledger entry. No directory can be stopped.
-                manifest = ledger.read_manifest(directory)
-                name = ledger.review_name(manifest) or rid
-                if manifest.get("reviewId") != rid:
-                    raise ValueError("review identity mismatch")
-                state = review_stop.status(directory, manifest=manifest)
-                info = serve.read_status(directory) or {}
-                running = type(info.get("pid")) is int and ledger.pid_alive(info["pid"])
-                handoff = notes_store.handoff_state(directory, full=False, manifest=manifest)
-                if (
-                    state["state"] not in ("stopping", "incomplete")
-                    and not running
-                    and not serve.read_wait(directory)
-                    and not handoff.get("error")
-                    and not handoff.get("claimed")
-                    and not handoff.get("reviewing")
-                    and not analysis_store.agent_busy(directory)
-                ):
-                    continue
-                state = serve._stop_review_from_cli(directory, timeout, wait_for_exit=True)
-                if state["state"] != "stopped":
-                    reasons = review_stop.public_snapshot(state)["incompleteReasons"]
-                    failed.append({"reviewId": rid, "name": name, "reasons": reasons or {"request": "stop-incomplete"}})
-                elif running:
-                    exit_deadline = time.monotonic() + min(2.0, timeout)
-                    while ledger.pid_alive(info["pid"]) and time.monotonic() < exit_deadline:
-                        time.sleep(0.02)
-            except (OSError, ValueError, vault.VaultError):
-                failed.append({"reviewId": rid, "name": name, "reasons": {"request": "review-stop-unavailable"}})
-        if failed:
-            raise vault.VaultError("reviews-not-stopped", reviews=failed)
-        return box.lock()
+                registered = ledger.entries(root=box.mount)
+            except (OSError, ledger.LedgerError):
+                raise vault.VaultError("review-ledger-unavailable") from None
+            for rid, entry in registered.items():
+                directory = Path(entry["dir"])
+                name = rid
+                try:
+                    if review_root(directory, box.home) != box.mount:
+                        raise vault.VaultError("unsafe-path")
+                    if not directory.is_dir():
+                        continue  # Forgettable ledger entry. No directory can be stopped.
+                    manifest = ledger.read_manifest(directory)
+                    name = ledger.review_name(manifest) or rid
+                    if manifest.get("reviewId") != rid:
+                        raise ValueError("review identity mismatch")
+                    state = review_stop.status(directory, manifest=manifest)
+                    info = serve.read_status(directory) or {}
+                    running = type(info.get("pid")) is int and ledger.pid_alive(info["pid"])
+                    handoff = notes_store.handoff_state(directory, full=False, manifest=manifest)
+                    if (
+                        state["state"] not in ("stopping", "incomplete")
+                        and not running
+                        and not serve.read_wait(directory)
+                        and not handoff.get("error")
+                        and not handoff.get("claimed")
+                        and not handoff.get("reviewing")
+                        and not analysis_store.agent_busy(directory)
+                    ):
+                        continue
+                    state = serve._stop_review_from_cli(directory, timeout, wait_for_exit=True)
+                    if state["state"] != "stopped":
+                        reasons = review_stop.public_snapshot(state)["incompleteReasons"]
+                        failed.append(
+                            {"reviewId": rid, "name": name, "reasons": reasons or {"request": "stop-incomplete"}}
+                        )
+                    elif running:
+                        exit_deadline = time.monotonic() + min(2.0, timeout)
+                        while ledger.pid_alive(info["pid"]) and time.monotonic() < exit_deadline:
+                            time.sleep(0.02)
+                except (OSError, ValueError, vault.VaultError):
+                    failed.append({"reviewId": rid, "name": name, "reasons": {"request": "review-stop-unavailable"}})
+            if failed:
+                raise vault.VaultError("reviews-not-stopped", reviews=failed)
+            result = box.lock()
+    vault_daemon.stop(box.home)
+    return result
