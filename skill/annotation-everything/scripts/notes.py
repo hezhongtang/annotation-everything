@@ -47,6 +47,8 @@ import ledger  # noqa: E402
 import notes_store as store  # noqa: E402
 import pptx_reader  # noqa: E402
 import review_stop  # noqa: E402
+import vault  # noqa: E402
+import vault_reviews  # noqa: E402
 import video_review  # noqa: E402
 import video_source  # noqa: E402
 import wakeup  # noqa: E402
@@ -1493,10 +1495,19 @@ def _main_locked(argv: list[str] | None = None) -> int:
         for extra in (getattr(a, "file", None), getattr(a, "out", None), getattr(a, "movie", None), receipt_extra):
             if extra is not None and fsutil.is_unc_or_device_path(extra, allow_local_extended=True):
                 raise ledger.LedgerError(f"Unsupported UNC or device path: {extra}")
-        d = ledger.resolve_dir(a.dir).resolve()  # 也接受审阅标识（或至少 4 位前缀）：从台账查目录
+        d = vault_reviews.resolve_dir(a.dir)
+        with contextlib.ExitStack() as access:
+            root = access.enter_context(vault_reviews.operation(d))
+            return _run_notes(a, d.resolve(), t, root, access)
+    except vault.VaultError as exc:
+        print(f"{exc.code}: {t(f'vault.err.{exc.code}')}", file=sys.stderr)
+        return 2
     except (ledger.LedgerError, OSError) as e:
         print(t("cli.notes.error", reason=e), file=sys.stderr)
         return 2
+
+
+def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -> int:
     # 打错目录时不要悄悄新建一个空审阅目录
     if not d.is_dir() or not any((d / f).exists() for f in ("review.json", "index.html", store.NOTES_FILE)):
         print(t("cli.notes.notReview", path=d), file=sys.stderr)
@@ -1517,7 +1528,11 @@ def _main_locked(argv: list[str] | None = None) -> int:
             return 2
     t = cli_text(lang)
     ledger.set_locale(lang)
-    warn = ledger.try_register(manifest.get("reviewId"), d)
+    if root is not None:
+        rid = manifest.get("reviewId")
+        if not rid or ledger.get(rid, root=root) is None:
+            vault_reviews.require_materials(d, manifest)
+    warn = ledger.try_register(manifest.get("reviewId"), d, root=root)
     if warn:
         print(t("cli.notes.warning", reason=warn), file=sys.stderr)
 
@@ -1626,7 +1641,7 @@ def _main_locked(argv: list[str] | None = None) -> int:
         if src_rid and mine and src_rid != mine and not a.force:
             other = ""
             try:
-                e = ledger.get(src_rid)
+                e = vault_reviews.get(src_rid)
                 other = t("cli.notes.import.otherLocation", path=e["dir"]) if e else ""
             except (ledger.LedgerError, OSError):
                 pass
@@ -1728,6 +1743,7 @@ def _main_locked(argv: list[str] | None = None) -> int:
             session=a.session,
             manifest=manifest,
             events=a.events,
+            admitted=access.close if root is not None else None,
         )
     if a.cmd == "analysis":
         try:
@@ -2784,6 +2800,7 @@ def wait(
     session: str | None = None,
     manifest: dict[str, Any] | None = None,
     events: str | None = None,
+    admitted: Callable[[], None] | None = None,
 ) -> int:
     """阻塞等待「交给 Agent」提交。已经在等待中的提交（之前没人接收）会立即返回。
 
@@ -2827,7 +2844,11 @@ def wait(
                 return 4
             write_private(mark, json.dumps(first) + "\n")
     except OSError:
+        if admitted is not None:
+            raise vault.VaultError("wait-registration-failed") from None
         mark = None
+    if admitted is not None:
+        admitted()
 
     def _stop(*_a: Any) -> None:  # 后台任务被杀（SIGTERM / SIGHUP / SIGBREAK）也要走 finally 删标记
         raise KeyboardInterrupt

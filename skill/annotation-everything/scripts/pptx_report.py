@@ -17,6 +17,8 @@ from pathlib import Path
 
 import fsutil
 import pptx_reader as pr
+import vault
+import vault_reviews
 
 # review.json 的 format.version：PPT 审阅元数据的版本
 FORMAT_VERSION = 1
@@ -148,13 +150,23 @@ def render_slides(pptx: Path, workdir: Path) -> list[bytes]:
     soffice = find_soffice()
     if not soffice:
         raise PptxReportError("noRenderer")
+    in_vault = vault.contains_path(workdir) or vault.contains_path(pptx)
+    proc_env = None
+    soffice_cmd = [soffice, "--headless", "--norestore"]
+    if in_vault:
+        sub_tmp = workdir / "tmp"
+        sub_tmp.mkdir(mode=0o700, exist_ok=True)
+        proc_env = vault_reviews.subprocess_temp_env(sub_tmp)
+        soffice_cmd.append(f"-env:UserInstallation={(workdir / 'lo-profile').as_uri()}")
+    soffice_cmd.extend(["--convert-to", "pdf", "--outdir", str(workdir), str(pptx)])
     try:
         done = subprocess.run(
-            [soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", str(workdir), str(pptx)],
+            soffice_cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=proc_env,
             timeout=SOFFICE_TIMEOUT,
             check=False,
         )
@@ -177,6 +189,7 @@ def render_slides(pptx: Path, workdir: Path) -> list[bytes]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=proc_env,
             timeout=RASTER_TIMEOUT,
             check=False,
         )
@@ -222,9 +235,15 @@ def font_evidence(pptx: Path, pdf: Path | None) -> dict:
         evidence["installed"] = "failed"
         evidence["warning"] = True
         evidence["error"] = str(exc)
+    proc_env = None
+    temp_root = vault_reviews.temp_dir_for(pptx, pdf)
+    if temp_root is not None:
+        sub_tmp = (pdf.parent / "tmp") if pdf is not None and vault.contains_path(pdf) else temp_root
+        sub_tmp.mkdir(mode=0o700, exist_ok=True)
+        proc_env = vault_reviews.subprocess_temp_env(sub_tmp)
     installed = None
     try:
-        installed, warning = fonts.installed_fonts()
+        installed, warning = fonts.installed_fonts(env=proc_env)
     except fonts.CheckError as exc:
         evidence["installed"] = "failed"
         evidence["warning"] = True
@@ -242,7 +261,7 @@ def font_evidence(pptx: Path, pdf: Path | None) -> dict:
         evidence["review"] = True
     if pdf is not None:
         try:
-            rows, warning = fonts.pdf_fonts(Path(pdf))
+            rows, warning = fonts.pdf_fonts(Path(pdf), env=proc_env)
         except fonts.CheckError as exc:
             evidence["pdf"] = {"error": str(exc)}
             evidence["review"] = True
@@ -308,7 +327,8 @@ def parts(report: Path) -> dict:
     except pr.PptxError as exc:
         raise PptxReportError(exc.code, exc.detail or exc.part) from None
     slides = model["slides"]
-    with tempfile.TemporaryDirectory(prefix="ae-pptx-render-") as raw:
+    temp_root = vault_reviews.temp_dir_for(report)
+    with tempfile.TemporaryDirectory(prefix="ae-pptx-render-", dir=temp_root) as raw:
         workdir = Path(raw)
         images = render_slides(report, workdir)
         if len(images) != len(slides):

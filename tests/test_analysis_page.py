@@ -387,7 +387,7 @@ class AnalysisPageTests(unittest.TestCase):
             [
                 ("function applyFocus(on)", 'document.addEventListener("fullscreenchange"'),
                 (
-                    'document.addEventListener("keydown",e=>{\n  if(overviewShown())return;',
+                    'document.addEventListener("keydown",e=>{\n  if(overviewShown())',
                     "// ---------- Analysis view helpers ----------",
                 ),
             ],

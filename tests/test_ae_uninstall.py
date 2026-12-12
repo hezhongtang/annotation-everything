@@ -269,6 +269,28 @@ class UninstallCliTests(unittest.TestCase):
             self.assertFalse(agent_link(self.home, "codex").exists())
         self.assertEqual(self.snapshot(review), review_before, "审阅目录应逐字节不变")
 
+    def test_uninstall_purge_preserves_vault_artifacts(self):
+        self.env["AE_LOCALE"] = "zh-CN"
+        ledger = self.write_ledger()
+        self.copy_dir.mkdir(parents=True)
+        for name in ("vault.sparsebundle", "mount.noindex"):
+            with self.subTest(artifact=name):
+                artifact = self.ae_home / name
+                artifact.mkdir()
+                marker = artifact / "synthetic.txt"
+                marker.write_text("合成保险箱留存文件", encoding="utf-8")
+                before = self.snapshot(self.ae_home)
+                result = self.run_ae("uninstall", "--purge")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("ae.py vault destroy", result.stderr)
+                self.assertTrue(self.copy_dir.is_dir())
+                self.assertEqual(self.snapshot(self.ae_home), before)
+                artifact.rename(self.root / name)
+        (self.ae_home / ".vault.lock").touch()
+        result = self.run_ae("uninstall", "--purge")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(ledger.exists())
+
     def test_uninstall_purge_refuses_when_review_dir_inside_ledger_home(self):
         self.assertEqual(self.run_ae("install").returncode, 0)
         inside = self.ae_home / "review-inside"

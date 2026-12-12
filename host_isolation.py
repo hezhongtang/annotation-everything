@@ -105,6 +105,11 @@ MODULE_RESOURCES = {
     "tests.test_ae_uninstall": ("host-state",),  # 真实 serve.py + real_ps 用例
     "tests.test_serve_locale": ("host-state",),  # CLI 安全自检短暂启动真实 serve.py
     "tests.test_review_stop": ("host-state",),  # 审阅停止回归启动真实 serve.py
+    "tests.test_vault_reviews": ("host-state",),  # 保险箱审阅启动真实 serve.py、使用共享端口池
+    "tests.test_vault_overview": ("host-state",),  # 总览保险箱启动真实 serve.py 与首页服务、使用共享端口池
+    "tests.test_vault_daemon_doctor": ("host-state",),  # 保险箱守护进程与 doctor 启动真实子进程与 serve.py
+    "tests.test_vault_protection": ("host-state",),  # 隐私审阅保护测试启动真实 serve.py、使用共享端口池
+    "tests.test_vault_move": ("host-state",),  # 移进移出保险箱测试启动真实 serve.py 与首页服务、使用共享端口池
     "tests.test_skill_updates": ("host-state",),  # 更新期间读取真实进程并启动合成审阅服务
     "tests.test_core": ("host-state",),  # ServerTests / StaleServerTests 启动真实 serve.py
     "tests.test_e2e_servers": ("host-state",),  # 真实 serve.py 生命周期

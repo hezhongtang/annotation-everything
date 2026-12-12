@@ -996,56 +996,66 @@ def main(argv=None):
             p.add_argument("--event", choices=list(DELIVERY_EVENTS), required=True)
             p.add_argument("--message-id", required=True)
     args = parser.parse_args(argv)
-    review = ledger.resolve_dir(args.review)
-    if args.command == "bind":
-        if args.adapter == "wait":
-            result = bind_wait(review, args.harness, args.session, args.replace)
-            result = {"state": "bound", **binding_identity(result), "restartRequired": True}
+    import vault_reviews
+
+    review = vault_reviews.resolve_dir(args.review)
+    with vault_reviews.operation(review):
+        if args.command == "bind":
+            if args.adapter == "wait":
+                result = bind_wait(review, args.harness, args.session, args.replace)
+                result = {"state": "bound", **binding_identity(result), "restartRequired": True}
+            else:
+                if not args.thread:
+                    raise ValueError("thread-required: use --thread or CODEX_THREAD_ID")
+                result = bind(review, args.thread, args.socket, args.replace)
+                result = {"state": "bound", "threadId": result["threadId"], "restartRequired": True}
+        elif args.command == "check":
+            binding = load_binding(review)
+            if not binding:
+                raise ValueError("no-agent-binding")
+            if binding["adapter"] == "wait":
+                result = {"adapter": "wait", "receiver": receiver_status(review), "chatReceiptVerified": False}
+            else:
+                with contextlib.closing(DesktopIPC(binding["socketPath"])) as ipc:
+                    result = {"ownerFound": bool(ipc.owner(binding["threadId"])), "chatReceiptVerified": False}
+        elif args.command == "ack":
+            result = acknowledge(review, args.event, args.seq, args.message_id, os.environ.get("CODEX_THREAD_ID"))
+        elif args.command == "deliver":
+            payload = json.load(sys.stdin)
+            binding = load_binding(review)
+            if (
+                not binding
+                or binding["adapter"] != "codex-desktop"
+                or payload.get("bindingId") != binding["bindingId"]
+                or payload.get("app") != "annotation-everything"
+                or payload.get("reviewId") != binding["reviewId"]
+                or Path(payload.get("reviewDir", "")).resolve() != review.resolve()
+            ):
+                raise ValueError("delivery-event-identity-mismatch")
+            result = deliver(
+                review, payload.get("event"), payload.get("seq"), expected_binding=payload.get("bindingId")
+            )
+        elif args.command == "unbind":
+            with dispatch_lock(review), store.locked(review):
+                assert_transferable(review)
+                if (review / BINDING_FILE).exists() or (review / BINDING_FILE).is_symlink():
+                    _read(review / BINDING_FILE)
+                (review / BINDING_FILE).unlink(missing_ok=True)
+            result = {"state": "unconfigured", "restartRequired": True}
         else:
-            if not args.thread:
-                raise ValueError("thread-required: use --thread or CODEX_THREAD_ID")
-            result = bind(review, args.thread, args.socket, args.replace)
-            result = {"state": "bound", "threadId": result["threadId"], "restartRequired": True}
-    elif args.command == "check":
-        binding = load_binding(review)
-        if not binding:
-            raise ValueError("no-agent-binding")
-        if binding["adapter"] == "wait":
-            result = {"adapter": "wait", "receiver": receiver_status(review), "chatReceiptVerified": False}
-        else:
-            with contextlib.closing(DesktopIPC(binding["socketPath"])) as ipc:
-                result = {"ownerFound": bool(ipc.owner(binding["threadId"])), "chatReceiptVerified": False}
-    elif args.command == "ack":
-        result = acknowledge(review, args.event, args.seq, args.message_id, os.environ.get("CODEX_THREAD_ID"))
-    elif args.command == "deliver":
-        payload = json.load(sys.stdin)
-        binding = load_binding(review)
-        if (
-            not binding
-            or binding["adapter"] != "codex-desktop"
-            or payload.get("bindingId") != binding["bindingId"]
-            or payload.get("app") != "annotation-everything"
-            or payload.get("reviewId") != binding["reviewId"]
-            or Path(payload.get("reviewDir", "")).resolve() != review.resolve()
-        ):
-            raise ValueError("delivery-event-identity-mismatch")
-        result = deliver(review, payload.get("event"), payload.get("seq"), expected_binding=payload.get("bindingId"))
-    elif args.command == "unbind":
-        with dispatch_lock(review), store.locked(review):
-            assert_transferable(review)
-            if (review / BINDING_FILE).exists() or (review / BINDING_FILE).is_symlink():
-                _read(review / BINDING_FILE)
-            (review / BINDING_FILE).unlink(missing_ok=True)
-        result = {"state": "unconfigured", "restartRequired": True}
-    else:
-        result = status(review)
+            result = status(review)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
 if __name__ == "__main__":
+    import vault
+
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, RuntimeError) as error:
+    except vault.VaultError as error:
+        print(f"{error.code}: {error.message()}", file=sys.stderr)
+        sys.exit(2)
+    except (ledger.LedgerError, OSError, ValueError, KeyError, RuntimeError) as error:
         print("annotation-everything delivery: " + str(error), file=sys.stderr)
         sys.exit(2)

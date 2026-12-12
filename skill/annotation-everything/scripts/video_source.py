@@ -210,6 +210,11 @@ def link(
     仅文件名相同不能证明匹配（filename 只入依据，不参与核验）。
     """
     engine = _clean_engine(engine)
+    clean_root = _clean_root(root)
+    import vault
+
+    if vault.contains_path(Path(clean_root)):
+        raise SourceError("privateReview")
     current = video["currentVersionId"] if isinstance(video, dict) else None
     if not current:
         raise SourceError("version")
@@ -245,6 +250,10 @@ def local_project_link(video: dict[str, Any], **payload) -> dict[str, Any]:
     """本地表单只读取工程数据，不执行工程代码。动态 Remotion 入口可由 CLI 巡检后人工确认。"""
     engine = _clean_engine(payload.get("engine"))
     root = Path(_clean_root(payload.get("root")))
+    import vault
+
+    if vault.contains_path(root):
+        raise SourceError("privateReview")
     entry = _clean_entry(engine, payload.get("entry"))
     try:
         info = video_engines.detect_project(root)

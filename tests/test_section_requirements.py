@@ -92,6 +92,42 @@ class SectionRequirementsTests(unittest.TestCase):
         self.write_report("One")
         self.assertEqual(self.build(rebuild=True)["sections"], [])
 
+    def test_empty_locale_preview_cannot_clear_checks_when_the_manifest_becomes_available(self):
+        self.write_report("First", "Second")
+        self.build("--expect-section", "First", "--expect-section", "Second")
+        old = (self.out / "review.json").read_bytes()
+        self.write_report("Changed", "Second")
+        # 模拟命令行预读语言时卷还未挂载，进入审阅操作锁后可读取正式清单。
+        code = """
+import build_viewer
+import ledger
+import sys
+read = ledger.read_manifest
+def missing_once(*args, **kwargs):
+    ledger.read_manifest = read
+    return {}
+ledger.read_manifest = missing_once
+try:
+    build_viewer.main(sys.argv[1:])
+except build_viewer.BuildError as exc:
+    print(exc)
+    raise SystemExit(1)
+"""
+        for args in (["--rebuild", self.out], ["--report", self.report, "--out", self.out]):
+            with self.subTest(entry=args[0]):
+                result = subprocess.run(
+                    [sys.executable, "-c", code, *args, "--expect-section-count", "2", "--no-scan-skills"],
+                    cwd=BUILDER.parent,
+                    env={**os.environ, "AE_HOME": str(self.root / "ledger")},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("First", result.stdout)
+                self.assertIn("Changed", result.stdout)
+                self.assertEqual((self.out / "review.json").read_bytes(), old)
+
     def test_legacy_single_page_and_invalid_declarations(self):
         self.write_report(pages=1)
         self.assertNotIn("sectionCheck", self.build()["build"])

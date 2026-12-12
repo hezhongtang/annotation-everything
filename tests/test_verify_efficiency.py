@@ -235,6 +235,8 @@ class EfficiencyCliTests(unittest.TestCase):
                 "user.name=synthetic",
                 "-c",
                 "user.email=synthetic@example.invalid",
+                "-c",
+                "maintenance.auto=false",
                 "commit",
                 "-qm",
                 "synthetic",

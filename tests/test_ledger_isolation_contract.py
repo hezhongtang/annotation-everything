@@ -18,8 +18,19 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 
-# 这些模块在导入或调用时会写审阅台账（build_viewer.register_review、ledger.register 等）
-LEDGER_MODULES = {"build_viewer", "serve", "ledger", "review_overview", "review_stop", "video_engines"}
+# 这些模块在导入或调用时会写审阅台账或保险箱台账（build_viewer.register_review、ledger.register、vault 端口预留等）
+LEDGER_MODULES = {
+    "build_viewer",
+    "serve",
+    "ledger",
+    "review_overview",
+    "review_stop",
+    "vault",
+    "vault_daemon",
+    "vault_move",
+    "vault_reviews",
+    "video_engines",
+}
 
 
 def _imports_ledger(node: ast.AST) -> bool:
@@ -61,6 +72,14 @@ class LedgerIsolationContractTests(unittest.TestCase):
         for statement in (
             "import build_viewer",
             "from build_viewer import main",
+            "import vault",
+            "from vault import Vault",
+            "import vault_daemon",
+            "from vault_daemon import status",
+            "import vault_move",
+            "from vault_move import move_in",
+            "import vault_reviews",
+            "from vault_reviews import resolve_dir",
             "import video_engines",
             "from video_engines import resolve_source",
         ):
