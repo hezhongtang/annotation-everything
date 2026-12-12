@@ -244,7 +244,7 @@ class SynthRepo:
 
     def git(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["git", *args],
+            ["git", "-c", "maintenance.auto=false", *args],
             cwd=self.path,
             capture_output=True,
             text=True,
