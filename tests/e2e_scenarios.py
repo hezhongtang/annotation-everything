@@ -326,6 +326,16 @@ SCENARIOS: list[Scenario] = [
         isolation="独立浏览器上下文与审阅目录；台账为入口的临时 AE_HOME（与同进程场景共享同一临时目录），"
         "首页与审阅服务（含代启动的）按运行状态文件核对后在场景结束全部回收，沿用 host-state 锁",
     ),
+    Scenario(
+        id="vault-overview",
+        title="总览保险箱：上锁态只显示状态无数量、常驻告知与完整说明弹窗、错误口令提示与冷却、"
+        "总览首页解锁后隐私审阅混排带隐私徽章且工作区为保险箱、按工作区筛选、归档/取消归档、"
+        "未能上锁时逐份展示失败原因、交回后首页上锁回收隐私审阅、双语切换、对照页总览不提供越权控件",
+        fixture="独立临时 AE_HOME 与 fake 加密卷后端，按 fixtures/sample 构建一份普通审阅（独立 git 仓库）"
+        "与一份卷内隐私审阅；首页由 serve.py overview 真实子进程提供，提交与认领走真实 notes.py",
+        isolation="独立临时 AE_HOME、浏览器上下文与审阅目录；不修改全局 os.environ['AE_HOME']，"
+        "所有首页与审阅服务子进程在场景结束全部回收并确保卷已上锁，沿用 host-state 锁",
+    ),
 ]
 
 SCENARIO_IDS: tuple[str, ...] = tuple(scenario.id for scenario in SCENARIOS)

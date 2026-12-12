@@ -67,6 +67,7 @@ FULL_ORDER = (
     "server-mode",
     "poll-repaint",
     "overview-home",
+    "vault-overview",
 )
 
 # 旧局部参数的原定目标：只跑各自的场景组，不再附带安装交付与语言控件。

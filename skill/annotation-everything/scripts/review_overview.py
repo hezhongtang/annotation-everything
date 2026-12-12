@@ -12,9 +12,46 @@ import ledger
 import notes_store as store
 import report_check
 import review_stop
+import vault
+import vault_reviews
 
 STATE_ORDER = {"running": 0, "running-temp": 0, "stopped": 1, "missing": 3, "mismatch": 3}
 ARCHIVE_FILE = ".annotation-archived"
+VAULT_WORKSPACE = "vault"
+
+
+def vault_status() -> dict[str, Any]:
+    """查询保险箱公开状态：绝不返回隐私审阅数量、名称、路径、标识或最近活动时间。"""
+    if not vault.supported():
+        return {"supported": False, "exists": False, "unlocked": False, "state": "unsupported"}
+    if not vault.has_artifacts():
+        return {"supported": True, "exists": False, "unlocked": False, "state": "absent"}
+    try:
+        status = vault.Vault().status()
+    except vault.VaultError as exc:
+        return {
+            "supported": True,
+            "exists": vault.has_artifacts(),
+            "unlocked": False,
+            "state": "error",
+            "error": exc.code,
+        }
+    if not status.exists:
+        return {"supported": True, "exists": False, "unlocked": False, "state": "absent"}
+    return {
+        "supported": True,
+        "exists": True,
+        "unlocked": status.unlocked,
+        "state": "unlocked" if status.unlocked else "locked",
+    }
+
+
+def is_private_dir(review_dir: Path) -> bool:
+    """判断目录是否位于保险箱内（上锁态也按路径命名空间识别，不读卷内文件）。"""
+    try:
+        return vault_reviews.review_root(review_dir) is not None
+    except vault.VaultError:
+        return False
 
 
 def is_archived(review_dir: Path) -> bool:
@@ -32,20 +69,27 @@ def set_archived(review_dir: Path, archived: bool) -> None:
 
 
 def workspace_for(review_dir: Path) -> Path:
-    """最近的 git 工作区；非 git 审阅以父目录为工作区。"""
+    """最近的 git 工作区；非 git 审阅以父目录为工作区；隐私审阅固定归类到保险箱，不关联外部 git 仓库。"""
     directory = Path(review_dir).resolve()
+    if is_private_dir(directory):
+        return vault.mount_path()
     for candidate in (directory, *directory.parents):
         if (candidate / ".git").exists():
             return candidate
     return directory.parent
 
 
-def in_scope(directory: Path, workspace: Path, scope: str) -> bool:
+def in_scope(directory: Path, workspace: Path | None, scope: str) -> bool:
     return scope == "all" or workspace_for(directory) == workspace
 
 
-def display_path(directory: Path, workspace: Path | None) -> str:
-    """工作区内显示相对路径；其他位置显示 ~ 路径或目录名。workspace 传 None（总览首页的全台账范围）直接按 ~ 路径显示。"""
+def display_path(directory: Path, workspace: Path | None, *, private_root: Path | None = None) -> str:
+    """工作区内显示相对路径；隐私审阅显示相对保险箱根的路径；其他位置显示 ~ 路径或目录名。"""
+    if private_root is not None:
+        try:
+            return directory.relative_to(private_root).as_posix()
+        except ValueError:
+            return directory.name
     if workspace is not None:
         try:
             return directory.relative_to(workspace).as_posix()
@@ -139,6 +183,62 @@ def report_metadata(directory: Path, review_id: str) -> dict[str, Any]:
     return metadata
 
 
+def _snapshot_row(
+    rid: str,
+    entry: dict[str, Any],
+    *,
+    review_id: str | None,
+    workspace: Path | None,
+    row_builder: Callable[[str, dict[str, Any]], dict[str, Any]],
+    private: bool,
+    vault_root: Path | None,
+) -> dict[str, Any]:
+    directory = Path(entry["dir"]).resolve()
+    source = row_builder(rid, entry)
+    state = source["state_id"]
+    running = source["running"] if state in ("running", "running-temp") else None
+    stop = None
+    if state not in ("missing", "mismatch"):
+        try:
+            stop = review_stop.public_status(directory)
+        except (OSError, ValueError):
+            pass
+    work: dict[str, Any] = {}
+    if running:
+        work = {"waiters": source["waiting"], "batches": source.get("processing", False), "hooks": source["hook"]}
+        try:
+            work["analysis"] = analysis_store.has_claimed_round(directory)
+        except (OSError, ValueError, store.NotFound):
+            pass
+    return {
+        "reviewId": rid,
+        "name": source["name"] or directory.name,
+        "path": display_path(directory, workspace, private_root=vault_root if private else None),
+        "private": private,
+        "workspace": VAULT_WORKSPACE if private else workspace_for(directory).name,
+        "workspaceKind": "vault" if private else "directory",
+        "state": state,
+        "directory": str(directory) if state in ("missing", "mismatch") and not private else None,
+        "defaultPruneEligible": not private and state == "missing" and ledger.in_temp_area(Path(entry["dir"])),
+        "archived": source["archived"],
+        "port": source["port"],
+        "running": running,
+        "stop": stop,
+        "stopWork": work,
+        "pending": source["pending"],
+        "review": source["review"],
+        # 公开接收方字段：绑定状态与接收方式（不含钩子命令、工作目录、套接字地址或日志）
+        "hook": source["hook"],
+        "agentDelivery": source["agentDelivery"],
+        "waitCommand": wait_command(rid, hook=source["hook"], receiver=source["agentDelivery"]),
+        "lastActivity": last_activity(directory),
+        "current": rid == review_id,
+        "url": f"http://127.0.0.1:{running}/" if running else None,
+        "forgetCommand": f"serve.py forget {rid[:8]}" if state in ("missing", "mismatch") else None,
+        **report_metadata(directory, rid),
+    }
+
+
 def snapshot(
     review_dir: Path | None,
     review_id: str | None,
@@ -153,62 +253,75 @@ def snapshot(
     workspace_dir / under_dir：总览首页宿主没有审阅目录，显式传显示用工作区与 --under 范围
     （沿用 list --under 的目录包含关系，不是 git 根推断）；不传时行为与审阅宿主一致。
     """
+    host_vault_root = None
+    if review_dir is not None:
+        try:
+            host_vault_root = vault_reviews.review_root(review_dir)
+        except vault.VaultError:
+            host_vault_root = None
     if workspace_dir is not None:
-        workspace = workspace_dir
+        workspace: Path | None = workspace_dir
+        workspace_kind: str | None = "directory"
+        workspace_name: str | None = workspace_dir.name
+    elif host_vault_root is not None:
+        workspace = host_vault_root
+        workspace_kind = "vault"
+        workspace_name = VAULT_WORKSPACE
     elif review_dir is not None:
         workspace = workspace_for(review_dir)
+        workspace_kind = "directory"
+        workspace_name = workspace.name
     else:
         workspace = None  # 总览首页的全台账范围：没有工作区，显示路径全部走 ~/ 或目录名
+        workspace_kind = None
+        workspace_name = None
     under = under_dir.resolve() if under_dir is not None else None
-    rows = []
-    for rid, entry in ledger.entries().items():
-        directory = Path(entry["dir"]).resolve()
-        if under is not None and not directory.is_relative_to(under):
-            continue
-        if not in_scope(directory, workspace, scope):
-            continue
-        source = row_builder(rid, entry)
-        state = source["state_id"]
-        running = source["running"] if state in ("running", "running-temp") else None
-        stop = None
-        if state not in ("missing", "mismatch"):
+    rows: list[dict[str, Any]] = []
+    with vault_reviews.lifecycle_read():
+        vstatus = vault_status()
+        normal = ledger.entries()
+        for rid, entry in normal.items():
+            directory = Path(entry["dir"]).resolve()
+            if under is not None and not directory.is_relative_to(under):
+                continue
+            if not in_scope(directory, workspace, scope):
+                continue
+            rows.append(
+                _snapshot_row(
+                    rid,
+                    entry,
+                    review_id=review_id,
+                    workspace=workspace,
+                    row_builder=row_builder,
+                    private=False,
+                    vault_root=None,
+                )
+            )
+        if vstatus["state"] == "unlocked":
+            vault_root = vault.mount_path()
             try:
-                stop = review_stop.public_status(directory)
-            except (OSError, ValueError):
-                pass
-        work = {}
-        if running:
-            work = {"waiters": source["waiting"], "batches": source.get("processing", False), "hooks": source["hook"]}
-            try:
-                work["analysis"] = analysis_store.has_claimed_round(directory)
-            except (OSError, ValueError, store.NotFound):
-                pass
-        rows.append(
-            {
-                "reviewId": rid,
-                "name": source["name"] or directory.name,
-                "path": display_path(directory, workspace),
-                "state": state,
-                "directory": str(directory) if state in ("missing", "mismatch") else None,
-                "defaultPruneEligible": state == "missing" and ledger.in_temp_area(Path(entry["dir"])),
-                "archived": source["archived"],
-                "port": source["port"],
-                "running": running,
-                "stop": stop,
-                "stopWork": work,
-                "pending": source["pending"],
-                "review": source["review"],
-                # 公开接收方字段：绑定状态与接收方式（不含钩子命令、工作目录、套接字地址或日志）
-                "hook": source["hook"],
-                "agentDelivery": source["agentDelivery"],
-                "waitCommand": wait_command(rid, hook=source["hook"], receiver=source["agentDelivery"]),
-                "lastActivity": last_activity(directory),
-                "current": rid == review_id,
-                "url": f"http://127.0.0.1:{running}/" if running else None,
-                "forgetCommand": f"serve.py forget {rid[:8]}" if state in ("missing", "mismatch") else None,
-                **report_metadata(directory, rid),
-            }
-        )
+                private_entries = ledger.entries(root=vault_root)
+            except (OSError, ledger.LedgerError):
+                private_entries = {}
+            for rid, entry in private_entries.items():
+                if rid in normal:
+                    continue
+                directory = Path(entry["dir"]).resolve()
+                if under is not None and not directory.is_relative_to(under):
+                    continue
+                if not in_scope(directory, workspace, scope):
+                    continue
+                rows.append(
+                    _snapshot_row(
+                        rid,
+                        entry,
+                        review_id=review_id,
+                        workspace=workspace,
+                        row_builder=row_builder,
+                        private=True,
+                        vault_root=vault_root,
+                    )
+                )
     rows.sort(
         key=lambda row: (
             2 if row["archived"] and row["state"] not in ("missing", "mismatch") else STATE_ORDER.get(row["state"], 3),
@@ -217,4 +330,10 @@ def snapshot(
             row["reviewId"],
         )
     )
-    return {"workspace": workspace.name if workspace is not None else None, "scope": scope, "reviews": rows}
+    return {
+        "workspace": workspace_name,
+        "workspaceKind": workspace_kind,
+        "scope": scope,
+        "vault": vstatus,
+        "reviews": rows,
+    }

@@ -106,6 +106,7 @@ MODULE_RESOURCES = {
     "tests.test_serve_locale": ("host-state",),  # CLI 安全自检短暂启动真实 serve.py
     "tests.test_review_stop": ("host-state",),  # 审阅停止回归启动真实 serve.py
     "tests.test_vault_reviews": ("host-state",),  # 保险箱审阅启动真实 serve.py、使用共享端口池
+    "tests.test_vault_overview": ("host-state",),  # 总览保险箱启动真实 serve.py 与首页服务、使用共享端口池
     "tests.test_skill_updates": ("host-state",),  # 更新期间读取真实进程并启动合成审阅服务
     "tests.test_core": ("host-state",),  # ServerTests / StaleServerTests 启动真实 serve.py
     "tests.test_e2e_servers": ("host-state",),  # 真实 serve.py 生命周期

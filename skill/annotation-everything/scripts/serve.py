@@ -44,6 +44,7 @@ import argparse
 import contextlib
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -97,6 +98,7 @@ FEATURES = [
     "overview",
     "overview-stop",
     "overview-prune",
+    "overview-vault",
     "analysis",
     "finalize-all",
     "docx",
@@ -200,6 +202,8 @@ MANIFEST = "review.json"
 MAX_BODY = 2 * 1024 * 1024
 MAX_RANGE_DIGITS = 20  # 足以表示 64 位文件偏移量
 HOST = "127.0.0.1"
+VAULT_UNLOCK_BACKOFF_BASE = 1.0
+VAULT_UNLOCK_BACKOFF_CAP = 30.0
 NOTE_PATH = re.compile(r"^/api/notes/([A-Za-z0-9_-]{1,64})$")
 NOTE_VIDEO_RELOCATE_PATH = re.compile(r"^/api/notes/([A-Za-z0-9_-]{1,64})/video-relocate$")
 NOTE_VIDEO_DECISION_PATH = re.compile(r"^/api/notes/([A-Za-z0-9_-]{1,64})/video-decision$")
@@ -240,6 +244,46 @@ class Reject(Exception):
         super().__init__(msg)
         self.status, self.code, self.msg = status, code, msg
         self.params = params
+
+
+def _vault_unlock_backoff_base() -> float:
+    """真实后端固定使用默认退避基数；仅在显式 fake 测试后端下允许覆盖基数。"""
+    if os.environ.get("AE_VAULT_BACKEND") == "fake" and os.environ.get("AE_HOME"):
+        raw = os.environ.get("AE_VAULT_UNLOCK_BACKOFF_BASE")
+        if raw:
+            try:
+                value = float(raw)
+                if value > 0:
+                    return value
+            except ValueError:
+                pass
+    return VAULT_UNLOCK_BACKOFF_BASE
+
+
+class _VaultUnlockThrottle:
+    """连续解锁失败的指数退避限流（仅驻留内存，不落盘，不记录口令）。"""
+
+    def __init__(
+        self, *, base: float | None = None, cap: float = VAULT_UNLOCK_BACKOFF_CAP, clock: Any = time.monotonic
+    ):
+        self._base = _vault_unlock_backoff_base() if base is None else base
+        self._cap = max(self._base, cap)
+        self._clock = clock
+        self._failures = 0
+        self._blocked_until = 0.0
+
+    def remaining(self) -> float:
+        return max(0.0, self._blocked_until - self._clock())
+
+    def record_failure(self) -> float:
+        self._failures += 1
+        delay = min(self._cap, self._base * (2 ** (self._failures - 1)))
+        self._blocked_until = self._clock() + delay
+        return delay
+
+    def reset(self) -> None:
+        self._failures = 0
+        self._blocked_until = 0.0
 
 
 class _RequestReads:
@@ -359,6 +403,8 @@ class ReviewServer(ThreadingHTTPServer):
         self._stop_reply_count = 0
         self.log_to_file = log_to_file
         self._log_lock = threading.Lock()
+        self._vault_unlock_lock = threading.Lock()
+        self._vault_throttle = _VaultUnlockThrottle()
         self._cache: dict[str, tuple[tuple[int, int, int], Any]] = {}
         super().__init__((HOST, port), Handler)
         self.port = self.server_address[1]
@@ -643,9 +689,16 @@ class Handler(BaseHTTPRequestHandler):
     _reads: "_RequestReads | None" = None
 
     # ---------- 通用 ----------
+    def _log_path(self) -> str:
+        raw = self.path or ""
+        path_only = raw.split("?", 1)[0]
+        if path_only.startswith("/api/vault/") or self.server.home_id is not None:
+            return clean(path_only)
+        return clean(raw)
+
     def log_message(self, fmt: str, *args: Any) -> None:  # 默认访问日志
         if self.server.debug:
-            self.server.log("debug", f"{self.command} {clean(self.path)} {clean(args[1] if len(args) > 1 else '')}")
+            self.server.log("debug", f"{self.command} {self._log_path()} {clean(args[1] if len(args) > 1 else '')}")
 
     def _send(self, code: int, body: bytes, ctype: str, extra: dict[str, str] | None = None) -> None:
         self.send_response(code)
@@ -662,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, code: int, obj: Any) -> None:
+    def _json(self, code: int, obj: Any, *, extra: dict[str, str] | None = None) -> None:
         if (
             self.server.review_dir is not None
             and isinstance(obj, dict)
@@ -674,13 +727,18 @@ class Handler(BaseHTTPRequestHandler):
                 obj = video_review.public_review_response(
                     obj, video, handoff if isinstance(handoff, dict) else {}, self.server.locale
                 )
-        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+        self._send(
+            code,
+            json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+            "application/json; charset=utf-8",
+            extra=extra,
+        )
 
     def _reject(self, e: Reject) -> None:
         self.server.log(
             "reject",
             f"code={e.code} status={e.status} method={clean(self.command, 12)} "
-            f"path={clean(self.path)} host={clean(self.headers.get('Host'))} "
+            f"path={self._log_path()} host={clean(self.headers.get('Host'))} "
             f"origin={clean(self.headers.get('Origin'))} site={clean(self.headers.get('Sec-Fetch-Site'), 20)}",
         )
         self.close_connection = True
@@ -797,10 +855,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, detail)
         except store.NotFound:
             self._json(404, {"error": self._t("serve.err.noNote"), "code": "no-note", "app": APP})
-        except Exception as e:  # 服务端错误也写日志，方便排障
+        except Exception as e:  # 服务端错误也写日志，方便排障；总览首页日志不记异常原文（防泄露隐私路径或口令）
+            detail = type(e).__name__ if self.server.home_id is not None else f"{type(e).__name__}: {e}"
             self.server.log(
                 "error",
-                f"code=server-error method={clean(self.command, 12)} path={clean(self.path)} {type(e).__name__}: {e}",
+                f"code=server-error method={clean(self.command, 12)} path={self._log_path()} {detail}",
             )
             # 只说明类型与恢复动作，不回显异常内容（可能含请求数据）
             self._json(
@@ -1879,12 +1938,13 @@ class Handler(BaseHTTPRequestHandler):
             target, archived = body.get("reviewId"), body.get("archived")
             if not isinstance(target, str) or not ledger.RID.fullmatch(target) or not isinstance(archived, bool):
                 raise Reject(400, "bad-archive", self._t("serve.err.archivePayload"))
-            entry = ledger.get(target)
-            if entry is None:
-                raise Reject(404, "archive-unknown", self._t("serve.err.archiveUnknown"))
-            if ledger.entry_state(target, entry) != "ok":
-                raise Reject(409, "archive-unavailable", self._t("serve.err.archiveUnavailable"))
-            review_overview.set_archived(Path(entry["dir"]), archived)
+            with vault_reviews.lifecycle_read():
+                entry = vault_reviews.get(target)
+                if entry is None:
+                    raise Reject(404, "archive-unknown", self._t("serve.err.archiveUnknown"))
+                if ledger.entry_state(target, entry) != "ok":
+                    raise Reject(409, "archive-unavailable", self._t("serve.err.archiveUnavailable"))
+                review_overview.set_archived(Path(entry["dir"]), archived)
             self._json(200, {"app": APP, "reviewId": target, "archived": archived})
         else:
             raise Reject(404 if cmd == "GET" else 405, "no-api", self._t("serve.err.noApi"))
@@ -1929,6 +1989,16 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if path == "/api/vault/status" and cmd in ("GET", "HEAD"):
+            self._json(200, {"app": APP, "vault": review_overview.vault_status()})
+            return
+        if path in ("/api/vault/unlock", "/api/vault/lock"):
+            if cmd != "POST":
+                raise Reject(405, "method-not-allowed", self._t("serve.err.noApi"))
+            if self.headers.get("X-AE-Host") != server.home_id:
+                raise Reject(409, "host-mismatch", self._t("serve.err.hostMismatch"))
+            self._vault_write(path)
+            return
         if cmd != "GET" and path in (
             "/api/overview/start",
             "/api/overview/archive",
@@ -1942,6 +2012,130 @@ class Handler(BaseHTTPRequestHandler):
             self._overview_write(path)
             return
         raise Reject(404 if cmd == "GET" else 405, "review-only-api", self._t("serve.err.reviewOnlyApi"))
+
+    def _vault_error_status(self, code: str) -> int:
+        if code in ("unsupported", "invalid-password"):
+            return 400
+        if code == "absent":
+            return 404
+        if code in (
+            "already-unlocked",
+            "busy",
+            "reviews-not-stopped",
+            "mount-conflict",
+            "unsafe-path",
+            "lock-required",
+            "review-ledger-unavailable",
+        ):
+            return 409
+        return 500
+
+    def _send_vault_error(self, exc: vault.VaultError) -> None:
+        status_code = self._vault_error_status(exc.code)
+        self.server.log(
+            "reject",
+            f"code={exc.code} status={status_code} method={clean(self.command, 12)} path={self._log_path()}",
+        )
+        payload: dict[str, Any] = {
+            "app": APP,
+            "code": exc.code,
+            "error": self._t(f"vault.err.{exc.code}"),
+            "vault": review_overview.vault_status(),
+        }
+        if exc.reviews:
+            payload["reviews"] = exc.reviews
+        self._json(status_code, payload)
+
+    def _vault_write(self, path: str) -> None:
+        server = self.server
+        body = self._body()
+        if "?" in self.path and self.path.partition("?")[2]:
+            raise Reject(400, "bad-vault-request", self._t("serve.err.vaultUnlockBody"))
+        if path == "/api/vault/unlock":
+            if not isinstance(body, dict) or set(body) != {"password"} or not isinstance(body["password"], str):
+                raise Reject(400, "bad-vault-unlock", self._t("serve.err.vaultUnlockBody"))
+            password = body["password"]
+            if not password or "\0" in password:
+                raise Reject(400, "invalid-password", self._t("vault.err.invalid-password"))
+            with server._vault_unlock_lock:
+                remaining = server._vault_throttle.remaining()
+                if remaining > 0:
+                    seconds = max(1, math.ceil(remaining))
+                    self.server.log(
+                        "reject",
+                        f"code=unlock-rate-limited status=429 method={clean(self.command, 12)} path={self._log_path()}",
+                    )
+                    self._json(
+                        429,
+                        {
+                            "app": APP,
+                            "code": "unlock-rate-limited",
+                            "error": self._t("serve.err.vaultUnlockRateLimited", seconds=seconds),
+                            "params": {"seconds": seconds},
+                            "retryAfter": round(remaining, 3),
+                        },
+                        extra={"Retry-After": str(seconds)},
+                    )
+                    return
+                try:
+                    box = vault.Vault()
+                    status = box.unlock(password)
+                except vault.VaultError as exc:
+                    if exc.code == "wrong-password":
+                        delay = server._vault_throttle.record_failure()
+                        seconds = max(1, math.ceil(delay))
+                        self.server.log(
+                            "reject",
+                            f"code=wrong-password status=403 method={clean(self.command, 12)} path={self._log_path()}",
+                        )
+                        self._json(
+                            403,
+                            {
+                                "app": APP,
+                                "code": "wrong-password",
+                                "error": self._t("vault.err.wrong-password"),
+                                "retryAfter": round(delay, 3),
+                            },
+                            extra={"Retry-After": str(seconds)},
+                        )
+                        return
+                    self._send_vault_error(exc)
+                    return
+                server._vault_throttle.reset()
+                self._json(
+                    200,
+                    {
+                        "app": APP,
+                        "vault": {
+                            "supported": True,
+                            "exists": status.exists,
+                            "unlocked": status.unlocked,
+                            "state": "unlocked",
+                        },
+                    },
+                )
+            return
+        # /api/vault/lock（复用 #234 的 vault_reviews.lock，与命令行上锁走同一流程）
+        if not isinstance(body, dict) or body:
+            raise Reject(400, "bad-vault-lock", self._t("serve.err.vaultLockBody"))
+        try:
+            box = vault.Vault()
+            status = vault_reviews.lock(box)
+        except vault.VaultError as exc:
+            self._send_vault_error(exc)
+            return
+        self._json(
+            200,
+            {
+                "app": APP,
+                "vault": {
+                    "supported": True,
+                    "exists": status.exists,
+                    "unlocked": status.unlocked,
+                    "state": "locked",
+                },
+            },
+        )
 
     def _overview_write(self, path: str) -> None:
         server = self.server
@@ -1959,14 +2153,15 @@ class Handler(BaseHTTPRequestHandler):
             target, archived = body.get("reviewId"), body.get("archived")
             if not isinstance(target, str) or not ledger.RID.fullmatch(target) or not isinstance(archived, bool):
                 raise Reject(400, "bad-archive", self._t("serve.err.archivePayload"))
-            entry = ledger.get(target)
-            if entry is None:
-                raise Reject(404, "archive-unknown", self._t("serve.err.archiveUnknown"))
-            if ledger.entry_state(target, entry) != "ok":
-                raise Reject(409, "archive-unavailable", self._t("serve.err.archiveUnavailable"))
-            directory = Path(entry["dir"]).resolve()
-            _check_overview_under(directory, server.overview_under, self._t)
-            review_overview.set_archived(directory, archived)
+            with vault_reviews.lifecycle_read():
+                entry = vault_reviews.get(target)
+                if entry is None:
+                    raise Reject(404, "archive-unknown", self._t("serve.err.archiveUnknown"))
+                if ledger.entry_state(target, entry) != "ok":
+                    raise Reject(409, "archive-unavailable", self._t("serve.err.archiveUnavailable"))
+                directory = Path(entry["dir"]).resolve()
+                _check_overview_under(directory, server.overview_under, self._t)
+                review_overview.set_archived(directory, archived)
             self._json(200, {"app": APP, "reviewId": target, "archived": archived})
             return
         if path == "/api/overview/reveal":
@@ -3873,6 +4068,11 @@ def check(locale: str | None = None) -> int:
                 ok(
                     s == expected and "access-control-allow-origin" not in h,
                     T("serve.check.overviewGuard", guard=guard, status=s),
+                )
+                sv, hv, bv = _req(home_port, "POST", "/api/vault/unlock", headers, {"password": "synthetic-check-pass"})
+                ok(
+                    sv == expected and "access-control-allow-origin" not in hv and b"synthetic-check-pass" not in bv,
+                    T("serve.check.overviewVaultGuard", guard=guard, status=sv),
                 )
             # 审阅专属路由与台账外标识：稳定原因码；进程创建哨兵在进程边界兜底
             with patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected overview child")) as spawned:
