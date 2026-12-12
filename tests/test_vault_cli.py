@@ -22,8 +22,13 @@ class _VaultCLITestCase(unittest.TestCase):
     BACKEND = "fake"
 
     def setUp(self):
-        # Spotlight 不管理 macOS 默认 TMPDIR 下的挂载点。真卷在家目录内使用独立临时目录。
-        parent = Path.home() if self.BACKEND == "hdiutil" else None
+        parent = None
+        if self.BACKEND == "hdiutil":
+            # 完整单元组会把 HOME 重定向到 TMPDIR，Spotlight 无法核验其中挂载点的索引状态。
+            # 仅显式启用的 macOS 真卷用例在登录用户目录下建临时根，子进程仍使用合成 HOME。
+            import pwd
+
+            parent = Path(pwd.getpwuid(os.getuid()).pw_dir)
         self.root = Path(tempfile.mkdtemp(prefix=".ae-vault-test-", dir=parent)).resolve()
         self.home = self.root / "ledger"
         self.mount = self.home / "mount.noindex"
