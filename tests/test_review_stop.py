@@ -1141,6 +1141,22 @@ class ReviewStopTests(unittest.TestCase):
         self.assertTrue(
             self.wait_until(lambda: len(desktop.turns) == 3), "reusing the service should redeliver the cancelled turn"
         )
+        # 桌面端在回复前就登记了轮次。等投递回执落盘并主动停止服务，避免临时目录清理与写入竞争。
+        (replacement,) = set(desktop.turns.values()) - {first["turnId"], second["turnId"]}
+
+        def replacement_recorded():
+            history = json.loads((directory / wakeup.DELIVERY_FILE).read_text(encoding="utf-8"))
+            return any(
+                row.get("seq") == first["seq"] and row.get("turnId") == replacement and row.get("state") == "accepted"
+                for row in history["items"].values()
+            )
+
+        self.assertTrue(self.wait_until(replacement_recorded), "the new turn was not recorded for the cancelled round")
+        desktop.rejected_turns.clear()
+        stopped = self.cli("serve.py", "stop", rid)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertIn(replacement, json.loads(stopped.stdout)["components"]["agent"]["confirmedTurns"])
+        self.assertEqual(self.processes[-1].wait(timeout=5), 0)
 
     @unittest.skipUnless(_HAS_UNIX_DESKTOP_IPC, "Unix domain socket desktop IPC is POSIX-only")
     def test_accept_only_and_timeout_are_capability_gaps_not_stop_confirmations(self):
