@@ -180,6 +180,29 @@ class VaultOverviewTests(_VaultServiceTestCase):
         private_rid = json.loads((private_dir / "review.json").read_bytes())["reviewId"]
         return repo, ordinary_dir, ordinary_rid, private_dir, private_rid
 
+    def test_overview_home_refuses_private_scope_and_hook_working_directory(self):
+        _, _, _, private_dir, private_rid = self.make_private_and_ordinary()
+        for cwd, options in (
+            (self.root, ["--under", str(private_dir)]),
+            (private_dir, ["--on-handoff", "python3"]),
+            (self.root, ["--on-handoff", f'python3 "{private_dir}/hook.py"']),
+            (self.root, ["--on-handoff", f'python3 script.py --file="{private_dir}/file"']),
+        ):
+            with self.subTest(option=options[0]):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPTS / "serve.py"), "overview", "--no-open", *options],
+                    cwd=cwd,
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("unsafe-path", result.stderr)
+                self.assertNotIn(str(private_dir), result.stdout + result.stderr)
+                self.assertFalse((self.home / ".overview-home-status.json").exists())
+                self.assert_no_external_trace(private_rid, private_dir.name, self.PRIVATE_NAME)
+
     def test_overview_vault_states_and_mixed_rows_without_leak(self):
         # 1) 未创建保险箱：状态明确为 absent，不创建卷文件
         _, home_port, _host_id = self.start_overview_home()
@@ -508,7 +531,14 @@ class VaultOverviewTests(_VaultServiceTestCase):
         self.assertEqual([r["reviewId"] for r in ord_ws["reviews"]], [ordinary_rid])
         self.assertEqual(ord_ws["vault"]["state"], "unlocked")
 
-        s, ord_all = self.request(ordinary_port, "GET", "/api/overview?scope=all")
+        s, legacy = self.request(ordinary_port, "GET", "/api/overview?scope=all")
+        self.assertEqual(s, 200, legacy)
+        self.assertEqual([r["reviewId"] for r in legacy["reviews"]], [ordinary_rid])
+        self.assertNotIn(private_rid, json.dumps(legacy))
+        s, _, raw = self.raw_request(
+            ordinary_port, "GET", "/api/overview?scope=all", headers={"X-AE-Vault-Viewer": "1"}
+        )
+        ord_all = json.loads(raw)
         self.assertEqual(s, 200, ord_all)
         self.assertEqual({r["reviewId"] for r in ord_all["reviews"]}, {ordinary_rid, private_rid})
 

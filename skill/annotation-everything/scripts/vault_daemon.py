@@ -57,7 +57,10 @@ def lock_path(home: Path | None = None) -> Path:
 def _valid_positive_number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     if not math.isfinite(number) or number <= 0:
         return None
     return number
@@ -74,7 +77,7 @@ def load_config(home: Path | None = None) -> dict[str, Any]:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {"version": 1, "idleTimeoutSeconds": DEFAULT_IDLE_TIMEOUT_SECONDS}
-    except OSError:
+    except (OSError, UnicodeError):
         raise vault.VaultError("config-invalid") from None
     try:
         doc = json.loads(raw)
@@ -110,7 +113,10 @@ def parse_idle_timeout_minutes(raw: str) -> int:
     text = (raw or "").strip()
     if not text.isascii() or not text.isdigit():
         raise vault.VaultError("invalid-idle-timeout")
-    minutes = int(text)
+    try:
+        minutes = int(text)
+    except ValueError:
+        raise vault.VaultError("invalid-idle-timeout") from None
     if not (MIN_IDLE_TIMEOUT_MINUTES <= minutes <= MAX_IDLE_TIMEOUT_MINUTES):
         raise vault.VaultError("invalid-idle-timeout")
     return minutes
@@ -162,7 +168,7 @@ def read_state(home: Path | None = None) -> dict[str, Any] | None:
     """只读读取守护进程状态文件（仅含 version/pid/unlockedAt/idleTimeoutSeconds）。"""
     path = state_path(home)
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(fsutil.read_private_bytes(path, max_bytes=4096))
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict):
@@ -173,10 +179,8 @@ def read_state(home: Path | None = None) -> dict[str, Any] | None:
     if (
         isinstance(pid, bool)
         or not isinstance(pid, int)
-        or pid <= 0
-        or isinstance(unlocked_at, bool)
-        or not isinstance(unlocked_at, (int, float))
-        or not math.isfinite(float(unlocked_at))
+        or not 0 < pid < 2**31
+        or _valid_positive_number(unlocked_at) is None
         or timeout is None
     ):
         return None
@@ -186,25 +190,6 @@ def read_state(home: Path | None = None) -> dict[str, Any] | None:
         "unlockedAt": float(unlocked_at),
         "idleTimeoutSeconds": _normalize_seconds(timeout),
     }
-
-
-def _read_lock_pid(home: Path | None = None) -> int | None:
-    try:
-        raw = lock_path(home).read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if not raw.isascii() or not raw.isdigit():
-        return None
-    pid = int(raw)
-    return pid if pid > 0 else None
-
-
-def _write_lock_pid(fd: int, pid: int) -> None:
-    with contextlib.suppress(OSError):
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, f"{pid}\n".encode("ascii"))
-        os.fsync(fd)
 
 
 def _write_state(home: Path, *, pid: int, unlocked_at: float, idle_timeout_seconds: int | float) -> None:
@@ -232,7 +217,7 @@ def is_lock_held(home: Path | None = None) -> bool:
     """无副作用探测守护进程锁是否正被存活进程持有。"""
     path = lock_path(home)
     try:
-        with fsutil.flocked(path, exclusive=True, nonblocking=True, nofollow=True, create=False):
+        with fsutil.flocked(path, exclusive=False, nonblocking=True, nofollow=True, create=False):
             return False
     except BlockingIOError:
         return True
@@ -261,11 +246,9 @@ def vault_status_payload(vault_status: vault.VaultStatus, home: Path | None = No
 
 
 def start(home: Path | None = None, *, unlocked_at: float | None = None, wait_timeout: float = 5.0) -> dict[str, Any]:
-    """启动本机保险箱守护进程（后台独立进程，幂等）。"""
+    """在解锁独占锁内启动守护进程。只认本次子进程写入的状态和它持有的锁。"""
     resolved = _home(home)
-    current = status(resolved)
-    if current["running"]:
-        return current
+    unavailable = {"running": False, "pid": None, "unlockedAt": None}
     start_ts = time.time() if unlocked_at is None else float(unlocked_at)
     env = {**os.environ, "AE_HOME": str(resolved)}
     command = [
@@ -289,44 +272,37 @@ def start(home: Path | None = None, *, unlocked_at: float | None = None, wait_ti
             close_fds=True,
         )
     except OSError:
-        return status(resolved)
-    threading.Thread(target=proc.wait, daemon=True).start()
+        return unavailable
+    try:
+        threading.Thread(target=proc.wait, daemon=True).start()
+    except RuntimeError:
+        return unavailable
     deadline = time.monotonic() + wait_timeout
     while time.monotonic() < deadline:
-        info = read_state(resolved)
-        if info is not None and info["pid"] == proc.pid and is_lock_held(resolved):
-            return status(resolved)
+        info = status(resolved)
+        if info["pid"] == proc.pid and info["unlockedAt"] == start_ts and proc.poll() is None:
+            return info
         if proc.poll() is not None:
             break
         time.sleep(0.02)
-    return status(resolved)
+    return unavailable
+
+
+def retire(home: Path) -> None:
+    """卸载后在生命周期独占锁内结束这一代守护。下一次解锁使用新的状态文件。"""
+    with contextlib.suppress(OSError):
+        state_path(home).unlink(missing_ok=True)
 
 
 def stop(home: Path | None = None, *, timeout: float = 5.0) -> bool:
-    """停止本机保险箱守护进程并清理状态文件。守护进程自身调用时直接返回。"""
+    """在生命周期锁外等待旧进程自行退出。磁盘 PID 不证明进程身份，不据此发送信号。"""
     resolved = _home(home)
-    state = read_state(resolved)
-    lock_pid = _read_lock_pid(resolved) if is_lock_held(resolved) else None
-    target_pid = lock_pid if lock_pid is not None else (state["pid"] if state is not None else None)
-    if target_pid == os.getpid():
-        return True
-    if target_pid is not None and is_lock_held(resolved):
-        with contextlib.suppress(OSError):
-            os.kill(target_pid, signal.SIGTERM)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and is_lock_held(resolved):
-            time.sleep(0.02)
-        if is_lock_held(resolved) and _read_lock_pid(resolved) == target_pid:
-            with contextlib.suppress(OSError):
-                os.kill(target_pid, signal.SIGKILL)
-            kill_deadline = time.monotonic() + 1.0
-            while time.monotonic() < kill_deadline and is_lock_held(resolved):
-                time.sleep(0.02)
-    stopped = not is_lock_held(resolved)
-    if stopped:
-        with contextlib.suppress(OSError):
-            (resolved / STATE_FILE).unlink(missing_ok=True)
-    return stopped
+    deadline = time.monotonic() + timeout
+    while is_lock_held(resolved):
+        if read_state(resolved) is not None or time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
 
 
 def _safe_effective_timeout(home: Path, fallback: int | float) -> int | float:
@@ -409,29 +385,57 @@ def run_daemon(home: Path, *, unlocked_at: float | None = None) -> int:
     last_active_wall = start_wall
     last_active_mono = time.monotonic() - max(0.0, time.time() - start_wall)
     idle_timeout = _safe_effective_timeout(resolved, DEFAULT_IDLE_TIMEOUT_SECONDS)
+
+    def current() -> bool:
+        state = read_state(resolved)
+        return state is not None and state["pid"] == pid and state["unlockedAt"] == start_wall
+
+    def wait_for_poll() -> None:
+        deadline = time.monotonic() + poll_interval_seconds(float(idle_timeout))
+        while not stop_event.is_set() and state_path(resolved).exists():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            stop_event.wait(min(0.2, remaining))
+
+    def still_idle() -> bool:
+        # 共享锁放开到取得独占锁之间，可能刚有批次被认领、批注写入或配置变更。
+        if stop_event.is_set() or not current():
+            return False
+        latest, busy = private_reviews_activity(box.mount, box.home)
+        threshold = _safe_effective_timeout(resolved, idle_timeout)
+        return (
+            not busy
+            and min(time.time() - max(last_active_wall, latest or 0), time.monotonic() - last_active_mono) >= threshold
+        )
+
     try:
-        _write_lock_pid(lock_fd, pid)
+        info = fsutil.check_private_regular_file(resolved / LOCK_FILE)
+        if info.st_nlink != 1 or not os.path.samestat(info, os.fstat(lock_fd)):
+            return 1
         _write_state(resolved, pid=pid, unlocked_at=start_wall, idle_timeout_seconds=idle_timeout)
         written_timeout = idle_timeout
         while not stop_event.is_set():
-            if not resolved.is_dir():
+            if not current():
                 break
-            idle_timeout = _safe_effective_timeout(resolved, idle_timeout)
-            if idle_timeout != written_timeout:
-                with contextlib.suppress(OSError):
-                    _write_state(resolved, pid=pid, unlocked_at=start_wall, idle_timeout_seconds=idle_timeout)
-                    written_timeout = idle_timeout
             try:
                 box = vault.Vault(resolved)
                 with box.operation_lock(exclusive=False):
+                    if not current():
+                        break
                     st = box.status()
                     if not st.exists or not st.unlocked:
                         break
+                    idle_timeout = _safe_effective_timeout(resolved, idle_timeout)
+                    if idle_timeout != written_timeout:
+                        with contextlib.suppress(OSError):
+                            _write_state(resolved, pid=pid, unlocked_at=start_wall, idle_timeout_seconds=idle_timeout)
+                            written_timeout = idle_timeout
                     latest_activity, busy = private_reviews_activity(box.mount, box.home)
             except vault.VaultError as exc:
                 if exc.code in ("absent", "mount-conflict", "unsupported", "unsafe-path"):
                     break
-                stop_event.wait(poll_interval_seconds(float(idle_timeout)))
+                wait_for_poll()
                 continue
 
             now_wall = time.time()
@@ -450,7 +454,7 @@ def run_daemon(home: Path, *, unlocked_at: float | None = None) -> int:
 
             if should_lock and not stop_event.is_set():
                 try:
-                    result = vault_reviews.lock(box)
+                    result = vault_reviews.lock(box, still_idle=still_idle)
                 except vault.VaultError as exc:
                     if exc.code in ("absent", "mount-conflict", "unsupported"):
                         break
@@ -458,7 +462,7 @@ def run_daemon(home: Path, *, unlocked_at: float | None = None) -> int:
                 else:
                     if not result.unlocked:
                         break
-            stop_event.wait(poll_interval_seconds(float(idle_timeout)))
+            wait_for_poll()
     finally:
         _cleanup_state(resolved, pid)
         lock_ctx.__exit__(None, None, None)

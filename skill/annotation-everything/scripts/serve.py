@@ -224,12 +224,16 @@ OVERVIEW_START_LOCK_FILE = ledger.OVERVIEW_START_LOCK_FILE  # 并发首次启动
 
 
 _PRIVATE_META = '<meta name="ae-private" content="1">'
+_VAULT_VIEWER = '<meta name="ae-vault-viewer" content="1">'
 _HEAD_TAG = re.compile(r"<head\b[^>]*>", re.I)
 _TITLE_TAG = re.compile(r"<title>(.*?)</title>", re.I | re.S)
 
 
 def private_page(html_text: str, locale: str) -> str:
     """确保隐私审阅的对照页带隐私标记且标题不泄露真实审阅名。"""
+    # 旧版页面脚本不会识别隐私标记，仍会写入浏览器存储并允许 file:// 查看。
+    if _VAULT_VIEWER not in html_text[:4096].split("<title>", 1)[0]:
+        raise vault.VaultError("private-rebuild-required")
     if _PRIVATE_META not in html_text:
         generator = '<meta name="generator" content="annotation-everything">'
         if generator in html_text:
@@ -764,7 +768,10 @@ class ReviewServer(ThreadingHTTPServer):
             raw = f.read_bytes()
             text = raw.decode("utf-8", errors="replace")
             if self.is_private:
-                text = private_page(text, self.locale)
+                try:
+                    text = private_page(text, self.locale)
+                except vault.VaultError:
+                    return None
                 raw = text.encode("utf-8")
             return raw, csp_for(text)
 
@@ -971,6 +978,8 @@ class Handler(BaseHTTPRequestHandler):
     def _index(self) -> None:
         got = self.server.index()
         if got is None:
+            if self.server.is_private:
+                raise Reject(409, "private-rebuild-required", self._t("vault.err.private-rebuild-required"))
             raise Reject(404, "no-index", self._t("serve.err.noIndex"))
         body, csp = got
         self._send(200, body, "text/html; charset=utf-8", {"Content-Security-Policy": csp})
@@ -2002,7 +2011,14 @@ class Handler(BaseHTTPRequestHandler):
                     "app": APP,
                     "reviewId": self.server.review_id(),
                     "features": FEATURES,
-                    **review_overview.snapshot(d, self.server.review_id(), scopes[0], review_row),
+                    # 旧对照页会把整份停止批次存入 sessionStorage，不能将隐私行交给它。
+                    **review_overview.snapshot(
+                        d,
+                        self.server.review_id(),
+                        scopes[0],
+                        review_row,
+                        include_private=self.server.is_private or self.headers.get("X-AE-Vault-Viewer") == "1",
+                    ),
                 },
             )
         elif path == "/api/overview/stop" and cmd == "POST":
@@ -2153,6 +2169,7 @@ class Handler(BaseHTTPRequestHandler):
             "move-source-changed",
             "move-source-project",
             "move-unsupported-file",
+            "private-rebuild-required",
             "review-ports-exhausted",
         ):
             return 409
@@ -2810,6 +2827,18 @@ def overview_home(
     set_locale(locale or cli_locale(None))
     if under is not None and fsutil.is_unc_or_device_path(under, allow_local_extended=True):
         raise SystemExit(T("serve.msg.error", detail=f"Unsupported UNC or device path: {under}"))
+    # 总览配置会持久化到卷外。只允许它引用普通路径，避免保存隐私审阅名和目录。
+    try:
+        if (under is not None and vault.contains_path(under)) or (on_handoff and vault.contains_path(Path.cwd())):
+            raise vault.VaultError("unsafe-path")
+        for arg in on_handoff or ():
+            # 钩子可以是程序路径、位置参数或 --file=路径，均会随配置保存和回显。
+            candidate = arg.partition("=")[2] if arg.startswith("-") and "=" in arg else arg
+            if str(vault.mount_path()) in arg or (os.sep in candidate and vault.contains_path(Path(candidate))):
+                raise vault.VaultError("unsafe-path")
+    except vault.VaultError as exc:
+        print(f"{exc.code}: {exc.message()}", file=sys.stderr)
+        return 2
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(ledger.update_lock())  # 运行期间沿用服务的更新锁，技能更新可识别该占用
@@ -3375,6 +3404,7 @@ def serve(
                     hook_cwd,
                     overview_under,
                     startup=startup,
+                    lifetime=stack,
                     root=root,
                 )
         except vault.VaultError as exc:
@@ -3395,6 +3425,7 @@ def _serve_locked(
     overview_under: Path | None = None,
     *,
     startup: contextlib.ExitStack,
+    lifetime: contextlib.ExitStack,
     root: Path | None,
 ) -> int:
     review_dir = review_dir.resolve()
@@ -3475,6 +3506,12 @@ def _serve_locked(
             elif not owned and server.port != first:
                 print(T("serve.port.firstBusy", first=first, port=server.port), file=sys.stderr)
             if rid:
+                if vault.supported():
+                    try:
+                        lifetime.enter_context(fsutil.flocked(review_dir / vault_reviews.SERVING_LOCK, nofollow=True))
+                    except OSError as exc:
+                        server.server_close()
+                        raise vault.VaultError("operation-failed") from exc
                 server.shutdown_complete = threading.Event()
                 review_stop.start(review_dir)
                 review_stop.configure_hooks(review_dir, bool(server.on_handoff))

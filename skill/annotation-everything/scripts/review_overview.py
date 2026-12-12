@@ -247,6 +247,7 @@ def snapshot(
     *,
     workspace_dir: Path | None = None,
     under_dir: Path | None = None,
+    include_private: bool = True,
 ) -> dict[str, Any]:
     """台账是索引，审阅名、计数和运行状态由 list 的同一份逻辑现读。
 
@@ -297,7 +298,7 @@ def snapshot(
                     vault_root=None,
                 )
             )
-        if vstatus["state"] == "unlocked":
+        if include_private and vstatus["state"] == "unlocked":
             vault_root = vault.mount_path()
             try:
                 private_entries = ledger.entries(root=vault_root)

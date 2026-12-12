@@ -477,15 +477,19 @@ class Vault:
                 raise VaultError("unlock-failed") from None
             try:
                 clear_temp(self.mount)
-            except OSError:
-                # 临时区清不掉就不能算解锁：退回上锁，避免留下没有守护进程看管的已解锁卷。
+                # 在准入第一份审阅之前确认本次解锁启动的守护进程已就绪。子进程先登记，
+                # 再等待生命周期锁，故这里可以一直持有独占锁，失败时也不会与服务启动竞争。
+                if not vault_daemon.start(self.home)["running"]:
+                    raise VaultError("daemon-start-failed")
+            except (OSError, VaultError, KeyboardInterrupt) as error:
                 try:
                     self._volume.detach(self.image, self.mount)
                 except (OSError, VaultError):
                     raise VaultError("unlock-cleanup-failed") from None
+                vault_daemon.retire(self.home)
+                if isinstance(error, (VaultError, KeyboardInterrupt)):
+                    raise
                 raise VaultError("unlock-failed") from None
-        if getattr(self._held, "pid", None) is None:
-            vault_daemon.start(self.home)
         return VaultStatus(True, True)
 
     def lock(self) -> VaultStatus:
@@ -506,6 +510,7 @@ class Vault:
                     self._volume.detach(self.image, self.mount)
                 except OSError:
                     raise VaultError("lock-failed") from None
+            vault_daemon.retire(self.home)
         if getattr(self._held, "pid", None) is None:
             vault_daemon.stop(self.home)
         return status if already_locked else VaultStatus(True, False)
@@ -539,8 +544,7 @@ class Vault:
                     self.mount.rmdir()
                 shutil.rmtree(self.image)
                 ledger.release_vault_ports(root=self.home)
-                with contextlib.suppress(OSError):
-                    (self.home / vault_daemon.STATE_FILE).unlink(missing_ok=True)
+                vault_daemon.retire(self.home)
             except (OSError, ledger.LedgerError):
                 raise VaultError("destroy-failed") from None
         if getattr(self._held, "pid", None) is None:

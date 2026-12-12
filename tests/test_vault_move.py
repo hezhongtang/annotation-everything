@@ -406,6 +406,84 @@ class VaultMoveTests(_VaultServiceTestCase):
             rebuilt = self.cli("build_viewer.py", "--rebuild", directory)
             self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
 
+    def test_move_out_does_not_own_a_user_project_in_the_materials_area(self):
+        project = self.mount / "materials" / "review-01234567"
+        (project / "report").mkdir(parents=True)
+        report = Path(shutil.copy(self.make_report(), project / "report" / "first.html"))
+        (project / "report" / "other.txt").write_text("Synthetic unrelated material", encoding="utf-8")
+        (project / ".material-copies.json").write_text('{"version": 1}', encoding="utf-8")
+        inside, target = self.mount / "from-project", self.reviews / "out-of-project"
+        built = self.build(report, inside, "--name", self.NAME)
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        before = snapshot(project)
+
+        moved = self.drive("", "move-out", self.manifest(inside)["reviewId"], target)
+
+        self.assertIsNone(moved["code"])
+        self.assertEqual(moved["leftovers"], [str(project)])
+        self.assertEqual(snapshot(project), before)
+        self.assertEqual(snapshot(target / "materials"), {"report/first.html": before["report/first.html"]})
+
+    def test_move_out_never_exports_unreferenced_additions_to_a_managed_copy(self):
+        inside, target = self.mount / "extra-materials", self.reviews / "extra-out"
+        _source, _script, rid = self.build_review(inside)
+        report = Path(self.manifest(inside)["sourcesAbs"]["report"])
+        project = report.parents[1]
+        (report.parent / "other.txt").write_text("Synthetic other project", encoding="utf-8")
+        (project / "unrelated" / ".git").mkdir(parents=True)
+        (project / "unrelated" / ".git" / "HEAD").write_text("Synthetic history", encoding="utf-8")
+        before = snapshot(project)
+
+        moved = self.drive("", "move-out", rid, target)
+
+        self.assertIsNone(moved["code"])
+        self.assertEqual(moved["leftovers"], [str(project)])
+        self.assertEqual(snapshot(project), before)
+        excluded = {"report/other.txt", "unrelated/.git/HEAD", ".material-copies.json"}
+        self.assertEqual(snapshot(target / "materials"), {k: v for k, v in before.items() if k not in excluded})
+
+    def test_replaced_review_root_or_parent_cannot_move_another_directory(self):
+        for part in ("root", "parent"):
+            with self.subTest(part=part):
+                outside = self.reviews / part / "review"
+                _, _, rid = self.build_review(outside)
+                registered = self.ledger_entry(rid, private=False)
+                original = outside if part == "root" else outside.parent
+                target = self.reviews / ("relocated-" + part)
+                original.rename(target)
+                original.symlink_to(target, target_is_directory=True)
+                (target / "unrelated.txt").write_text("synthetic", encoding="utf-8")
+                before = snapshot(target)
+                self.assert_refused("符号链接", "move-in", rid)
+                self.assertTrue(original.is_symlink())
+                self.assertEqual(snapshot(target), before)
+                self.assertEqual(self.ledger_entry(rid, private=False), registered)
+                self.assertIsNone(self.ledger_entry(rid, private=True))
+
+    def test_legacy_viewer_must_be_rebuilt_before_moving_or_serving(self):
+        outside = self.reviews / "legacy-viewer"
+        _, _, rid = self.build_review(outside)
+        legacy = "<html><head><title>Legacy</title></head><body>synthetic-secret</body></html>"
+        (outside / "index.html").write_text(legacy, encoding="utf-8")
+        refused = self.run_ae("vault", "move-in", rid)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("--rebuild", refused.stderr)
+        self.assertIsNone(self.ledger_entry(rid, private=True))
+        self.assertEqual((outside / "index.html").read_text(encoding="utf-8"), legacy)
+        rebuilt = self.cli("build_viewer.py", "--rebuild", outside)
+        self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+        moved = self.run_ae("vault", "move-in", rid)
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+        inside = Path(self.ledger_entry(rid, private=True)["dir"])
+        (inside / "index.html").write_text(legacy, encoding="utf-8")
+        process, port = self.start_server(rid)
+        try:
+            status, _, body = self.raw_request(port, "GET", "/")
+            self.assertEqual(status, 409)
+            self.assertNotIn(b"synthetic-secret", body)
+        finally:
+            self.stop_server(process)
+
     def test_review_recorded_in_the_first_manifest_format_moves(self):
         """0.1 版把绝对路径记在 sources、相对路径记在 sourcesRel，移动后仍按这个格式改写。"""
         outside = self.reviews / "old-format"
@@ -546,6 +624,56 @@ once(vault_move, "_assert_stopped", appear)
         self.assertEqual(self.drive(prelude, "move-out", rid, target)["code"], "move-target-invalid")
         self.assertEqual([path.name for path in target.iterdir()], ["keep.txt"])
 
+    def test_rollback_preserves_a_replaced_target_file_and_reports_it(self):
+        inside, target = self.mount / "replaced-file", self.reviews / "replaced-out"
+        _source, _script, rid = self.build_review(inside)
+        before = snapshot(inside)
+        prelude = """
+def replace(original, *args, **kwargs):
+    other = target / "foreign.txt"
+    other.write_text("Synthetic foreign", encoding="utf-8")
+    other.replace(target / "review.json")
+    raise OSError("synthetic failure")
+once(vault_move, "_reregister", replace)
+"""
+        self.assertEqual(self.drive(prelude, "move-out", rid, target)["code"], "move-rollback-failed")
+        self.assertEqual(snapshot(target), {"review.json": hashlib.sha256(b"Synthetic foreign").hexdigest()})
+        self.assertEqual(snapshot(inside), before)
+        self.assert_status_mentions(target)
+
+    def test_registration_cannot_replace_or_forget_another_entry_with_the_same_id(self):
+        inside, target = self.mount / "competing", self.reviews / "competing-out"
+        _source, _script, rid = self.build_review(inside)
+        before = snapshot(inside)
+        prelude = """
+def competing(original, *args, **kwargs):
+    ledger.register(rid, target.with_name("competing-registration"), root=kwargs["root"])
+    return original(*args, **kwargs)
+once(ledger, "assign_port", competing)
+"""
+        self.assertEqual(self.drive(prelude, "move-out", rid, target)["code"], "move-conflict")
+        self.assertEqual(self.ledger_entry(rid, private=False)["dir"], str(target.with_name("competing-registration")))
+        self.assertEqual(self.ledger_entry(rid, private=True)["dir"], str(inside))
+        self.assertEqual(snapshot(inside), before)
+        self.assertFalse(target.exists())
+
+    def test_forget_checks_expected_source_under_the_ledger_lock(self):
+        outside = self.reviews / "source-race"
+        _source, _script, rid = self.build_review(outside)
+        before = snapshot(outside)
+        competing = self.reviews / "replacement"
+        prelude = """
+def changed(original, *args, **kwargs):
+    original(rid)
+    ledger.register(rid, target)
+    return original(*args, **kwargs)
+once(ledger, "forget", changed)
+"""
+        self.assertEqual(self.drive(prelude, "move-in", rid, competing)["code"], "move-failed")
+        self.assertEqual(self.ledger_entry(rid, private=False)["dir"], str(competing))
+        self.assertIsNone(self.ledger_entry(rid, private=True))
+        self.assertEqual(snapshot(outside), before)
+
     def test_directories_that_other_reviews_use_are_not_moved(self):
         """另一份审阅的目录、材料或资源根在审阅目录里时，两个方向都拒绝，否则会一起搬走并删除。"""
         for where, command in ((self.reviews, ("move-in",)), (self.mount, ("move-out",))):
@@ -590,11 +718,28 @@ once(review_stop, "operation", update)
                 self.assertIsNone(moved["code"])
                 self.assertEqual(self.manifest(Path(moved["directory"]))["syntheticUpdate"], "late")
 
+    def test_another_reports_embedded_image_keeps_the_source_directory_in_place(self):
+        directory = self.reviews / "image-owner"
+        _source, _script, rid = self.build_review(directory)
+        artwork = directory / "shared.svg"
+        artwork.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>', encoding="utf-8")
+        neighbour = self.reviews / "other.html"
+        neighbour.write_text(
+            '<title>Other</title><section class="page" data-page="1"><img src="image-owner/shared.svg"></section>',
+            encoding="utf-8",
+        )
+        built = self.build(neighbour, self.reviews / "other-review", "--name", "Synthetic neighbour")
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        self.assert_refused("其他审阅", "move-in", rid)
+        self.assertTrue(artwork.exists())
+
     LATE_WRITE = """
 def write(original, review, *args, **kwargs):
     port = original(review, *args, **kwargs)
     (review.directory / "sections").mkdir(exist_ok=True)
     (review.directory / "sections" / "new.txt").write_text("new", encoding="utf-8")
+    (review.directory / ".foreign.lock").touch()
+    (review.directory / ".annotation-wait.other").write_text("other", encoding="utf-8")
     with (review.directory / "notes.json").open("a", encoding="utf-8") as handle:
         handle.write(" ")
     return port
@@ -610,7 +755,12 @@ once(vault_move, "_reregister", write)
 
                 moved = self.drive(self.LATE_WRITE, command, rid, self.reviews / "late-write-target")
 
-                kept = {directory / "notes.json", directory / "sections" / "new.txt"}
+                kept = {
+                    directory / "notes.json",
+                    directory / "sections" / "new.txt",
+                    directory / ".foreign.lock",
+                    directory / ".annotation-wait.other",
+                }
                 self.assertIsNone(moved["code"])
                 self.assertEqual(set(map(Path, moved["changed"])), kept)
                 self.assertEqual({path for path in directory.rglob("*") if path.is_file()}, kept)
@@ -667,6 +817,17 @@ raise SystemExit(0)
         self.assert_status_mentions(target, shown=False)
         code, output = self.move_out(rid, target)
         self.assertEqual(code, 0, output)
+
+    def test_retry_to_a_different_directory_keeps_warning_about_earlier_plaintext(self):
+        inside = self.mount / "retried"
+        _source, _script, rid = self.build_review(inside)
+        target = self.reviews / "first-attempt"
+        self.drive("once(vault_move, '_rewrite', lambda *_a, **_k: os._exit(9))", "move-out", rid, target, expect=9)
+        moved = self.drive("", "move-out", rid, self.reviews / "second-attempt")
+        self.assertIsNone(moved["code"])
+        self.assert_status_mentions(target)
+        shutil.rmtree(target)
+        self.assert_status_mentions(target, shown=False)
 
     def test_interrupt_while_deleting_the_source_is_a_finished_move(self):
         directory = self.reviews / "interrupted-delete"
@@ -883,8 +1044,17 @@ raise SystemExit(serve.main(["overview", "--no-open"]))
         target = self.reviews / "refused-target"
 
         # 运行中或接收会话还在等待时，先停止审阅
-        process, _port = self.start_server(rid)
+        process, _port = self.start_server(rid, "--port", "39863")
+        self.assertNotEqual(_port, self.ledger_entry(rid, private=False).get("port"))
         self.assert_refused("先停止这份审阅", "move-in", rid)
+        status = outside / ".annotation-server.json"
+        saved = status.read_bytes()
+        status.unlink()
+        try:
+            self.assert_refused("先停止这份审阅", "move-in", rid)
+        finally:
+            status.write_bytes(saved)
+            status.chmod(0o600)
         self.stop_review(rid)
         process.wait(timeout=10)
         process, _port = self.start_server(private_rid)

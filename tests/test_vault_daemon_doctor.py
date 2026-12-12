@@ -55,9 +55,8 @@ class _VaultDaemonBase(_VaultCLITestCase):
         self.addCleanup(self._stop_daemon_if_running)
 
     def _stop_daemon_if_running(self):
-        stopper = getattr(vault_daemon, "stop", None)
-        if callable(stopper):
-            stopper(self.home)
+        vault_daemon.retire(self.home)
+        vault_daemon.stop(self.home)
 
     def unlock_cli(self):
         code, output = self.terminal_ae("vault", "unlock", answers=[("输入口令", self.PASSWORD)])
@@ -219,6 +218,41 @@ class VaultConfigAndStatusTests(_VaultDaemonBase):
 
 @unittest.skipUnless(os.name == "posix", "fake 保险箱测试需要 POSIX")
 class VaultDaemonLifecycleTests(_VaultDaemonBase):
+    def test_unsafe_daemon_lock_aborts_unlock_without_touching_linked_file(self):
+        self.create_vault(self.PASSWORD)
+        other = self.root / "synthetic-preserve"
+        other.write_bytes(b"original")
+        other.chmod(0o600)
+        os.link(other, self.home / ".vault-daemon.lock")
+        code, output = self.terminal_ae("vault", "unlock", answers=[("输入口令", self.PASSWORD)])
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("守护进程未能启动", output)
+        self.assert_status(exists=True, unlocked=False)
+        self.assertEqual(other.read_bytes(), b"original")
+        self.assertFalse((self.home / ".vault-daemon.json").exists())
+
+    def test_busy_volume_during_failed_daemon_start_warns_it_may_still_be_unlocked(self):
+        self.create_vault(self.PASSWORD)
+        (self.home / ".vault-daemon.lock").mkdir()
+        self.env["AE_VAULT_FAKE_BUSY"] = "1"
+        code, output = self.terminal_ae("vault", "unlock", answers=[("输入口令", self.PASSWORD)])
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("可能仍处于解锁状态", output)
+        self.assert_status(exists=True, unlocked=True)
+
+    def test_unrelated_lock_holder_is_never_signalled(self):
+        import fcntl
+        from unittest.mock import patch
+
+        self.home.mkdir()
+        with (self.home / ".vault-daemon.lock").open("wb") as handle:
+            handle.write(b"123456\n")
+            handle.flush()
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            with patch.object(os, "kill") as kill:
+                self.assertFalse(vault_daemon.stop(self.home, timeout=0.01))
+                kill.assert_not_called()
+
     def test_unlock_starts_daemon_and_manual_lock_stops_it_and_cleans_state(self):
         self.create_vault(self.PASSWORD)
         self.unlock_cli()
@@ -274,6 +308,28 @@ class VaultIdleAutoLockTests(_VaultDaemonBase):
     def _is_locked(self) -> bool:
         res = self.run_ae("vault", "status", "--json")
         return res.returncode == 0 and json.loads(res.stdout)["unlocked"] is False
+
+    def test_idle_lock_rechecks_activity_before_stopping_running_services(self):
+        from unittest.mock import patch
+        import vault_reviews
+
+        self.create_vault(self.PASSWORD)
+        self.unlock_cli()
+        _directory, rid = self.build_private_review()
+        proc, port = self.start_server(rid)
+        with patch.dict(os.environ, self.env):
+            box = vault.Vault(self.home)
+            # 在守护进程初次检查闲置后、取得上锁独占权之前提交并认领。
+            self.assertFalse(vault_daemon.private_reviews_activity(self.mount, self.home)[1])
+            self.assertEqual(self.request(port, "POST", "/api/notes", {"page": 1, "text": "Late note"}, rid)[0], 201)
+            self.assertEqual(self.request(port, "POST", "/api/handoff", {"message": "Late work"}, rid)[0], 200)
+            self.assertEqual(self.cli("notes.py", "claim", rid).returncode, 0)
+            result = vault_reviews.lock(
+                box, still_idle=lambda: not vault_daemon.private_reviews_activity(self.mount, self.home)[1]
+            )
+            self.assertTrue(result.unlocked)
+            self.assertIsNone(proc.poll())
+            self.assertEqual(self.request(port, "GET", "/api/health")[0], 200)
 
     def test_idle_auto_locks_without_activity_and_leaves_no_private_trace(self):
         self.env["AE_VAULT_IDLE_TIMEOUT_SECONDS"] = "1.8"

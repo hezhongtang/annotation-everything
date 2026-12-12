@@ -338,7 +338,7 @@ def release_vault_ports(*, root: str | Path | None = None) -> None:
         doc.pop("vault", None)
 
 
-def _set_dir(reviews: dict[str, Any], rid: str, d: str) -> dict[str, Any]:
+def _set_dir(reviews: dict[str, Any], rid: str, d: str, *, require_new: bool = False) -> dict[str, Any]:
     """取（或新建）条目并把目录更新为 d。d 是从登记在册的那份审阅复制来的副本：拒绝。
 
     原目录已不在（整个搬走了、或已删除）才按标识更新路径。候选原目录是台账登记的目录，
@@ -347,6 +347,8 @@ def _set_dir(reviews: dict[str, Any], rid: str, d: str) -> dict[str, Any]:
     e = reviews.get(rid)
     if e is None:
         e = reviews[rid] = {"dir": d, "port": None}
+    elif require_new:
+        raise CopiedDir(T("ledger.err.copied", dir=d, old=Path(e["dir"]), rid=rid[:8]))
     elif e["dir"] != d:
         if copied_from(d, {"reviewId": rid}, origin=Path(e["dir"])) is not None:
             raise CopiedDir(T("ledger.err.copied", dir=d, old=Path(e["dir"]), rid=rid[:8]))
@@ -355,7 +357,12 @@ def _set_dir(reviews: dict[str, Any], rid: str, d: str) -> dict[str, Any]:
 
 
 def register(
-    rid: str, review_dir: Path, *, root: str | Path | None = None, require_manifest: bool = False
+    rid: str,
+    review_dir: Path,
+    *,
+    root: str | Path | None = None,
+    require_manifest: bool = False,
+    require_new: bool = False,
 ) -> dict[str, Any]:
     """登记（或更新目录）一份审阅，返回它的条目。标识不合法时不登记。
 
@@ -369,7 +376,7 @@ def register(
     with _edit(root=root) as (_, doc):
         if require_manifest and not Path(d, "review.json").is_file():
             raise LedgerError(T("ledger.err.reviewGone", dir=d))
-        return dict(_set_dir(doc["reviews"], rid, d))
+        return dict(_set_dir(doc["reviews"], rid, d, require_new=require_new))
 
 
 def owners(*, root: str | Path | None = None) -> dict[int, str]:
@@ -385,6 +392,7 @@ def assign_port(
     is_free: Callable[[int], bool] = lambda p: True,
     root: str | Path | None = None,
     port_pool: range | None = None,
+    require_new: bool = False,
 ) -> int:
     """返回这份审阅的专属端口；还没有就分配一个，此后不变。
 
@@ -396,7 +404,7 @@ def assign_port(
     d = str(Path(review_dir).resolve())
     with _edit(root=root) as (h, doc):
         reviews = doc["reviews"]
-        e = _set_dir(reviews, rid, d)
+        e = _set_dir(reviews, rid, d, require_new=require_new)
         if e.get("port"):
             if port_pool is not None and e["port"] not in port_pool:
                 raise LedgerError(T("vault.err.invalid-review-port"))
@@ -488,9 +496,12 @@ def match_entries(key: str, items: dict[str, Any]) -> str:
     return hits[0]
 
 
-def forget(key: str, *, root: str | Path | None = None) -> tuple[str, dict[str, Any]]:
+def forget(key: str, *, root: str | Path | None = None, expected_dir: Path | None = None) -> tuple[str, dict[str, Any]]:
+    """移动和回滚时，在锁内确认当前登记仍指向预期目录才移除。"""
     rid = match(key, root=root)
     with _edit(root=root) as (_, doc):
+        if expected_dir is not None and doc["reviews"].get(rid, {}).get("dir") != str(expected_dir):
+            raise LedgerError(T("ledger.err.gone", rid=rid))
         e = doc["reviews"].pop(rid, None)
     if e is None:
         raise LedgerError(T("ledger.err.gone", rid=rid))

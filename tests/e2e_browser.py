@@ -2388,6 +2388,40 @@ def vault_overview_checks(browser, tmp: Path):
         )
         page.select_option("#localePick", "zh-CN")
 
+        # 混合批量停止时只有普通审阅能留在标签页的重试记录里。
+        box.serve_review(ordinary_dir)
+        box.serve_review(private_dir)
+        page.click("#overviewRefresh")
+        ok(
+            wait_dom(
+                page,
+                "() => document.querySelectorAll('[data-overview-group=running] [data-review-id]').length === 2",
+                10,
+                condition="普通和隐私审阅均运行中",
+            ),
+            "首页可同时停止两种审阅",
+        )
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.click("#overviewStopAll")
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewBatchStatus').dataset.state === 'stopped'",
+                20,
+                condition="混合批量停止完成",
+            )
+            and private_name in page.inner_text("#overviewBatchTargets")
+            and wait_until(
+                lambda: all(p.poll() is not None for p in box.procs[-2:]), page, 8, condition="两份服务退出"
+            ),
+            "解锁时可查看混合批次内的隐私审阅停止结果",
+        )
+        stored_batch = page.evaluate("() => JSON.stringify([localStorage, sessionStorage])")
+        ok(
+            ordinary_name in stored_batch and private_name not in stored_batch and private_rid not in stored_batch,
+            "混合批次的浏览器存储里只有普通审阅",
+        )
+
         # 制造未完成批次，验证总览首页上锁失败时逐份展示原因，交回后正常上锁
         priv_port = box.serve_review(private_dir)
         health = ctx.request.get(f"http://127.0.0.1:{priv_port}/api/health").json()
@@ -2449,6 +2483,24 @@ def vault_overview_checks(browser, tmp: Path):
             condition="交回后首页上锁成功并隐藏隐私审阅",
         )
         ok(relocked and not page.is_visible("#overviewVaultLockFailures"), "首页上锁成功后恢复已上锁状态且隐藏隐私审阅")
+        ok(
+            private_name not in page.inner_text("body")
+            and not page.locator(f'[data-batch-review="{private_rid}"]').count()
+            and ordinary_name in page.inner_text("#overviewBatchTargets"),
+            "上锁后批量停止结果只保留普通审阅",
+        )
+        page.reload()
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewVaultStatus')?.dataset.state === 'locked'",
+                10,
+                condition="重载后仍显示已上锁",
+            )
+            and private_name not in page.inner_text("body")
+            and ordinary_name in page.inner_text("#overviewBatchTargets"),
+            "重载页面不会从批量停止记录恢复隐私审阅",
+        )
         page.close()
 
         # 对照页总览视图边界：展示上锁状态和引导提示，但不提供越权的解锁或上锁控件
@@ -2635,6 +2687,22 @@ def vault_private_review_checks(browser, tmp: Path):
         )
         page.fill("#ntext", "")
 
+        ok(
+            wait_dom(page, "() => !hasPrivateUnsaved()", 5, condition="清空批注草稿后不再提醒"),
+            "清空当前草稿后不再拦截关页",
+        )
+        page.click("#pageAnalysisStart")
+        page.fill("#analysisStartText", "合成分析草稿")
+        page.close(run_before_unload=True)
+        ok(
+            wait_until(lambda: len(dialogs) == 2, page, 5, condition="分析草稿未提交时关页出现提醒")
+            and not page.is_closed()
+            and page.evaluate(stored) == [],
+            "新建分析时的草稿只放在内存，关页前提醒",
+        )
+        page.click("#analysisStartDialog [data-close]")
+        ok(page.evaluate("() => !hasPrivateUnsaved()"), "取消分析后不再提示未提交的分析草稿")
+
         # 服务断线：批注只在内存排队，关页提醒；服务恢复后自动补传
         stop(box.procs.pop())
         add_note(page, "断线时写的合成批注")
@@ -2645,7 +2713,7 @@ def vault_private_review_checks(browser, tmp: Path):
         )
         page.close(run_before_unload=True)
         ok(
-            wait_until(lambda: len(dialogs) == 2, page, 5, condition="有未送达批注时关页出现提醒"),
+            wait_until(lambda: len(dialogs) == 3, page, 5, condition="有未送达批注时关页出现提醒"),
             "有未送达的批注时关页前提醒",
         )
         ok(box.serve_review(private_dir) == port, "重新启动后沿用原来的专属端口")
@@ -2658,7 +2726,7 @@ def vault_private_review_checks(browser, tmp: Path):
         closed = time.monotonic() + 5
         while not page.is_closed() and time.monotonic() < closed:
             ctx.request.get(url + "api/health")  # 让 playwright 处理关页事件
-        ok(page.is_closed() and len(dialogs) == 2, "没有草稿和未送达批注时直接关页，不提醒")
+        ok(page.is_closed() and len(dialogs) == 3, "没有草稿和未送达批注时直接关页，不提醒")
 
         # file:// 直接打开：只有提示，不展示内容
         blocked = ctx.new_page()

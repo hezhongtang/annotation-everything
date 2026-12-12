@@ -439,6 +439,7 @@ JSON 与 Markdown 导出都不包含分析事件、问答、问题树或轮次�
 | `.snapshots/batch-N/{base,draft}/` | notes.py | 初改前后的源文件快照，`notes.py diff` 用（含源文件内容，按经营数据对待） |
 | `server.log` | 服务 | 启停、改动、拒绝原因代码、错误（请求字段已过滤，但仍属不可信数据） |
 | `.annotation-server.json` | 服务 | 运行中的 pid、端口、地址、是否配了钩子；停止时删除 |
+| `.annotation-serving.lock` | 服务 | 支持保险箱的平台在服务运行期间持有共享锁。即使临时端口的状态文件丢失，也拒绝移动或遗忘活动审阅 |
 | `.annotation-stop.json` | `serve.py stop` / 服务 | 审阅级停止标识、`stopping` / `stopped` / `incomplete` 状态与各组件确认；私有原子写入，显式启动才解除停止，不写入台账 |
 | `.annotation-wait.<pid>.json` | notes.py wait | 有代理在等这份审阅（pid、阶段 draft / review / any），每个 `wait` 进程一个；结束（含 Ctrl+C、SIGTERM）时删除，进程已退出的视为没有 |
 | `.notes.lock` | 服务 / notes.py | 文件锁 |

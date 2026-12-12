@@ -89,11 +89,24 @@ class _Layout:
     aliases: dict[str, str] = field(default_factory=dict)
     originals: list[Path] = field(default_factory=list)
     trees: set[Path] = field(default_factory=set)
+    skipped: set[Path] = field(default_factory=set)
+    written: dict[Path, tuple[int, ...]] = field(default_factory=dict)
+
+    def rewrite(self, path: Path, text: str) -> None:
+        """只改写本次复制的文件。原子替换成功后按新的文件身份校验和回滚。"""
+        if self.written.get(path) != _fingerprint(path.lstat()):
+            raise vault.VaultError("move-verify-failed")
+        fsutil.atomic_write(path, text, prefix=".move-")
+        self.written[path] = _fingerprint(path.lstat())
+
+    def rewrite_json(self, path: Path, value) -> None:
+        self.rewrite(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
     def add_tree(self, source: Path, target: Path, *, skip=()) -> None:
         if source in self.trees:
             return
         self.trees.add(source)
+        self.skipped.update(skip)
         files, folders = _scan(source, skip)
         self.folders[target] = source
         self.folders.update({target / path.relative_to(source): path for path in folders})
@@ -113,16 +126,15 @@ def _check_cancel() -> None:
 
 def _transient(name: str) -> bool:
     """服务状态和等待标记描述的是原位置上的进程，停止后即使残留也不搬。"""
-    return name == ledger.STATUS_FILE or name.startswith(ledger.WAIT_PREFIX)
-
-
-def _disposable(path: Path, info: os.stat_result) -> bool:
-    """来源里不随审阅走的文件：运行状态，和取锁时留下的空锁文件。"""
-    return _transient(path.name) or (path.name.startswith(".") and path.suffix == ".lock" and info.st_size == 0)
+    return name == ledger.STATUS_FILE or (
+        name.startswith(ledger.WAIT_PREFIX) and name.endswith(".json") and name[len(ledger.WAIT_PREFIX) : -5].isdigit()
+    )
 
 
 def _scan(root: Path, skip=()) -> tuple[list[Path], list[Path]]:
     """列出目录里的普通文件和子目录。符号链接和特殊文件无法原样搬走，直接拒绝。"""
+    if root.resolve() != root:
+        raise vault.VaultError("move-unsupported-file")
 
     def fail(error):
         raise error
@@ -131,20 +143,19 @@ def _scan(root: Path, skip=()) -> tuple[list[Path], list[Path]]:
     for current, names, leaves in os.walk(root, onerror=fail):
         for name in sorted(names + leaves):
             path = Path(current) / name
-            if path in skip:
-                continue
             mode = path.lstat().st_mode
             if stat.S_ISDIR(mode):
                 folders.append(path)
             elif stat.S_ISREG(mode):
-                files.append(path)
+                if path not in skip:
+                    files.append(path)
             else:
                 raise vault.VaultError("move-unsupported-file")
     return files, folders
 
 
 def _skipped(directory: Path) -> set[Path]:
-    return {path for path in directory.iterdir() if _transient(path.name)}
+    return {path for path in directory.iterdir() if _transient(path.name) and path.is_file()}
 
 
 def _find(key: str | Path, *, private: bool, mount: Path) -> _Review:
@@ -172,6 +183,9 @@ def _find(key: str | Path, *, private: bool, mount: Path) -> _Review:
         raise vault.VaultError("move-conflict")
     entry = entries[rid]
     directory = Path(entry["dir"])
+    # 登记的是解析后的绝对路径。锁定前后都要拒绝后来被替换成软链接的根或父目录。
+    if directory.resolve() != directory:
+        raise vault.VaultError("move-unsupported-file")
     if ledger.entry_state(rid, entry) != "ok" or vault.contains_path(directory) != private:
         raise vault.VaultError("move-review-unavailable")
     return _Review(rid, directory, ledger.read_manifest(directory), entry.get("port"), root)
@@ -182,7 +196,15 @@ def _assert_stopped(review: _Review) -> None:
     state, pid, busy = vault_reviews.activity(review.directory, review.manifest)
     if state == "stopped" and pid is not None and vault_reviews.wait_for_exit(pid, EXIT_WAIT):
         pid = None
-    if pid is not None or (busy and state != "stopped") or serve.read_wait(review.directory):
+    if pid is None and type(review.port) is int and 1024 <= review.port <= 65535:
+        if serve.overview_health(serve.probe(review.port), review.rid, review.directory, review.port):
+            raise vault.VaultError("move-not-stopped")
+    if (
+        pid is not None
+        or vault_reviews.serving(review.directory)
+        or (busy and state != "stopped")
+        or serve.read_wait(review.directory)
+    ):
         raise vault.VaultError("move-not-stopped")
 
 
@@ -216,11 +238,22 @@ def _others(review: _Review, mount: Path) -> list[_Review]:
 
 
 def _uses(other: _Review, tree: Path) -> bool:
-    """另一份审阅的目录、材料原件或资源根是否在 tree 里。"""
-    root = (other.manifest.get("build") or {}).get("assetRoot")
-    paths = [other.directory, _recorded(other, "report"), _recorded(other, "script")]
-    paths.append(Path(root) if isinstance(root, str) and root else None)
-    return any(path is not None and _within(path, tree) for path in paths)
+    """包括资源根在上级目录、只引用了 tree 中一张图片的情形。"""
+    build = other.manifest.get("build") or {}
+    root = build.get("assetRoot")
+    root = Path(root).resolve() if isinstance(root, str) and root else None
+    report = _recorded(other, "report")
+    paths = [other.directory, report, _recorded(other, "script"), root]
+    if any(path is not None and _within(path, tree) for path in paths):
+        return True
+    if report is None or not _within(tree, root or report.parent) or not build_viewer.is_html_report(report):
+        return False
+    try:
+        aliases = build.get("assetAliases")
+        scanner = build_viewer.capture_assets(report, root, aliases if isinstance(aliases, dict) else None)
+    except (SystemExit, OSError, ValueError, build_viewer.BuildError):
+        return True  # 资源根覆盖待删目录，无法确认归属就保留
+    return any(_within(path, tree) for path in scanner.files)
 
 
 def _refuse_shared_directory(review: _Review, others: list[_Review], home: Path) -> None:
@@ -268,48 +301,56 @@ def _materials(review: _Review) -> tuple[Path | None, Path | None, Path | None, 
     return report, found["script"], asset_root, video
 
 
-def _plan(review: _Review, destination: Path, materials: Path, *, owned_area: Path | None = None, others=()) -> _Layout:
-    """安排新位置的布局。
+def _retirable_copies(layout: _Layout, area: Path, others) -> None:
+    """只有实际使用的材料与创建副本时的清单完全相符，且没有其他使用者或文件，才清理副本目录。
 
-    审阅目录里的材料随目录一起走。owned_area 是保险箱的材料区：其中每份审阅的副本目录整个搬出，Agent 后来
-    加进去的资源也不会漏。其余位置的材料，以及另一份审阅也在用的副本目录，只复制报告、它用到的资源、核验
-    记录和讲稿。
+    只比较清单，不按其中的路径取文件。清单缺失或归属不明时，卷内原件留给审阅人处理。
     """
+    candidates: dict[Path, set[Path]] = {}
+    for path in layout.originals:
+        if path.is_relative_to(area) and len(parts := path.relative_to(area).parts) > 1:
+            candidates.setdefault(area / parts[0], set()).add(path)
+    for tree, paths in candidates.items():
+        record = tree / vault_reviews.COPY_RECORD
+        try:
+            data = json.loads(fsutil.read_private_text(record, max_bytes=4 * 1024 * 1024))
+            if data != vault_reviews.material_inventory(tree, (path.relative_to(tree) for path in paths)):
+                continue
+            files, folders = _scan(tree)
+            if set(files) != paths | {record} or any(_uses(other, tree) for other in others):
+                continue
+            if any(not any(path.is_relative_to(folder) for path in paths) for folder in folders):
+                continue
+        except (OSError, ValueError, vault.VaultError):
+            continue
+        layout.trees.add(tree)
+        layout.skipped.add(record)
+        layout.originals = [path for path in layout.originals if path not in paths]
+
+
+def _plan(review: _Review, destination: Path, materials: Path, *, owned_area: Path | None = None, others=()) -> _Layout:
+    """审阅目录随行。材料区只带走报告、它用到的资源、核验记录和讲稿，绝不按目录打包。"""
     layout = _Layout()
     layout.add_tree(review.directory, destination, skip=_skipped(review.directory))
+    if any(path.name == ".git" for path in (*layout.folders.values(), *layout.files.values())):
+        raise vault.VaultError("move-shared-directory")
     report, script, asset_root, video = _materials(review)
     aliases = (review.manifest.get("build") or {}).get("assetAliases")
     if isinstance(aliases, dict):
         layout.aliases = {key: value for key, value in aliases.items() if isinstance(value, str)}
 
-    def owned(path: Path) -> Path | None:
-        if owned_area is None or not path.is_relative_to(owned_area):
-            return None
-        parts = path.relative_to(owned_area).parts
-        tree = owned_area / parts[0]
-        return tree if len(parts) > 1 and not any(_uses(other, tree) for other in others) else None
-
-    def home_of(path: Path, root: Path | None) -> Path | None:
-        """整棵随行的目录：审阅目录，或材料区里的副本目录。资源根也要在里面才算。"""
-        for tree in (review.directory, owned(path)):
-            if tree is not None and path.is_relative_to(tree) and (root is None or root.is_relative_to(tree)):
-                return tree
-        return None
-
-    trees: dict[Path, Path] = {}  # 材料副本目录 → 新位置
     loose: dict[str, Path] = {}
     for kind, path, root in (("report", report, asset_root), ("script", script, None)):
         if path is None:
             continue
-        tree = home_of(path, root)
-        if tree is None:
+        if not path.is_relative_to(review.directory) or (
+            root is not None and not root.is_relative_to(review.directory)
+        ):
             loose[kind] = path
-        elif tree != review.directory:
-            trees.setdefault(tree, materials)
-    if len(trees) + bool(loose) > 1:  # 来自不同位置的材料各放一个子目录，避免重名
-        trees = {tree: materials / str(number) for number, tree in enumerate(trees, 1)}
-    for tree, target in trees.items():
-        layout.add_tree(tree, target)
+        else:
+            layout.sources[kind] = destination / path.relative_to(review.directory)
+            if root is not None:
+                layout.asset_root = destination / root.relative_to(review.directory)
 
     used: set[Path] = set()
     if report is not None and not video and build_viewer.is_html_report(report):
@@ -320,55 +361,67 @@ def _plan(review: _Review, destination: Path, materials: Path, *, owned_area: Pa
             raise vault.VaultError("move-material-unreadable") from None
         used, layout.aliases = scanner.files, scanner.aliases
 
-    def relocated(path: Path, tree: Path) -> Path:
-        return (destination if tree == review.directory else trees[tree]) / path.relative_to(tree)
-
-    for kind, path, root in (("report", report, asset_root), ("script", script, None)):
-        tree = home_of(path, root) if path is not None else None
-        if path is not None and tree is not None:
-            layout.sources[kind] = relocated(path, tree)
-            if root is not None:
-                layout.asset_root = relocated(root, tree)
     if loose:
-        base = materials / "loose" if trees else materials
         files, report_at, script_at, root_at = vault_reviews.plan_materials(
             loose.get("report"),
             loose.get("script"),
             asset_root=asset_root if "report" in loose else None,
             assets=used if "report" in loose else None,
         )
-        layout.files.update({base / relative: source for relative, source in files.items()})
+        if any(vault.contains_path(source) != (owned_area is not None) for source in files.values()):
+            raise vault.VaultError("unsafe-path")
+        layout.files.update({materials / relative: source for relative, source in files.items()})
         layout.originals = sorted(path for path in set(files.values()) if not path.is_relative_to(review.directory))
+        if owned_area is not None:
+            _retirable_copies(layout, owned_area, others)
         if report_at is not None:
-            layout.sources["report"] = base / report_at
-            layout.asset_root = base / root_at if root_at is not None else None
+            layout.sources["report"] = materials / report_at
+            layout.asset_root = materials / root_at if root_at is not None else None
         if script_at is not None:
-            layout.sources["script"] = base / script_at
+            layout.sources["script"] = materials / script_at
     if video and layout.sources["report"] is None:
         media = build_viewer.resolve_sources(review.directory, review.manifest)["report"]
         layout.sources["report"] = destination / media.relative_to(review.directory.resolve())
     return layout
 
 
-def _fingerprint(info: os.stat_result) -> tuple[int, int, int]:
-    return info.st_ino, info.st_size, info.st_mtime_ns
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
 
 
-def _copy_file(source: Path, target: Path) -> tuple[int, str]:
+def _fingerprint(info: os.stat_result) -> tuple[int, ...]:
+    return *_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _copy_file(source: Path, target: Path) -> tuple[int, str, tuple[int, int]]:
     """复制一个文件，保留权限和修改时间，返回读到的大小和哈希。"""
     digest, size = hashlib.sha256(), 0
-    with source.open("rb") as reader, target.open("xb") as writer:
-        info = os.fstat(reader.fileno())
-        while block := reader.read(CHUNK):
-            _check_cancel()
-            digest.update(block)
-            size += len(block)
-            writer.write(block)
-        writer.flush()
-        os.fsync(writer.fileno())
-    os.chmod(target, stat.S_IMODE(info.st_mode))
-    os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
-    return size, digest.hexdigest()
+    created = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(source, flags), "rb") as reader:
+            info = os.fstat(reader.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise vault.VaultError("move-unsupported-file")
+            with os.fdopen(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as writer:
+                fd = writer.fileno()
+                created = _identity(os.fstat(fd))
+                while block := reader.read(CHUNK):
+                    _check_cancel()
+                    digest.update(block)
+                    size += len(block)
+                    writer.write(block)
+                writer.flush()
+                os.fchmod(fd, info.st_mode & 0o777)
+                os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns))
+                os.fsync(fd)
+        return size, digest.hexdigest(), created
+    except BaseException:
+        if created is not None:
+            with contextlib.suppress(FileNotFoundError):
+                if _identity(target.lstat()) == created:
+                    target.unlink()
+        raise
 
 
 def _matches(path: Path, size: int, expected: str) -> bool:
@@ -385,9 +438,9 @@ class _Transfer:
 
     def __init__(self, layout: _Layout, staged):
         self.layout, self.staged = layout, staged
-        self.seen: dict[Path, tuple[int, int, int]] = {}
-        self.files: list[Path] = []
-        self.folders: list[Path] = []
+        self.seen: dict[Path, tuple[int, ...]] = {}
+        self.source_dirs: dict[Path, tuple[int, int]] = {}
+        self.folders: dict[Path, tuple[int, int]] = {}
 
     def make_folder(self, path: Path) -> None:
         missing = []
@@ -396,14 +449,17 @@ class _Transfer:
                 raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
             missing.append(path)
             path = path.parent
+        if path.resolve() != path:
+            raise vault.VaultError("unsafe-path")
         for item in reversed(missing):
             item.mkdir(mode=0o700)
-            self.folders.append(item)
+            self.folders[item] = _identity(item.lstat())
 
     def copy(self) -> None:
         """按布局复制并逐文件校验，再确认来源在此期间没有任何改动。"""
         layout = self.layout
-        self.seen = {source: _fingerprint(source.stat()) for source in layout.files.values()}
+        self.seen = {source: _fingerprint(source.lstat()) for source in set(layout.files.values()) | layout.skipped}
+        self.source_dirs = {path: _identity(path.lstat()) for tree in layout.trees for path in (tree, *_scan(tree)[1])}
         copied: list[tuple[Path, int, str]] = []
         for target in sorted(layout.folders):
             self.make_folder(self.staged(target))
@@ -411,42 +467,59 @@ class _Transfer:
             _check_cancel()
             place = self.staged(target)
             self.make_folder(place.parent)
-            self.files.append(place)
-            try:
-                copied.append((place, *_copy_file(source, place)))
-            except FileExistsError:
-                self.files.pop()  # 不是这次写的，回滚时不能动
-                raise
+            size, digest, created = _copy_file(source, place)
+            info = place.lstat()
+            if _identity(info) != created:
+                raise vault.VaultError("move-verify-failed")
+            layout.written[place] = _fingerprint(info)
+            copied.append((place, size, digest))
         if not all(_matches(*item) for item in copied):
             raise vault.VaultError("move-verify-failed")
         self.assert_unchanged()
 
     def assert_unchanged(self) -> None:
         try:
-            present = {path for tree in self.layout.trees for path in _scan(tree, _skipped(tree))[0]}
+            present = {path for tree in self.layout.trees for path in _scan(tree)[0]}
             changed = present - self.seen.keys() or any(
-                _fingerprint(path.stat()) != seen for path, seen in self.seen.items()
+                _fingerprint(path.lstat()) != seen for path, seen in self.seen.items()
             )
+            if not self.destination_intact():
+                raise vault.VaultError("move-verify-failed")
         except FileNotFoundError:
             changed = True
         if changed:
             raise vault.VaultError("move-source-changed")
 
+    def destination_intact(self) -> bool:
+        return all(_fingerprint(path.lstat()) == value for path, value in self.layout.written.items())
+
     def restore_folder_modes(self) -> None:
         created = set(self.folders)
         for target, source in sorted(self.layout.folders.items(), reverse=True):
             if (place := self.staged(target)) in created:
-                os.chmod(place, stat.S_IMODE(source.stat().st_mode) | stat.S_IRWXU)
+                os.chmod(place, (source.stat().st_mode & 0o777) | stat.S_IRWXU)
+
+    def place(self, source: Path, destination: Path) -> None:
+        """卷内临时目录改名后，仍只跟踪此次创建的内容。"""
+        if os.path.lexists(destination):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
+        source.rename(destination)
+        for records in (self.layout.written, self.folders):
+            for path in list(records):
+                if path.is_relative_to(source):
+                    records[destination / path.relative_to(source)] = records.pop(path)
 
     def undo(self) -> None:
         """撤销这次写入的内容。目标目录里别的程序或审阅人放进来的文件原样保留。"""
-        for path in self.files:
+        for path, fingerprint in self.layout.written.items():
             with contextlib.suppress(OSError):
-                path.unlink(missing_ok=True)
+                if _fingerprint(path.lstat()) == fingerprint:
+                    path.unlink()
         for path in reversed(self.folders):
             with contextlib.suppress(OSError):
-                path.rmdir()
-        if any(os.path.lexists(path) for path in self.files):
+                if _identity(path.lstat()) == self.folders[path]:
+                    path.rmdir()
+        if any(os.path.lexists(path) for path in self.layout.written):
             raise vault.VaultError("move-rollback-failed")
 
     def retire(self, trees: list[Path]) -> tuple[list[Path], list[Path]]:
@@ -454,16 +527,19 @@ class _Transfer:
         leftovers, changed = [], []
         for tree in trees:
             stuck = False
+            if tree.resolve() != tree or _identity(tree.lstat()) != self.source_dirs[tree]:
+                leftovers.append(tree)
+                continue
             for current, names, leaves in os.walk(tree, topdown=False):
                 for name in leaves + names:
                     path = Path(current) / name
                     try:
                         info = path.lstat()
-                        if stat.S_ISDIR(info.st_mode):
+                        if stat.S_ISDIR(info.st_mode) and self.source_dirs.get(path) == _identity(info):
                             path.rmdir()
-                        elif _disposable(path, info) or self.seen.get(path) == _fingerprint(info):
+                        elif self.seen.get(path) == _fingerprint(info):
                             path.unlink()
-                        else:
+                        elif not stat.S_ISDIR(info.st_mode) or not any(item.is_relative_to(path) for item in changed):
                             changed.append(path)
                     except OSError:
                         stuck = stuck or not path.is_dir()  # 目录删不掉，是因为里面还有上面记下的文件
@@ -499,7 +575,7 @@ def _rewrite(review: _Review, layout: _Layout, destination: Path, place: Path, *
             "assetRoot": str(layout.asset_root) if layout.asset_root is not None else None,
             **({"assetAliases": layout.aliases} if layout.aliases else {}),
         }
-    _write_json(place / "review.json", manifest)
+    layout.rewrite_json(place / "review.json", manifest)
 
     _rewrite_word_keys(review, layout, place)
     binding_file = place / wakeup.BINDING_FILE
@@ -508,7 +584,7 @@ def _rewrite(review: _Review, layout: _Layout, destination: Path, place: Path, *
         with contextlib.suppress(ValueError):
             binding = json.loads(binding_file.read_text(encoding="utf-8"))
             if isinstance(binding, dict) and binding.get("reviewDir") == str(review.directory):
-                _write_json(binding_file, {**binding, "reviewDir": str(destination)})
+                layout.rewrite_json(binding_file, {**binding, "reviewDir": str(destination)})
 
     page = place / "index.html"
     if page.is_file():
@@ -518,7 +594,7 @@ def _rewrite(review: _Review, layout: _Layout, destination: Path, place: Path, *
             text = serve.private_page(text, locale)
         else:
             text = serve.public_page(text, str(manifest.get("title") or review.name))
-        fsutil.atomic_write(page, text, prefix=".move-")
+        layout.rewrite(page, text)
 
 
 def _rewrite_word_keys(review: _Review, layout: _Layout, place: Path) -> None:
@@ -549,7 +625,7 @@ def _rewrite_word_keys(review: _Review, layout: _Layout, place: Path) -> None:
             before = json.loads((place / name).read_text(encoding="utf-8"))
             after = moved(before)
             if after != before:
-                _write_json(place / name, after)
+                layout.rewrite_json(place / name, after)
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -558,6 +634,9 @@ def _write_json(path: Path, value: dict) -> None:
 
 def _reregister(review: _Review, destination: Path, *, ledger_root: Path | None) -> int:
     """先登记到新台账并分配端口，再从原台账移除。任一步失败都恢复两个台账。"""
+    if ledger.get(review.rid, root=review.ledger_root) != {"dir": str(review.directory), "port": review.port}:
+        raise vault.VaultError("move-conflict")
+    removing_source = False
     try:
         port = ledger.assign_port(
             review.rid,
@@ -565,27 +644,36 @@ def _reregister(review: _Review, destination: Path, *, ledger_root: Path | None)
             is_free=vault._port_is_free,
             root=ledger_root,
             port_pool=ledger.vault_port_range() if ledger_root is not None else None,
+            require_new=True,
         )
-        ledger.forget(review.rid, root=review.ledger_root)
+        removing_source = True
+        ledger.forget(review.rid, root=review.ledger_root, expected_dir=review.directory)
         return port
+    except ledger.CopiedDir:
+        raise vault.VaultError("move-conflict") from None
     except BaseException:
         restored = True
         try:
-            if ledger.get(review.rid, root=review.ledger_root) is None:
-                ledger.register(review.rid, review.directory, root=review.ledger_root)
-                if review.port is not None:
-                    ledger.claim_port(
+            if removing_source and ledger.get(review.rid, root=review.ledger_root) is None:
+                if review.port is None:
+                    ledger.register(review.rid, review.directory, root=review.ledger_root, require_new=True)
+                else:
+                    restored_port = ledger.assign_port(
                         review.rid,
                         review.directory,
-                        review.port,
+                        prefer=review.port,
+                        require_new=True,
+                        is_free=vault._port_is_free,
                         root=review.ledger_root,
                         port_pool=ledger.vault_port_range() if review.ledger_root is not None else None,
                     )
+                    restored = restored_port == review.port
         except (OSError, ledger.LedgerError):
             restored = False
         try:
-            if ledger.get(review.rid, root=ledger_root) is not None:
-                ledger.forget(review.rid, root=ledger_root)
+            entry = ledger.get(review.rid, root=ledger_root)
+            if entry is not None and Path(entry["dir"]) == destination:
+                ledger.forget(review.rid, root=ledger_root, expected_dir=destination)
         except (OSError, ledger.LedgerError):
             restored = False
         if not restored:
@@ -618,23 +706,18 @@ def _move_errors():
         raise vault.VaultError("move-failed") from None
 
 
-def _discard(paths) -> None:
-    for path in paths:
-        if os.path.lexists(path):
-            shutil.rmtree(path, ignore_errors=True)
-    if any(os.path.lexists(path) for path in paths):
-        raise vault.VaultError("move-rollback-failed")
-
-
 def _finish(review: _Review, transfer: _Transfer, trees: list[Path], moved: Moved, clean_up) -> Moved:
     """登记已经转走，只剩清理来源。这里的中断和错误不再算移动失败，没清完的如实列出。"""
     try:
-        leftovers, moved.changed = transfer.retire(trees)
+        if transfer.destination_intact():
+            leftovers, moved.changed = transfer.retire(trees)
+        else:
+            leftovers = trees
         clean_up()
         # 移动期间别的命令可能又按旧位置登记了一次
         entry = ledger.get(review.rid, root=review.ledger_root)
         if entry is not None and Path(entry["dir"]) == review.directory:
-            ledger.forget(review.rid, root=review.ledger_root)
+            ledger.forget(review.rid, root=review.ledger_root, expected_dir=review.directory)
     except (OSError, ledger.LedgerError, KeyboardInterrupt):
         leftovers = [tree for tree in trees if os.path.lexists(tree)]
     moved.leftovers = [*leftovers, *moved.leftovers]
@@ -650,7 +733,8 @@ def _pending(mount: Path) -> list[dict]:
 
 
 def _record_pending(mount: Path, review: _Review, path: Path) -> None:
-    _save_pending(mount, [*_pending(mount), {"reviewId": review.rid, "path": str(path)}])
+    item = {"reviewId": review.rid, "path": str(path), "moveOut": review.ledger_root is not None}
+    _save_pending(mount, [*_pending(mount), item])
 
 
 def _clear_pending(mount: Path, path: Path) -> None:
@@ -668,13 +752,15 @@ def _save_pending(mount: Path, records: list[dict]) -> None:
 def interrupted(mount: Path) -> list[Path]:
     """移动被强行中断（断电、强制结束）或没能清完时，仍留在保险箱外的明文目录。
 
-    审阅已不在保险箱内，或那个位置后来又建了别的审阅，都不算残留。"""
+    卷外已有正式登记的目录不算残留。改用另一目录重试移出后，先前中断留下的明文仍要提醒。"""
     found = []
     private = ledger.entries(root=mount)
     reused = {entry["dir"] for rid, entry in ledger.entries(root=None).items() if rid not in private}
     for item in _pending(mount):
         path = item.get("path")
-        if item.get("reviewId") not in private or not isinstance(path, str) or path in reused:
+        if not isinstance(path, str) or path in reused:
+            continue
+        if not item.get("moveOut") and item.get("reviewId") not in private:
             continue
         with contextlib.suppress(OSError):
             if _occupants(Path(path)):
@@ -769,20 +855,22 @@ def _move_in(review: _Review, mount: Path, home: Path) -> Moved:
                 return stage / name / path.relative_to(final)
         raise vault.VaultError("unsafe-path")
 
-    placed = [stage]
+    transfer = None
     try:
         layout = _plan(review, destination, materials)
-        if any(path.name == ".git" for path in (*layout.folders.values(), *layout.files.values())):
-            raise vault.VaultError("move-shared-directory")
         transfer = _Transfer(layout, staged)
         transfer.copy()
         _rewrite(review, layout, destination, stage / "review", private=True)
         transfer.restore_folder_modes()
         if (stage / "materials").is_dir():
-            (stage / "materials").rename(materials)
-            placed.append(materials)
-        (stage / "review").rename(destination)
-        placed.append(destination)
+            vault_reviews.record_material_copies(
+                stage / "materials",
+                (path.relative_to(materials) for path in layout.files if path.is_relative_to(materials)),
+            )
+            record = stage / "materials" / vault_reviews.COPY_RECORD
+            layout.written[record] = _fingerprint(record.lstat())
+            transfer.place(stage / "materials", materials)
+        transfer.place(stage / "review", destination)
         vault_reviews.require_materials(destination)
         _settle(destination / "review.json")
         _record_pending(mount, review, review.directory)
@@ -792,7 +880,9 @@ def _move_in(review: _Review, mount: Path, home: Path) -> Moved:
         port = _committed(review, destination, mount)
         if port is None:
             _clear_pending(mount, review.directory)
-            _discard(placed)
+            if transfer is not None:
+                transfer.undo()
+            shutil.rmtree(stage, ignore_errors=True)
             raise
 
     def clean_up():

@@ -75,6 +75,8 @@ Run these commands from the repository root. `create`, `unlock`, `passwd`, `dest
 
 Either move requires an unlocked vault and a stopped review. The review ID, annotations, batches, analyses, and processing records stay the same, and a new dedicated port is assigned. The size and hash of every copied file are checked. If a check or the registration fails, the previous state is restored. The overview home offers the same actions.
 
+Older pages may still save drafts in the browser. If a page does not support private reviews, run `python3 "$S/build_viewer.py" --rebuild <review-directory>` before moving it into the vault. Here `$S` is the skill's `scripts` directory.
+
 **Move into the vault**:
 
 - The review directory and original material are copied into the vault. After the check, the review directory outside the vault is deleted.
@@ -85,7 +87,7 @@ Either move requires an unlocked vault and a stopped review. The review ID, anno
 
 - The target must be a new or empty directory with an existing parent, outside the vault and `AE_HOME`.
 - Original material goes to `materials/` in the target directory. Material and annotations are then saved as plaintext.
-- After a successful move, the copy inside the vault is deleted. Material still used by other private reviews is kept.
+- Outside the review directory, only the report, referenced assets, verification record and speaker notes travel with the review. After a successful move, AE removes the review copy from the vault. It keeps originals whose ownership is uncertain, shared material and folders where other files have been added.
 
 **Reviews that cannot be moved**:
 

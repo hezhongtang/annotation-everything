@@ -493,9 +493,43 @@ class VaultReviewTests(_VaultCLITestCase):
 
         process, port = self.start_server(first_rid)
         self.assertEqual(port, first)
+        refused = self.cli("serve.py", "forget", first_rid)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("forget-active", refused.stderr)
+        self.assertIsNone(process.poll())
+        self.assertIn(first_rid, json.loads((self.mount / "reviews.json").read_bytes())["reviews"])
+        manifest_file = first_private / "review.json"
+        status_file = first_private / ".annotation-server.json"
+        original_manifest, original_status = manifest_file.read_bytes(), status_file.read_bytes()
+        try:
+            for manifest, status in (
+                (b"{", original_status),
+                (original_manifest, b"{}"),
+                (original_manifest, json.dumps({"pid": 2**100}).encode()),
+            ):
+                manifest_file.write_bytes(manifest)
+                status_file.write_bytes(status)
+                refused = self.cli("serve.py", "forget", first_rid)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("forget-active", refused.stderr)
+                self.assertNotIn("Traceback", refused.stderr)
+                self.assertIn(first_rid, json.loads((self.mount / "reviews.json").read_bytes())["reviews"])
+        finally:
+            manifest_file.write_bytes(original_manifest)
+            status_file.write_bytes(original_status)
         stopped = self.cli("serve.py", "stop", first_rid)
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertEqual(process.wait(timeout=5), 0)
+
+        waiter = first_private / f".annotation-wait.{os.getpid()}.json"
+        waiter.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        try:
+            manifest_file.write_text(json.dumps({"reviewId": second_rid}), encoding="utf-8")
+            refused = self.cli("serve.py", "forget", first_rid)
+            self.assertIn("forget-active", refused.stderr)
+        finally:
+            waiter.unlink(missing_ok=True)
+            manifest_file.write_bytes(original_manifest)
 
         exhausted_zh = self.cli("serve.py", second_rid, "--no-open")
         self.assertEqual(exhausted_zh.returncode, 2, exhausted_zh.stdout + exhausted_zh.stderr)

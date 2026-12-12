@@ -5,15 +5,18 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import Callable
 
 import fsutil
 import ledger
 import vault
 
 MATERIALS_DIR = "materials"
+SERVING_LOCK = ".annotation-serving.lock"
 TEMP_DIR = vault.TEMP_DIR
 RECORD_FILE = "report-record.json"  # 报告旁的核验记录，总览从这里读用途与受众
 
@@ -126,7 +129,10 @@ def get(rid: str) -> dict | None:
 
 def forget(key: str) -> tuple[str, dict]:
     """Forget a review entry from the ordinary ledger, or from the vault ledger when unlocked."""
-    with lifecycle_read():
+    # 上锁和闲置判断都靠卷内台账找到要协调的审阅。检查与遗忘之间不能再准入服务或等待进程。
+    with contextlib.ExitStack() as stack:
+        if vault.supported() and vault.has_artifacts():
+            stack.enter_context(vault.Vault().operation_lock())
         normal = ledger.entries()
         root = unlocked_root()
         vault_items = ledger.entries(root=root) if root is not None else {}
@@ -138,6 +144,27 @@ def forget(key: str) -> tuple[str, dict]:
                 raise ledger.UnknownReview(f"{exc} {ledger.T('vault.review.unlockHint')}") from None
             raise
         target_root = None if rid in normal else root
+        if target_root is not None:
+            import serve
+
+            entry = vault_items[rid]
+            directory = Path(entry["dir"])
+            if review_root(directory) != target_root:
+                raise vault.VaultError("unsafe-path")
+            try:
+                if directory.is_dir():
+                    manifest = ledger.read_manifest(directory)
+                    if manifest.get("reviewId") == rid:
+                        _state, _pid, busy = activity(directory, manifest)
+                    else:
+                        # 清单损坏或被替换时仍有可能存在活跃服务和等待者。
+                        busy = _service_pid(directory) is not None or serve.read_wait(directory)
+                    if busy or serving(directory):
+                        raise vault.VaultError("forget-active")
+                if _port_active(entry):
+                    raise vault.VaultError("forget-active")
+            except (OSError, OverflowError, TypeError, ValueError):
+                raise vault.VaultError("forget-active") from None
         return ledger.forget(rid, root=target_root)
 
 
@@ -187,6 +214,25 @@ def plan_materials(
     return files, report_at, script_at, root_at
 
 
+COPY_RECORD = ".material-copies.json"
+
+
+def material_inventory(directory: Path, relative_paths) -> dict:
+    """只认创建副本时写入的文件。目录被重用或原件被替换后，不能再据此清理。"""
+    return {
+        "version": 1,
+        "directory": directory.lstat().st_ino,
+        "files": {str(path): (directory / path).lstat().st_ino for path in sorted(relative_paths)},
+    }
+
+
+def record_material_copies(directory: Path, relative_paths) -> None:
+    import json
+
+    data = material_inventory(directory, relative_paths)
+    fsutil.atomic_write(directory / COPY_RECORD, json.dumps(data, ensure_ascii=False) + "\n", prefix=".material-")
+
+
 def copy_materials(
     root: Path, report: Path, script: Path | None, *, asset_root: Path | None = None, assets: set[Path] | None = None
 ) -> tuple[Path, Path | None, Path | None, bool]:
@@ -210,6 +256,7 @@ def copy_materials(
             target = copy_root / relative
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             shutil.copyfile(source, target)
+        record_material_copies(copy_root, files)
     except BaseException:
         shutil.rmtree(copy_root)
         raise
@@ -264,6 +311,34 @@ def require_materials(review_dir: Path, manifest: dict | None = None, *, home: P
     _resolve_in_vault("script")
 
 
+def serving(directory: Path) -> bool:
+    """状态文件丢失时，临时端口上的服务也会持有审阅目录的共享锁。"""
+    try:
+        with fsutil.flocked(directory / SERVING_LOCK, exclusive=True, nonblocking=True, create=False, nofollow=True):
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _port_active(entry: dict) -> bool:
+    """服务状态文件丢失时仍须检查台账专属端口，避免把运行中的服务遗忘或卸载。"""
+    import serve
+
+    port = entry.get("port")
+    return type(port) is int and serve.probe(port) is not None
+
+
+def _service_pid(directory: Path) -> int | None:
+    import serve
+
+    pid = (serve.read_status(directory) or {}).get("pid")
+    if type(pid) is int and pid >= 2**31:
+        raise ValueError("invalid-service-pid")
+    return pid if type(pid) is int and ledger.pid_alive(pid) else None
+
+
 def activity(directory: Path, manifest: dict) -> tuple[str, int | None, bool]:
     """Report the review's stop state, its live service pid, and whether any work still needs a coordinated stop."""
     import analysis_store
@@ -272,9 +347,7 @@ def activity(directory: Path, manifest: dict) -> tuple[str, int | None, bool]:
     import serve
 
     state = review_stop.status(directory, manifest=manifest)["state"]
-    info = serve.read_status(directory) or {}
-    pid = info.get("pid")
-    pid = pid if type(pid) is int and ledger.pid_alive(pid) else None
+    pid = _service_pid(directory)
     handoff = notes_store.handoff_state(directory, full=False, manifest=manifest)
     busy = (
         state in ("stopping", "incomplete")
@@ -293,20 +366,30 @@ def wait_for_exit(pid: int, timeout: float) -> bool:
     deadline = time.monotonic() + timeout
     while ledger.pid_alive(pid):
         if time.monotonic() >= deadline:
-            return False
+            # 服务由别的进程启动，父进程可能还没 wait。僵尸不能继续访问卷。
+            try:
+                result = subprocess.run(
+                    ["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True, timeout=1
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+            return result.stdout.strip().startswith("Z") or not ledger.pid_alive(pid)
         time.sleep(0.02)
     return True
 
 
-def lock(box: vault.Vault, *, timeout: float = 10.0) -> vault.VaultStatus:
+def lock(box: vault.Vault, *, timeout: float = 10.0, still_idle: Callable[[], bool] | None = None) -> vault.VaultStatus:
     """Coordinate all private reviews before detaching. Reuse this for manual and idle locking."""
     import review_stop
     import serve
     import vault_daemon
 
     with box.operation_lock():
-        if not box.status().unlocked:
+        status = box.status()
+        if not status.unlocked:
             result = box.lock()
+        elif still_idle is not None and not still_idle():
+            return status
         else:
             failed: list[dict] = []
             try:
@@ -320,12 +403,16 @@ def lock(box: vault.Vault, *, timeout: float = 10.0) -> vault.VaultStatus:
                     if review_root(directory, box.home) != box.mount:
                         raise vault.VaultError("unsafe-path")
                     if not directory.is_dir():
+                        if _port_active(entry):
+                            raise ValueError("service-status-unavailable")
                         continue  # Forgettable ledger entry. No directory can be stopped.
                     manifest = ledger.read_manifest(directory)
                     name = ledger.review_name(manifest) or rid
                     if manifest.get("reviewId") != rid:
                         raise ValueError("review identity mismatch")
                     _state, pid, busy = activity(directory, manifest)
+                    if pid is None and (serving(directory) or _port_active(entry)):
+                        raise ValueError("service-status-unavailable")
                     if not busy:
                         continue
                     state = serve._stop_review_from_cli(directory, timeout, wait_for_exit=True)
@@ -334,12 +421,13 @@ def lock(box: vault.Vault, *, timeout: float = 10.0) -> vault.VaultStatus:
                         failed.append(
                             {"reviewId": rid, "name": name, "reasons": reasons or {"request": "stop-incomplete"}}
                         )
-                    elif pid is not None:
-                        wait_for_exit(pid, min(2.0, timeout))
-                except (OSError, ValueError, vault.VaultError):
+                    elif pid is not None and not wait_for_exit(pid, min(2.0, timeout)):
+                        failed.append({"reviewId": rid, "name": name, "reasons": {"http": "http-status-unconfirmed"}})
+                except (OSError, OverflowError, TypeError, ValueError, vault.VaultError):
                     failed.append({"reviewId": rid, "name": name, "reasons": {"request": "review-stop-unavailable"}})
             if failed:
                 raise vault.VaultError("reviews-not-stopped", reviews=failed)
             result = box.lock()
-    vault_daemon.stop(box.home)
+    if still_idle is None:  # 自动上锁时调用方本身就是守护进程
+        vault_daemon.stop(box.home)
     return result
