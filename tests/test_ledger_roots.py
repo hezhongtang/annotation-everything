@@ -54,6 +54,8 @@ class LedgerRootTests(unittest.TestCase):
     def test_port_assignment_claim_and_forget_use_only_the_selected_root(self):
         ledger.claim_port(self.default_id, self.default_review, 8765)
         before = self.ledger_files(self.default_root)
+        self.alternate_review.mkdir()
+        (self.alternate_review / "review.json").write_text("{}", encoding="utf-8")
 
         self.assertIsNone(ledger.try_register(self.alternate_id, self.alternate_review, root=self.alternate_root))
         self.assertEqual(ledger.assign_port(self.alternate_id, self.alternate_review, root=self.alternate_root), 8765)

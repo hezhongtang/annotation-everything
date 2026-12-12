@@ -48,6 +48,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -58,6 +59,7 @@ import threading
 import time
 import webbrowser
 from collections import Counter
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -203,6 +205,7 @@ MANIFEST = "review.json"
 MAX_BODY = 2 * 1024 * 1024
 MAX_RANGE_DIGITS = 20  # 足以表示 64 位文件偏移量
 HOST = "127.0.0.1"
+MOVE_ROLLBACK_WAIT = 30.0  # 总览首页退出时，等进行中的移动回滚的上限（秒）
 VAULT_UNLOCK_BACKOFF_BASE = 1.0
 VAULT_UNLOCK_BACKOFF_CAP = 30.0
 NOTE_PATH = re.compile(r"^/api/notes/([A-Za-z0-9_-]{1,64})$")
@@ -225,7 +228,7 @@ _HEAD_TAG = re.compile(r"<head\b[^>]*>", re.I)
 _TITLE_TAG = re.compile(r"<title>(.*?)</title>", re.I | re.S)
 
 
-def _ensure_private_page(html_text: str, locale: str) -> str:
+def private_page(html_text: str, locale: str) -> str:
     """确保隐私审阅的对照页带隐私标记且标题不泄露真实审阅名。"""
     if _PRIVATE_META not in html_text:
         generator = '<meta name="generator" content="annotation-everything">'
@@ -241,6 +244,12 @@ def _ensure_private_page(html_text: str, locale: str) -> str:
     if matched and html.unescape(matched.group(1)).strip() not in allowed:
         html_text = _TITLE_TAG.sub(lambda _: f"<title>{expected}</title>", html_text, count=1)
     return html_text
+
+
+def public_page(html_text: str, title: str) -> str:
+    """移出保险箱后还原对照页：去掉隐私标记，标题换回审阅自己的标题。"""
+    html_text = html_text.replace("\n" + _PRIVATE_META, "").replace(_PRIVATE_META, "")
+    return _TITLE_TAG.sub(lambda _: f"<title>{html.escape(title)}</title>", html_text, count=1)
 
 
 def csp_for(html_text: str) -> str:
@@ -308,6 +317,55 @@ class _VaultUnlockThrottle:
     def reset(self) -> None:
         self._failures = 0
         self._blocked_until = 0.0
+
+
+class _MoveOutConfirmations:
+    """移出保险箱的两步确认：第一步发放凭据，第二步凭它执行。凭据绑定审阅和目标目录，用一次即作废。"""
+
+    LIFETIME = 300.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[str, tuple[str, Path, float]] = {}
+
+    def issue(self, rid: str, target: Path) -> str:
+        now, token = time.monotonic(), secrets.token_urlsafe(24)
+        with self._lock:
+            self._pending = {key: item for key, item in self._pending.items() if item[2] > now}
+            self._pending[token] = (rid, target, now + self.LIFETIME)
+        return token
+
+    def redeem(self, token: str, rid: str, target: Path) -> bool:
+        with self._lock:
+            item = self._pending.pop(token, None)
+        return item is not None and item[:2] == (rid, target) and item[2] > time.monotonic()
+
+
+class _MoveGate:
+    """总览首页正在执行的移动。退出时先让它停下并回滚，再结束进程，免得留下半份明文。"""
+
+    def __init__(self) -> None:
+        self._cancel = threading.Event()
+        self._changed = threading.Condition()
+        self._running = 0
+
+    @contextlib.contextmanager
+    def running(self) -> Iterator[threading.Event]:
+        with self._changed:
+            if self._cancel.is_set():
+                raise vault.VaultError("cancelled")
+            self._running += 1
+        try:
+            yield self._cancel
+        finally:
+            with self._changed:
+                self._running -= 1
+                self._changed.notify_all()
+
+    def close(self, timeout: float) -> bool:
+        self._cancel.set()
+        with self._changed:
+            return self._changed.wait_for(lambda: not self._running, timeout)
 
 
 class _RequestReads:
@@ -432,6 +490,8 @@ class ReviewServer(ThreadingHTTPServer):
         self._log_lock = threading.Lock()
         self._vault_unlock_lock = threading.Lock()
         self._vault_throttle = _VaultUnlockThrottle()
+        self._move_out_confirmations = _MoveOutConfirmations()
+        self._moves = _MoveGate()
         self._cache: dict[str, tuple[tuple[int, int, int], Any]] = {}
         super().__init__((HOST, port), Handler)
         self.port = self.server_address[1]
@@ -704,7 +764,7 @@ class ReviewServer(ThreadingHTTPServer):
             raw = f.read_bytes()
             text = raw.decode("utf-8", errors="replace")
             if self.is_private:
-                text = _ensure_private_page(text, self.locale)
+                text = private_page(text, self.locale)
                 raw = text.encode("utf-8")
             return raw, csp_for(text)
 
@@ -2044,7 +2104,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/vault/status" and cmd in ("GET", "HEAD"):
             self._json(200, {"app": APP, "vault": review_overview.vault_status()})
             return
-        if path in ("/api/vault/unlock", "/api/vault/lock"):
+        if path in ("/api/vault/unlock", "/api/vault/lock", "/api/vault/move-in", "/api/vault/move-out"):
             if cmd != "POST":
                 raise Reject(405, "method-not-allowed", self._t("serve.err.noApi"))
             if self.headers.get("X-AE-Host") != server.home_id:
@@ -2066,9 +2126,9 @@ class Handler(BaseHTTPRequestHandler):
         raise Reject(404 if cmd == "GET" else 405, "review-only-api", self._t("serve.err.reviewOnlyApi"))
 
     def _vault_error_status(self, code: str) -> int:
-        if code in ("unsupported", "invalid-password"):
+        if code in ("unsupported", "invalid-password", "move-target-invalid"):
             return 400
-        if code == "absent":
+        if code in ("absent", "move-unknown-review"):
             return 404
         if code in (
             "already-unlocked",
@@ -2078,6 +2138,22 @@ class Handler(BaseHTTPRequestHandler):
             "unsafe-path",
             "lock-required",
             "review-ledger-unavailable",
+            "vault-locked",
+            "already-private",
+            "cancelled",
+            "not-private",
+            "move-busy",
+            "move-conflict",
+            "move-material-missing",
+            "move-material-unreadable",
+            "move-not-stopped",
+            "move-out-confirm",
+            "move-review-unavailable",
+            "move-shared-directory",
+            "move-source-changed",
+            "move-source-project",
+            "move-unsupported-file",
+            "review-ports-exhausted",
         ):
             return 409
         return 500
@@ -2167,6 +2243,9 @@ class Handler(BaseHTTPRequestHandler):
                     },
                 )
             return
+        if path in ("/api/vault/move-in", "/api/vault/move-out"):
+            self._vault_move(path, body)
+            return
         # /api/vault/lock（复用 #234 的 vault_reviews.lock，与命令行上锁走同一流程）
         if not isinstance(body, dict) or body:
             raise Reject(400, "bad-vault-lock", self._t("serve.err.vaultLockBody"))
@@ -2186,6 +2265,69 @@ class Handler(BaseHTTPRequestHandler):
                     "unlocked": status.unlocked,
                     "state": "locked",
                 },
+            },
+        )
+
+    def _vault_move(self, path: str, body: Any) -> None:
+        """移进、移出保险箱。目标目录只取自当场的请求；移出要先取得确认凭据，再凭它执行。"""
+        import vault_move
+
+        server, out = self.server, path == "/api/vault/move-out"
+        fields = {"reviewId", "to"} if out else {"reviewId"}
+        if (
+            not isinstance(body, dict)
+            or set(body) not in ((fields, fields | {"token"}) if out else (fields,))
+            or any(not isinstance(value, str) for value in body.values())
+            or not ledger.RID.fullmatch(body["reviewId"])
+        ):
+            raise Reject(400, "bad-vault-move", self._t("serve.err.vaultMoveBody"))
+        rid = body["reviewId"]
+        try:
+            overview_start_target(rid, self._t, under=server.overview_under)
+            if not out:
+                with server._moves.running() as cancel:
+                    moved = vault_move.move_in(rid, cancel=cancel)
+                port = moved.previous_port
+                self._json(
+                    200,
+                    {
+                        "app": APP,
+                        "reviewId": rid,
+                        "originals": [str(item) for item in moved.originals],
+                        "leftovers": [str(item) for item in moved.leftovers],
+                        "changed": [str(item) for item in moved.changed],
+                        "previousUrl": f"http://127.0.0.1:{port}/" if port is not None else None,
+                    },
+                )
+                return
+            if not Path(body["to"]).expanduser().is_absolute():
+                raise vault.VaultError("move-target-invalid")
+            _rid, _name, target = vault_move.check_move_out(rid, body["to"])
+            if "token" not in body:
+                token = server._move_out_confirmations.issue(rid, target)
+                self._json(
+                    200, {"app": APP, "reviewId": rid, "stage": "confirm", "target": str(target), "token": token}
+                )
+                return
+            if not server._move_out_confirmations.redeem(body["token"], rid, target):
+                raise vault.VaultError("move-out-confirm")
+            with server._moves.running() as cancel:
+                moved = vault_move.move_out(rid, target, cancel=cancel)
+        except vault.VaultError as exc:
+            self._send_vault_error(exc)
+            return
+        except (OSError, RuntimeError, ledger.LedgerError):
+            self._send_vault_error(vault.VaultError("move-failed"))
+            return
+        self._json(
+            200,
+            {
+                "app": APP,
+                "reviewId": rid,
+                "stage": "done",
+                "target": str(moved.directory),
+                "leftovers": [str(item) for item in moved.leftovers],
+                "changed": [str(item) for item in moved.changed],
             },
         )
 
@@ -2645,6 +2787,11 @@ def _serve_overview_home(server: ReviewServer, url: str, on_handoff: list[str] |
     except KeyboardInterrupt:
         pass
     finally:
+        for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):  # 等移动回滚期间，再次中断也不提前退出
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                signal.signal(sig, signal.SIG_IGN)
+        server._moves.close(MOVE_ROLLBACK_WAIT)
         server.log("info", T("serve.serve.stoppedLog"))
         server.server_close()
         clear_home_status()
@@ -3279,6 +3426,9 @@ def _serve_locked(
         print(T("serve.serve.copiedHint", orig=orig, dir=review_dir), file=sys.stderr)
     rid = m.get("reviewId")
     with review_stop.operation(review_dir) if rid else contextlib.nullcontext():
+        if not (review_dir / "index.html").is_file():  # 等锁期间，目录可能已被移进保险箱
+            print(T("serve.serve.noIndex", dir=review_dir), file=sys.stderr)
+            return 2
         try:
             first, owned, avoid = plan_port(review_dir, rid, port, claim, root=root)
         except ClaimRefused as e:
@@ -4121,11 +4271,18 @@ def check(locale: str | None = None) -> int:
                     s == expected and "access-control-allow-origin" not in h,
                     T("serve.check.overviewGuard", guard=guard, status=s),
                 )
-                sv, hv, bv = _req(home_port, "POST", "/api/vault/unlock", headers, {"password": "synthetic-check-pass"})
-                ok(
-                    sv == expected and "access-control-allow-origin" not in hv and b"synthetic-check-pass" not in bv,
-                    T("serve.check.overviewVaultGuard", guard=guard, status=sv),
-                )
+                for vault_path, vault_body in (
+                    ("/api/vault/unlock", {"password": "synthetic-check-pass"}),
+                    ("/api/vault/move-in", {"reviewId": "0" * 16}),
+                    ("/api/vault/move-out", {"reviewId": "0" * 16, "to": "/synthetic-check-pass"}),
+                ):
+                    sv, hv, bv = _req(home_port, "POST", vault_path, headers, vault_body)
+                    ok(
+                        sv == expected
+                        and "access-control-allow-origin" not in hv
+                        and b"synthetic-check-pass" not in bv,
+                        T("serve.check.overviewVaultGuard", path=vault_path, guard=guard, status=sv),
+                    )
             # 审阅专属路由与台账外标识：稳定原因码；进程创建哨兵在进程边界兜底
             with patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected overview child")) as spawned:
                 s, _, raw = _req(home_port, "GET", "/api/notes", hg)

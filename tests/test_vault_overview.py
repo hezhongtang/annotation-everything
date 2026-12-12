@@ -33,15 +33,10 @@ import review_overview  # noqa: E402
 import vault  # noqa: E402
 
 
-@unittest.skipUnless(os.name == "posix", "fake 保险箱测试使用 POSIX 终端")
-class VaultOverviewTests(_VaultCLITestCase):
-    PASSWORD = "synthetic-overview-vault-secret-99"
-    PRIVATE_NAME = "Synthetic Private Quarterly Brief"
-    ORDINARY_NAME = "Synthetic Ordinary Draft"
+class _VaultServiceTestCase(_VaultCLITestCase):
+    """启动真实 serve.py 与总览首页的公共步骤。test_vault_move 也继承它。"""
 
-    def setUp(self):
-        super().setUp()
-        self.env["AE_VAULT_UNLOCK_BACKOFF_BASE"] = "0.08"
+    PASSWORD = "synthetic-overview-vault-secret-99"
 
     def unlock(self, password=None):
         code, output = self.terminal_ae("vault", "unlock", answers=[("输入口令", password or self.PASSWORD)])
@@ -77,6 +72,9 @@ class VaultOverviewTests(_VaultCLITestCase):
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
         )
+        return self.wait_for_server(process)
+
+    def wait_for_server(self, process):
         self.addCleanup(self.stop_server, process)
         output = bytearray()
         port = None
@@ -154,6 +152,16 @@ class VaultOverviewTests(_VaultCLITestCase):
         status, health = self.request(port, "GET", "/api/health")
         self.assertEqual(status, 200, health)
         return proc, port, health["hostId"]
+
+
+@unittest.skipUnless(os.name == "posix", "fake 保险箱测试使用 POSIX 终端")
+class VaultOverviewTests(_VaultServiceTestCase):
+    PRIVATE_NAME = "Synthetic Private Quarterly Brief"
+    ORDINARY_NAME = "Synthetic Ordinary Draft"
+
+    def setUp(self):
+        super().setUp()
+        self.env["AE_VAULT_UNLOCK_BACKOFF_BASE"] = "0.08"
 
     def make_private_and_ordinary(self):
         self.create_vault(self.PASSWORD)
@@ -585,7 +593,7 @@ class VaultOverviewTests(_VaultCLITestCase):
             'id="overviewWorkspaceFilter"',
             "/api/vault/unlock",
             "/api/vault/lock",
-            "docs/vault-privacy.md",
+            'data-href="vault.notice.docUrl"',
             "viewer.overview.privateBadge",
             "viewer.overview.vault.locked",
             "viewer.overview.vault.unlocked",

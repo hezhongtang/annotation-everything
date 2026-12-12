@@ -2124,11 +2124,12 @@ class VaultSandbox:
     def lock(self) -> None:
         self.op("import vault, vault_reviews; vault_reviews.lock(vault.Vault())")
 
-    def build(self, directory: Path, name: str) -> str:
-        """用 fixtures/sample 建一份中文审阅，返回审阅标识。"""
-        sample = ("--report", str(FIXTURE / "report.html"), "--script", str(FIXTURE / "script.md"))
+    def build(self, directory: Path, name: str, locale: str = "zh-CN") -> str:
+        """用 fixtures/sample 建一份审阅（默认中文），返回审阅标识。"""
+        infix = "" if locale == "zh-CN" else ".en"
+        sample = ("--report", str(FIXTURE / f"report{infix}.html"), "--script", str(FIXTURE / f"script{infix}.md"))
         self.script(
-            "build_viewer.py", *sample, "--out", str(directory), "--name", name, "--locale", "zh-CN", "--no-scan-skills"
+            "build_viewer.py", *sample, "--out", str(directory), "--name", name, "--locale", locale, "--no-scan-skills"
         )
         return json.loads((directory / "review.json").read_text(encoding="utf-8"))["reviewId"]
 
@@ -2170,12 +2171,45 @@ class VaultSandbox:
             print(f"保险箱场景收尾上锁失败：{error}", flush=True)
 
 
+def capture_vault(browser, tmp: Path, output: Path) -> None:
+    """README 配图：已解锁的保险箱与带「隐私」标记的合成审阅，中英各一张。"""
+    output.mkdir(parents=True, exist_ok=True)
+    box = VaultSandbox(tmp, "vault-capture")
+    ordinary, private = tmp / "vault-capture-ws" / "weekly", box.mount / "q3-review"
+    ordinary.parent.mkdir()
+    ctx = browser.new_context(viewport={"width": 1440, "height": 940})
+    try:
+        page = ctx.new_page()
+        for suffix, locale, ordinary_name, private_name in (
+            ("zh", "zh-CN", "示例咖啡 · 门店周报", "示例咖啡 · 三季度经营回顾"),
+            ("en", "en", "Sample Coffee · Store weekly", "Sample Coffee · Q3 review"),
+        ):
+            box.build(ordinary, ordinary_name, locale)
+            rid = box.build(private, private_name, locale)
+            if suffix == "zh":
+                page.goto(f"http://127.0.0.1:{box.serve_home()}/")
+            page.select_option("#localePick", locale)
+            page.click("#overviewRefresh")
+            page.locator(f'[data-review-id="{rid}"]', has_text=private_name).click()
+            page.get_by_role("heading", name=private_name).wait_for()
+            capture_screenshot(page, output / f"vault.{suffix}.png")
+    finally:
+        try:
+            ctx.close()
+        finally:
+            box.close()
+
+
 def vault_overview_checks(browser, tmp: Path):
     """总览保险箱（issue #236）：独立临时 AE_HOME + fake 加密卷，验证总览首页上锁/解锁、
     常驻告知与完整说明弹窗、隐私徽章与保险箱工作区筛选、归档、未能上锁逐份原因与对照页边界。"""
     if os.name != "posix":
         ok(True, "非 POSIX 平台跳过 fake 保险箱浏览器场景")
         return
+
+    artifacts = os.environ.get("AE_VAULT_ARTIFACTS")
+    if artifacts:
+        capture_vault(browser, tmp, Path(artifacts))
 
     workspace = tmp / "vault-overview-ws"
     workspace.mkdir()
@@ -2232,9 +2266,18 @@ def vault_overview_checks(browser, tmp: Path):
         ok(
             all(
                 k in notice_text
-                for k in ("模型服务商", "会话记录", "外部程序", "忘记口令", "macOS", "docs/vault-privacy.md")
+                for k in ("模型服务商", "会话记录", "外部程序", "忘记口令", "macOS", "保险箱与隐私审阅说明")
             ),
-            "完整说明弹窗覆盖保护范围、不保护范围、忘记口令、平台支持与文档路径",
+            "完整说明弹窗覆盖保护范围、不保护范围、忘记口令与平台支持",
+        )
+        doc = page.evaluate(
+            "() => { const a = document.getElementById('overviewVaultNoticeDoc'); return [a.href, a.target, a.rel] }"
+        )
+        ok(
+            doc[0].endswith("/docs/vault-privacy.zh-CN.md")
+            and (ROOT / "docs" / doc[0].rsplit("/", 1)[1]).is_file()
+            and doc[1:] == ["_blank", "noopener noreferrer"],
+            "完整说明链接指向仓库里存在的中文文档，并在新标签页打开",
         )
         page.keyboard.press("Escape")
         ok(
@@ -2428,6 +2471,113 @@ def vault_overview_checks(browser, tmp: Path):
     finally:
         box.close()
         ctx.close()
+
+
+def vault_move_checks(browser, tmp: Path):
+    """总览首页移进、移出保险箱（issue #238）：移进后的提示，移出的目标核对、两次确认与取消。"""
+    if os.name != "posix":
+        ok(True, "非 POSIX 平台跳过 fake 保险箱浏览器场景")
+        return
+
+    box = VaultSandbox(tmp, "vault-move")
+    name = "搬家样例审阅"
+    outside = tmp / "vault-move-ws" / "moving-review"
+    outside.parent.mkdir()
+    rid = box.build(outside, name)
+    target = outside.parent / "handed-over"
+    ctx = browser.new_context(viewport={"width": 1440, "height": 1000})
+    row = f'[data-review-id="{rid}"]'
+    dialog_on = "() => document.getElementById('overviewMoveDialog').classList.contains('on')"
+    private_is = (
+        '([rid, wanted]) => Boolean(document.querySelector(`[data-review-id="${rid}"] .overview-private`)) === wanted'
+    )
+    try:
+        # 先经服务打开过一次，才有旧地址可提醒
+        box.serve_review(outside)
+        box.script("serve.py", "stop", rid)
+        page = ctx.new_page()
+        page.goto(f"http://127.0.0.1:{box.serve_home()}/")
+        page.wait_for_selector(row)
+        page.click(row)
+        ok(page.inner_text("#overviewMove") == "移进保险箱", "普通审阅的详情提供「移进保险箱」")
+        page.click("#overviewMove")
+        ok(page.is_hidden("#overviewMoveTargetRow"), "移进只需确认，不要求目标目录")
+        page.keyboard.press("Escape")
+        ok(not page.evaluate(dialog_on) and outside.is_dir(), "按 Escape 取消移进，审阅原样保留")
+        page.click("#overviewMove")
+        page.click("#overviewMoveGo")
+        ok(
+            wait_dom(page, private_is, 15, arg=[rid, True], condition="移进后列表行带「隐私」徽章"),
+            "移进后审阅显示为隐私审阅",
+        )
+        result = page.inner_text("#overviewMoveResult")
+        ok(
+            str(FIXTURE / "report.html") in result and "http://127.0.0.1:" in result and "站点数据" in result,
+            "移进后列出可删除的卷外原件，并提醒清除旧地址的站点数据",
+        )
+        ok(not outside.exists() and (FIXTURE / "report.html").is_file(), "卷外审阅目录已删除，材料原件保留")
+        page.click("#overviewMoveClose")
+
+        page.click(row)
+        ok(page.inner_text("#overviewMove") == "移出保险箱", "隐私审阅的详情提供「移出保险箱」")
+        page.click("#overviewMove")
+        page.fill("#overviewMoveTarget", "relative/path")
+        page.press("#overviewMoveTarget", "Enter")
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('overviewMoveError').textContent.includes('目标目录')",
+                8,
+                condition="相对路径被拒绝并说明目标目录要求",
+            ),
+            "目标目录不合要求时就地说明原因",
+        )
+        second = "() => document.getElementById('overviewMoveGo').dataset.danger === 'true'"
+        page.fill("#overviewMoveTarget", str(target))
+        page.click("#overviewMoveGo")
+        ok(
+            wait_dom(page, second, 8, condition="第一次确认后进入第二次确认")
+            and str(target) in page.inner_text("#overviewMoveText")
+            and "明文" in page.inner_text("#overviewMoveText")
+            and not target.exists(),
+            "第一次确认只核对目标，第二次确认前不写出任何内容",
+        )
+        page.click("#overviewMoveClose")
+        ok(not page.evaluate(dialog_on) and not target.exists(), "第二次确认时可以取消")
+        page.click("#overviewMove")
+        page.fill("#overviewMoveTarget", str(target))
+        page.click("#overviewMoveGo")
+        wait_dom(page, second, 8, condition="上锁前停在第二次确认")
+        box.lock()
+        hidden = """name => !document.getElementById('overviewMoveDialog').classList.contains('on')
+            && !document.getElementById('overview').textContent.includes(name)
+            && !document.getElementById('overviewMoveDialog').textContent.includes(name)"""
+        ok(
+            wait_dom(page, hidden, 12, arg=name, condition="保险箱上锁后对话框关闭并清空"),
+            "保险箱从别处上锁后，移动对话框关闭，页面不再显示隐私审阅名",
+        )
+        box.unlock()
+        page.wait_for_selector(row)
+        page.click(row)
+        page.click("#overviewMove")
+        page.fill("#overviewMoveTarget", str(target))
+        page.click("#overviewMoveGo")
+        wait_dom(page, second, 8, condition="重新进入第二次确认")
+        page.click("#overviewMoveGo")
+        ok(
+            wait_dom(page, private_is, 15, arg=[rid, False], condition="移出后列表行不再带「隐私」徽章")
+            and (target / "review.json").is_file(),
+            "两次确认后审阅移到目标目录，恢复为普通审阅",
+        )
+        page.click("#overviewMoveClose")
+        page.select_option("#localePick", "en")
+        page.click(row)
+        ok(page.inner_text("#overviewMove") == "Move into vault", "英文界面下移动入口同步切换")
+    finally:
+        try:
+            ctx.close()
+        finally:
+            box.close()
 
 
 def vault_private_review_checks(browser, tmp: Path):
@@ -11566,6 +11716,7 @@ SCENARIO_RUNNERS = {
     "overview-home": overview_home_checks,
     "vault-overview": vault_overview_checks,
     "vault-private-review": vault_private_review_checks,
+    "vault-move": vault_move_checks,
 }
 
 SCENARIO_STATUS_LABELS = {

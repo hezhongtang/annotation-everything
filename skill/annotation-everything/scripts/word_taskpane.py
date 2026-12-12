@@ -92,6 +92,23 @@ def _reject_private(review: Path | None = None, document: Path | None = None) ->
         raise vault.VaultError("private-word")
 
 
+def document_keys(document: Path) -> tuple[str, set[str]]:
+    """Return the canonical key of a resolved document path and the keys of every form Word may report."""
+    paths = {document}
+    if sys.platform == "darwin" and document.parts[:3] in (("/", "private", "tmp"), ("/", "private", "var")):
+        alias = Path("/") / document.relative_to("/private")
+        if alias.resolve() == document:
+            paths.add(alias)
+    if sys.platform == "win32":
+        if len(document.drive) != 2 or not document.drive.endswith(":"):
+            raise Refused(409, "local-drive-required")
+        # NTFS can distinguish Unicode forms and case in directory components.
+        keys = [document.drive.upper() + str(document)[2:]]
+    else:
+        keys = [unicodedata.normalize("NFC", str(p)) for p in paths]
+    return hashlib.sha256(str(document).encode()).hexdigest(), {hashlib.sha256(k.encode()).hexdigest() for k in keys}
+
+
 class Binding:
     """CLI-selected local identity; a request can never choose a directory, document or port."""
 
@@ -99,20 +116,7 @@ class Binding:
         _reject_private(Path(review), Path(document))
         self.review = review.resolve(strict=True)
         self.document = document.resolve(strict=True)
-        self.canonical_document_key = hashlib.sha256(str(self.document).encode()).hexdigest()
-        paths = {self.document}
-        if sys.platform == "darwin" and self.document.parts[:3] in (("/", "private", "tmp"), ("/", "private", "var")):
-            alias = Path("/") / self.document.relative_to("/private")
-            if alias.resolve() == self.document:
-                paths.add(alias)
-        if sys.platform == "win32":
-            if len(self.document.drive) != 2 or not self.document.drive.endswith(":"):
-                raise Refused(409, "local-drive-required")
-            # NTFS can distinguish Unicode forms and case in directory components.
-            keys = [self.document.drive.upper() + str(self.document)[2:]]
-        else:
-            keys = [unicodedata.normalize("NFC", str(p)) for p in paths]
-        self.document_keys = {hashlib.sha256(key.encode()).hexdigest() for key in keys}
+        self.canonical_document_key, self.document_keys = document_keys(self.document)
         manifest = ledger.read_manifest(self.review)
         self.rid = manifest.get("reviewId")
         if not isinstance(self.rid, str) or not ledger.RID.fullmatch(self.rid):

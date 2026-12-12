@@ -145,13 +145,22 @@ class VaultCLI(_VaultCLITestCase):
         self.assertEqual(payload["daemon"], {"running": False, "pid": None, "unlockedAt": None})
         self.assertFalse(self.home.exists())
 
+    def assert_notice_document(self, output, name):
+        """告知里的完整说明链接与输出语言一致，指向仓库里存在的文档。"""
+        self.assertIn(f"/docs/{name}\n", output.replace("\r\n", "\n"))
+        self.assertTrue((AE.parent / "docs" / name).is_file())
+
     def test_create_requires_disclosure_confirmation_and_matching_passwords(self):
         password = "synthetic-create-secret"
         result, output = self.terminal_ae("vault", "create", answers=[("yes", "no")])
         self.assertNotEqual(result, 0, output)
         for notice in ("模型服务商", "会话记录", "外部程序", "无法恢复", "彻底擦除"):
             self.assertIn(notice, output)
+        self.assert_notice_document(output, "vault-privacy.zh-CN.md")
         self.assertFalse(self.home.exists())
+        result, output = self.terminal_ae("--locale", "en", "vault", "create", answers=[("yes", "no")])
+        self.assertNotEqual(result, 0, output)
+        self.assert_notice_document(output, "vault-privacy.en.md")
 
         result, output = self.terminal_ae(
             "vault", "create", answers=[("yes", "yes"), ("设置口令", password), ("再次输入口令", "mismatch")]
@@ -247,9 +256,11 @@ class VaultCLI(_VaultCLITestCase):
     @unittest.skipUnless(sys.platform == "linux", "检查 Linux 默认后端")
     def test_linux_production_vault_commands_are_unsupported(self):
         self.env.pop("AE_VAULT_BACKEND")
-        for action in ("create", "unlock", "lock", "status", "config", "passwd", "destroy"):
+        moves = (("move-in", "synthetic"), ("move-out", "synthetic", "--to", str(self.root / "out")))
+        plain = (("create",), ("unlock",), ("lock",), ("status",), ("config",), ("passwd",), ("destroy",))
+        for action in plain + moves:
             with self.subTest(action=action):
-                result = self.run_ae("vault", action)
+                result = self.run_ae("vault", *action)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("当前平台不支持保险箱", result.stderr)
         self.assertFalse(self.home.exists())

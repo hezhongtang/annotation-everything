@@ -740,6 +740,32 @@ def read_always(review_dir: Path) -> list[dict]:
     return notes_store.always_skills(review_dir)
 
 
+def is_html_report(report: Path) -> bool:
+    """逐页 HTML 报告；Word、PPT 和 MP4 自带全部内容，没有要一起复制的外部资源。"""
+    import docx_review
+    import pptx_report
+    import video_review
+
+    return not (
+        video_review.is_mp4(report)
+        or docx_review.is_word_like(report)
+        or pptx_report.is_pptx(report)
+        or pptx_report.is_ppt(report)
+    )
+
+
+def capture_assets(
+    report: Path, asset_root: Path | None, aliases: dict[str, str] | None = None, *, locale: str | None = None
+) -> Assets:
+    """走一遍 HTML 报告，收集它实际用到的本地资源文件（files）和绝对路径引用的去处（aliases）。"""
+    scanner = Assets(asset_root or report.resolve().parent, locale=locale, capture=True, aliases=aliases)
+    try:
+        report_parts(report.read_text(encoding="utf-8"), report, scanner)
+    except UnicodeDecodeError:
+        raise BuildError(diag(locale, "build.report.notText", path=report)) from None
+    return scanner
+
+
 def resolve_sources(
     review_dir: Path, manifest: dict | None = None, *, locale: str | None = None
 ) -> dict[str, Path | None]:
@@ -1057,23 +1083,12 @@ def _build(
     elif report.is_dir() and vault.contains_path(report):
         raise vault.VaultError("private-engine")
     if root is not None:
-        is_html = not (
-            video_review.is_mp4(report)
-            or docx_review.is_word_like(report)
-            or pptx_report.is_pptx(report)
-            or pptx_report.is_ppt(report)
-        )
+        is_html = is_html_report(report)
         outside_assets = asset_root is not None and not vault.contains_path(asset_root)
         scanner = None
         try:
             if is_html and report.is_file() and (not vault.contains_path(report) or outside_assets):
-                scanner = Assets(
-                    asset_root or report.resolve().parent, locale=locale_choice, capture=True, aliases=aliases
-                )
-                try:
-                    report_parts(report.read_text(encoding="utf-8"), report, scanner)
-                except UnicodeDecodeError:
-                    raise BuildError(diag(locale_choice, "build.report.notText", path=report)) from None
+                scanner = capture_assets(report, asset_root, aliases, locale=locale_choice)
                 aliases = scanner.aliases
             report, script, asset_root, copied_material = vault_reviews.copy_materials(
                 root, report, script, asset_root=asset_root, assets=scanner.files if scanner is not None else None
@@ -1307,6 +1322,13 @@ def _build(
             f'<p data-msg="viewer.introDefault">'
             f"{esc(i18n.translate(i18n.catalog(ui_locale(locale_choice)), 'viewer.introDefault'))}</p>"
         )
+
+    def require_same_review() -> None:
+        """重建期间审阅可能被移进保险箱。旧位置已经没有这份审阅时，不能把目录和页面写回来。"""
+        if preview.get("reviewId") and ledger.read_manifest(out).get("reviewId") != preview["reviewId"]:
+            raise BuildError(diag(locale_choice, "build.reviewMoved", path=out))
+
+    require_same_review()
     out.mkdir(parents=True, exist_ok=True)
     if not no_scan_skills:
         import notes_store
@@ -1479,7 +1501,9 @@ def _build(
         manifest["build"]["locale"] = locale_choice
     if aliases:
         manifest["build"]["assetAliases"] = aliases
+    require_same_review()
     with ledger.metadata_lock(out, exclusive=True):
+        require_same_review()
         current = ledger.read_manifest(out)
         check_review_type(current)
         if video_meta is not None and not preview.get("video") and current.get("video"):

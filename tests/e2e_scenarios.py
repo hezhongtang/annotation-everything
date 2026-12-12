@@ -344,6 +344,14 @@ SCENARIOS: list[Scenario] = [
         "服务为真实 serve.py 子进程",
         isolation="独立临时 AE_HOME、浏览器上下文与审阅目录；服务子进程在场景结束全部回收并确保卷已上锁，沿用 host-state 锁",
     ),
+    Scenario(
+        id="vault-move",
+        title="总览首页移进、移出保险箱：移进后列出卷外原件并提醒清除旧地址的站点数据，移出先核对目标目录，"
+        "两次确认后才写出，任一次都可取消，双语切换",
+        fixture="独立临时 AE_HOME 与 fake 加密卷后端，按 fixtures/sample 构建一份普通审阅；"
+        "首页由 serve.py overview 真实子进程提供",
+        isolation="独立临时 AE_HOME、浏览器上下文与审阅目录；服务子进程在场景结束全部回收并确保卷已上锁，沿用 host-state 锁",
+    ),
 ]
 
 SCENARIO_IDS: tuple[str, ...] = tuple(scenario.id for scenario in SCENARIOS)

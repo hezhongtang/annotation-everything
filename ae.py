@@ -19,6 +19,8 @@
                                     # 任何情况下不动审阅目录；检测到 serve.py 在运行会拒绝（--stop-servers 先结束）
 
   python3 ae.py vault {create,unlock,lock,status,config,passwd,destroy}
+  python3 ae.py vault move-in <审阅>
+  python3 ae.py vault move-out <审阅> --to <目录>
                                     # 管理 macOS 保险箱，status / config 可加 --json
 
   以上命令都可加 --locale auto|zh-CN|en（也可写在子命令后面）：界面语言优先用显式参数，
@@ -3453,6 +3455,7 @@ def _vault_create(box) -> None:
         raise vault.VaultError("already-exists")
     for key in vault.NOTICE_KEYS:
         print(T(key), file=sys.stderr)
+    print(T("vault.notice.doc", url=T("vault.notice.docUrl")), file=sys.stderr)
     _vault_confirm(T("cli.ae.vault.prompt.create"), "yes")
     box.create(_vault_new_password())
     print(T("cli.ae.vault.created"))
@@ -3462,6 +3465,41 @@ def _format_vault_duration(seconds) -> str:
     if isinstance(seconds, int) and seconds % 60 == 0:
         return T("cli.ae.vault.duration.minutes", count=seconds // 60)
     return T("cli.ae.vault.duration.seconds", seconds=seconds)
+
+
+def _vault_list_paths(message_key: str, paths, stream=None) -> None:
+    if paths:
+        print(T(message_key), *(f"  {path}" for path in paths), sep="\n", file=stream or sys.stderr)
+
+
+def _vault_list_interrupted(box) -> None:
+    """上次移动没清理完的明文目录。记录在保险箱内，只在解锁后给审阅人看，不进机器可读输出。"""
+    with contextlib.suppress(OSError, skill_module("ledger").LedgerError):
+        _vault_list_paths("cli.ae.vault.interrupted", skill_module("vault_move").interrupted(box.mount), sys.stdout)
+
+
+def _vault_move_in(key: str) -> None:
+    moved = skill_module("vault_move").move_in(key)
+    print(T("cli.ae.vault.moved.in", name=moved.name, rid=moved.review_id[:8], path=moved.directory, port=moved.port))
+    if moved.originals:
+        print(T("cli.ae.vault.moved.originals"))
+        for path in moved.originals:
+            print(f"  {path}")
+    if moved.previous_port is not None:
+        print(T("cli.ae.vault.moved.browser", url=f"http://127.0.0.1:{moved.previous_port}/"))
+    _vault_list_paths("cli.ae.vault.moved.leftover", moved.leftovers)
+    _vault_list_paths("viewer.overview.move.changed", moved.changed)
+
+
+def _vault_move_out(key: str, target: str) -> None:
+    vault_move = skill_module("vault_move")
+    rid, name, directory = vault_move.check_move_out(key, target)
+    _vault_confirm(T("cli.ae.vault.prompt.moveOut", name=name, path=directory), "yes")
+    _vault_confirm(T("cli.ae.vault.prompt.moveOutAgain", rid=rid[:8]), rid[:8])
+    moved = vault_move.move_out(rid, directory)
+    print(T("cli.ae.vault.moved.out", name=moved.name, rid=rid[:8], path=moved.directory, port=moved.port))
+    _vault_list_paths("cli.ae.vault.moved.kept", moved.leftovers)
+    _vault_list_paths("viewer.overview.move.changed", moved.changed)
 
 
 def cmd_vault(args) -> int:
@@ -3478,6 +3516,7 @@ def cmd_vault(args) -> int:
             if status.unlocked:
                 raise vault.VaultError("already-unlocked")
             print(T(box.unlock(_vault_password("cli.ae.vault.prompt.unlock")).message_key()))
+            _vault_list_interrupted(box)
         elif args.vault_command == "lock":
             result = skill_module("vault_reviews").lock(box)
             print(T(result.message_key()))
@@ -3494,6 +3533,10 @@ def cmd_vault(args) -> int:
                 box.destroy()
             vault_daemon.stop(box.home)
             print(T("cli.ae.vault.destroyed"))
+        elif args.vault_command == "move-in":
+            _vault_move_in(args.review)
+        elif args.vault_command == "move-out":
+            _vault_move_out(args.review, args.to)
         elif args.vault_command == "config":
             if args.idle_timeout is not None:
                 minutes = vault_daemon.parse_idle_timeout_minutes(args.idle_timeout)
@@ -3538,6 +3581,7 @@ def cmd_vault(args) -> int:
                         print(T("cli.ae.vault.daemon.running", pid=daemon["pid"]))
                     else:
                         print(T("cli.ae.vault.daemon.stopped"))
+                    _vault_list_interrupted(box)
     except KeyboardInterrupt:
         print(T("vault.err.cancelled"), file=sys.stderr)
         return 1
@@ -3641,6 +3685,15 @@ def build_parser() -> argparse.ArgumentParser:
         command = vault_commands.add_parser(name, add_help=False, help=T(f"cli.ae.cmd.vault.{name}"))
         _add_help(command)
         _add_locale(command)
+        command.set_defaults(handler=cmd_vault)
+    move_errors = {**ERROR_KEYS, "missing-argument": "cli.ae.vault.err.missingMoveArgument"}
+    for name in ("move-in", "move-out"):
+        command = vault_commands.add_parser(name, add_help=False, help=T(f"cli.ae.cmd.vault.{name}"), keys=move_errors)
+        _add_help(command)
+        _add_locale(command)
+        command.add_argument("review", help=T("cli.ae.cmd.vault.review"))
+        if name == "move-out":
+            command.add_argument("--to", required=True, metavar="DIR", help=T("cli.ae.cmd.vault.to"))
         command.set_defaults(handler=cmd_vault)
     p_status = vault_commands.add_parser("status", add_help=False, help=T("cli.ae.cmd.vault.status"))
     _add_help(p_status)

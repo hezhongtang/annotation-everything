@@ -450,6 +450,14 @@ body.overview-mode>header,body.overview-mode>#archiveBanner,body.overview-mode>#
 #overview .overview-vault-link{border:0;padding:0;background:transparent;color:var(--ae-accent);text-decoration:underline;font-size:var(--ae-small);cursor:pointer}
 .overview-filters{width:calc(100% - 2 * var(--ae-gap-24));max-width:1192px;margin:var(--ae-gap-12) auto 0;display:flex;align-items:center;gap:var(--ae-gap-10);flex-wrap:wrap}
 .overview-workspace-filter{display:inline-flex;align-items:center;gap:var(--ae-space);font-size:var(--ae-small);color:var(--ae-mut)}
+#overviewMoveDialog .dlg{max-width:640px}
+#overviewMoveDialog .pad{line-height:1.8;font-size:var(--ae-body)}
+#overviewMoveDialog p{margin:0 0 var(--ae-space);overflow-wrap:anywhere}
+#overviewMoveDialog ul{margin:0 0 var(--ae-space);padding-inline-start:var(--ae-gap-22);overflow-wrap:anywhere}
+#overviewMoveTargetRow:not([hidden]){display:block;margin:var(--ae-space) 0;color:var(--ae-mut);font-size:var(--ae-small)}
+#overviewMoveTarget{display:block;width:100%;margin-top:var(--ae-gap-4);font:inherit;font-size:var(--ae-text);border:1px solid var(--ae-line);border-radius:var(--ae-radius);padding:var(--ae-gap-7) var(--ae-gap-10);background:var(--ae-panel);color:var(--ae-ink)}
+#overviewMoveError{color:var(--ae-warning);font-weight:500}
+#overviewMoveGo[data-danger=true]{background:var(--ae-red);border-color:var(--ae-red)}
 #overviewVaultNoticeDialog .pad{line-height:1.8;font-size:var(--ae-body)}
 #overviewVaultNoticeDialog h3{font-size:var(--ae-title);color:var(--ae-navy);margin:var(--ae-space-lg) 0 var(--ae-gap-6)}
 #overviewVaultNoticeDialog h3:first-child{margin-top:0}
@@ -669,7 +677,8 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
   <button id="shortcutsBtn" data-msg="viewer.layout.shortcuts"></button>
 </footer>
 <div id="skillList" role="listbox" data-aria="viewer.skill.candidates"></div>
-<div class="modal" id="overviewVaultNoticeDialog" role="dialog" aria-modal="true" aria-labelledby="overviewVaultNoticeTitle"><div class="dlg"><div class="bar"><h2 id="overviewVaultNoticeTitle" data-msg="viewer.overview.vault.noticeTitle"></h2><button data-close data-msg="viewer.close"></button></div><div class="pad"><h3 data-msg="viewer.overview.vault.noticeProtectedTitle"></h3><p data-msg="viewer.overview.vault.noticeProtectedBody"></p><h3 data-msg="viewer.overview.vault.noticeNotProtectedTitle"></h3><ul><li data-msg="vault.notice.modelProvider"></li><li data-msg="vault.notice.agentHistory"></li><li data-msg="vault.notice.externalApps"></li><li data-msg="vault.notice.noSecureErase"></li></ul><h3 data-msg="viewer.overview.vault.noticePlatformTitle"></h3><ul><li data-msg="vault.notice.noRecovery"></li><li data-msg="viewer.overview.vault.noticePlatformBody"></li></ul><p class="vault-notice-ref" data-msg="viewer.overview.vault.noticeDocRef" data-p-path="docs/vault-privacy.md"></p></div></div></div>
+<div class="modal" id="overviewMoveDialog" role="dialog" aria-modal="true" aria-labelledby="overviewMoveTitle"><div class="dlg"><div class="bar"><h2 id="overviewMoveTitle"></h2><button class="primary" id="overviewMoveGo" type="button"></button><button id="overviewMoveClose" type="button"></button></div><div class="pad"><p id="overviewMoveText"></p><label id="overviewMoveTargetRow" for="overviewMoveTarget"><span data-msg="viewer.overview.move.target"></span><input id="overviewMoveTarget" type="text" autocomplete="off" spellcheck="false"></label><p id="overviewMoveError" role="alert" hidden></p><div id="overviewMoveResult" hidden></div></div></div></div>
+<div class="modal" id="overviewVaultNoticeDialog" role="dialog" aria-modal="true" aria-labelledby="overviewVaultNoticeTitle"><div class="dlg"><div class="bar"><h2 id="overviewVaultNoticeTitle" data-msg="viewer.overview.vault.noticeTitle"></h2><button data-close data-msg="viewer.close"></button></div><div class="pad"><h3 data-msg="viewer.overview.vault.noticeProtectedTitle"></h3><p data-msg="viewer.overview.vault.noticeProtectedBody"></p><h3 data-msg="viewer.overview.vault.noticeNotProtectedTitle"></h3><ul><li data-msg="vault.notice.modelProvider"></li><li data-msg="vault.notice.agentHistory"></li><li data-msg="vault.notice.externalApps"></li><li data-msg="vault.notice.noSecureErase"></li></ul><h3 data-msg="viewer.overview.vault.noticePlatformTitle"></h3><ul><li data-msg="vault.notice.noRecovery"></li><li data-msg="viewer.overview.vault.noticePlatformBody"></li></ul><p class="vault-notice-ref"><a id="overviewVaultNoticeDoc" target="_blank" rel="noopener noreferrer" data-href="vault.notice.docUrl" data-msg="viewer.overview.vault.noticeDocLink"></a></p></div></div></div>
 <div class="modal" id="analysisDraftDialog"><div class="dlg"><div class="bar"><h2 data-msg="viewer.analysis.draft"></h2><button class="primary" id="analysisDraftCreate" data-msg="viewer.analysis.createDraft"></button><button data-close data-msg="viewer.cancel"></button></div><div class="pad"><p class="hint" data-msg="viewer.analysis.draftHint"></p><textarea id="analysisDraftText" data-aria="viewer.analysis.draft"></textarea></div></div></div>
 <div class="modal" id="analysisPageDialog" role="dialog" aria-modal="true" aria-labelledby="analysisPageTitle"><div class="dlg"><div class="bar"><h2 id="analysisPageTitle" data-msg="viewer.analysis.resolution.pagePreview"></h2><button data-close data-msg="viewer.close"></button></div><div class="pad"><p class="hint" data-msg="viewer.analysis.resolution.pagePreviewHint"></p><div id="analysisPageWrap"><div id="analysisPageHost"></div></div></div></div></div>
 <div class="modal" id="analysisStartDialog"><div class="dlg"><div class="bar"><h2 data-msg="viewer.life.newTitle"></h2><button class="primary" id="analysisStartCreate" data-msg="viewer.life.new"></button><button data-close data-msg="viewer.cancel"></button></div><div class="pad"><label for="analysisStartText" data-msg="viewer.life.focus"></label><textarea id="analysisStartText" data-ph="viewer.life.focusPlaceholder"></textarea><label for="analysisStartPage" data-msg="viewer.life.page"></label><select id="analysisStartPage"></select></div></div></div>
@@ -839,7 +848,7 @@ function targetLabel(v){
   return v||tMsg("viewer.target.unset");
 }
 function msgParams(el){const p={};for(const a of el.attributes){if(a.name.indexOf("data-p-")===0)p[a.name.slice("data-p-".length)]=a.value}return p}
-// 声明式本地化：data-msg 设可见文字，data-title 设提示，data-aria 设无障碍名称，data-ph 设占位符，data-p-* 传参数。
+// 声明式本地化：data-msg 设可见文字，data-title 设提示，data-aria 设无障碍名称，data-ph 设占位符，data-href 设按语言区分的链接，data-p-* 传参数。
 // 静态标记用这套；JS 动态生成的片段直接在模板字符串里调 tMsg。
 function applyMessages(root){
   const scope=root||document;
@@ -847,6 +856,7 @@ function applyMessages(root){
   scope.querySelectorAll("[data-title]").forEach(el=>{el.title=tMsg(el.dataset.title,msgParams(el))});
   scope.querySelectorAll("[data-aria]").forEach(el=>{el.setAttribute("aria-label",tMsg(el.dataset.aria,msgParams(el)))});
   scope.querySelectorAll("[data-ph]").forEach(el=>{el.placeholder=tMsg(el.dataset.ph,msgParams(el))});
+  scope.querySelectorAll("[data-href]").forEach(el=>{el.href=tMsg(el.dataset.href)});
   scope.querySelectorAll("[data-label-msg]").forEach(el=>{el.dataset.label=tMsg(el.dataset.labelMsg)});
 }
 function applyLocale(){
@@ -4284,7 +4294,7 @@ $("dlFailed").onclick=()=>{const f=failed.get();if(!f.length)return;
   download(`${uiLocale==="en"?"failed":"未能保存"}_${NS}_${stamp12()}.json`,JSON.stringify({version:1,reviewId:RID,name:NAME,notes:items,ops:f},null,2),"application/json");
   if(confirm(tMsg("viewer.recovery.confirmFailed"))){failed.clear();updateMode()}};
 $("clearAll").onclick=()=>{if(notes.length&&confirm(tMsg("viewer.recovery.confirmAll",{n:notes.length}))){notes=[];mirror();refreshList(true);openAll()}};
-document.querySelectorAll(".modal").forEach(m=>m.addEventListener("click",e=>{if(e.target===m||e.target.closest("[data-close]"))m.classList.remove("on")}));
+document.querySelectorAll(".modal:not(#overviewMoveDialog)").forEach(m=>m.addEventListener("click",e=>{if(e.target===m||e.target.closest("[data-close]"))m.classList.remove("on")}));
 
 // ---------- 翻页（每页的草稿、引用、标点各自保留） ----------
 function saveDraft(){const n=P[i].n,t=$("ntext").value;
@@ -4333,7 +4343,7 @@ $("jump").onchange=e=>go(+e.target.value);
 $("helpBtn").onclick=$("shortcutsBtn").onclick=()=>$("help").classList.toggle("on");
 $("allTab").onclick=openAll;$("historyBtn").onclick=$("batchesTab").onclick=openBatches;
 document.addEventListener("keydown",e=>{
-  if(overviewShown()){if(e.key==="Escape"&&$("overviewVaultNoticeDialog").classList.contains("on"))$("overviewVaultNoticeDialog").classList.remove("on");return}
+  if(overviewShown()){if(e.key==="Escape"){if(overviewMove)closeOverviewMove();else $("overviewVaultNoticeDialog").classList.remove("on")}return}
   const source=e.composedPath?.()[0]||e.target;
   if(["SELECT","TEXTAREA","INPUT"].includes(source.tagName)||source.isContentEditable||e.isComposing||e.metaKey||e.ctrlKey||e.altKey)return;
   const k=e.key.toLowerCase();
@@ -5348,6 +5358,7 @@ function renderOverviewWorkspaceFilter(rows){
 }
 function renderOverview(){
   if(!overviewShown())return;
+  renderOverviewMove();
   renderOverviewBatch();
   renderOverviewVault();
   const title=tMsg("viewer.overview.title");
@@ -5390,6 +5401,7 @@ function renderOverview(){
   const archive=invalid?"":`<button id="overviewArchive"${archiveBusy?" disabled":""}>${escH(tMsg(archiveBusy?"viewer.overview.archiveUpdating":row.archived?"viewer.overview.unarchive":"viewer.overview.archive"))}</button>`;
   const canStop=overviewStopEligible(row),supported=hasFeature(overviewData,"overview-stop");
   const stopAction=canStop&&supported?`<button id="overviewStop"${stopState==="stopping"||overviewBatchOwnsStop(row)?" disabled":""}>${escH(tMsg(stopState==="stopping"?"viewer.overview.stopState.stopping":stopState==="incomplete"?"viewer.overview.stopRetry":"viewer.overview.stopAction"))}</button>`:"";
+  const moveAction=overviewMoveAvailable()?`<button id="overviewMove">${escH(tMsg(row.private?"viewer.overview.move.out":"viewer.overview.move.in"))}</button>`:"";
   const label=overviewStateLabel(row),status=overviewStopFeedback(row,label)||escH(label);
   const stopUpgrade=canStop&&!supported?`<p class="overview-message">${escH(tMsg("viewer.overview.stopIssue.upgrade"))}</p>`:"";
   const wsValue=row.private||row.workspaceKind==="vault"?escH(overviewRowWorkspaceLabel(row)):`<span lang="">${escH(overviewRowWorkspaceLabel(row))}</span>`;
@@ -5397,7 +5409,7 @@ function renderOverview(){
     ${metadata}
     <dl><dt>${escH(tMsg("viewer.overview.status"))}</dt><dd>${status}</dd><dt>${escH(tMsg("viewer.overview.workspaceLabel"))}</dt><dd>${wsValue}</dd><dt>${escH(tMsg("viewer.overview.receiverLabel"))}</dt><dd>${escH(overviewReceiverText(row))}</dd><dt>${escH(tMsg("viewer.overview.submissions"))}</dt><dd>${escH(tMsg("viewer.overview.pending",{count:row.pending||0}))}<br>${escH(tMsg("viewer.overview.review",{count:row.review||0}))}</dd><dt>${escH(tMsg("viewer.overview.activity"))}</dt><dd>${escH(overviewTime(row.lastActivity))}</dd><dt>${escH(tMsg("viewer.overview.port"))}</dt><dd>${escH(row.port||"—")}${row.running&&row.running!==row.port?" · "+escH(tMsg("viewer.overview.actualPort",{port:row.running})):""}</dd></dl>
     ${typeof row.waitCommand==="string"&&row.waitCommand?`<div class="overview-wait"><code class="overview-command">${escH(row.waitCommand)}</code><button id="overviewWaitCopy">${escH(tMsg("viewer.overview.copyWait"))}</button><span class="overview-hint">${escH(tMsg("viewer.overview.waitHint"))}</span></div>`:""}
-    <div class="overview-actions">${invalid?forget+inspect:action+archive+stopAction}</div>${stopUpgrade}${startFailure?`<p id="overviewStartError" class="overview-message" role="alert">${escH(tMsg(startFailure))}</p>`:""}${overviewStartNotes.get(row.reviewId)?`<p id="overviewStartNote" class="overview-message" role="status">${escH(tMsg(overviewStartNotes.get(row.reviewId)))}</p>`:""}`;
+    <div class="overview-actions">${invalid?forget+inspect:action+archive+stopAction+moveAction}</div>${stopUpgrade}${startFailure?`<p id="overviewStartError" class="overview-message" role="alert">${escH(tMsg(startFailure))}</p>`:""}${overviewStartNotes.get(row.reviewId)?`<p id="overviewStartNote" class="overview-message" role="status">${escH(tMsg(overviewStartNotes.get(row.reviewId)))}</p>`:""}`;
   const copy=$("overviewForgetCopy");if(copy)copy.onclick=async()=>{await copyText(row.forgetCommand);toast(tMsg("viewer.overview.copied"))};
   const copyPath=$("overviewCopyPath");if(copyPath)copyPath.onclick=async()=>{await copyText(row.directory);toast(tMsg("viewer.overview.pathCopied"))};
   const reveal=$("overviewReveal");if(reveal)reveal.onclick=()=>revealOverviewDirectory(row);
@@ -5405,6 +5417,79 @@ function renderOverview(){
   const archiveButton=$("overviewArchive");if(archiveButton)archiveButton.onclick=()=>archiveReview(row.reviewId,!row.archived);
   const start=$("overviewStart");if(start)start.onclick=()=>startOverview(row);
   const stop=$("overviewStop");if(stop)stop.onclick=()=>confirmOverviewStop(row);
+  const move=$("overviewMove");if(move)move.onclick=()=>openOverviewMove(row);
+}
+// 移进、移出保险箱：只有总览首页提供入口。移出先由服务端核对目标目录并发放确认凭据，第二次确认才执行。
+let overviewMove=null;
+const MOVE_TIMEOUT=30*60*1000;   // 大视频的复制与校验可能要几分钟
+function overviewMoveAvailable(){return OVERVIEW_HOME!==null&&overviewData?.vault?.state==="unlocked"}
+function openOverviewMove(row){
+  overviewMove={rid:row.reviewId,name:row.name||row.reviewId.slice(0,8),out:Boolean(row.private),stage:"ask",busy:false,error:null,target:"",token:null,result:null};
+  $("overviewMoveTarget").value="";
+  renderOverviewMove();
+  $(overviewMove.out?"overviewMoveTarget":"overviewMoveGo").focus();
+}
+function closeOverviewMove(){
+  if(overviewMove?.busy)return;
+  overviewMove=null;renderOverviewMove();
+  const button=$("overviewMove");if(button)button.focus();
+}
+function overviewMoveErrorText(error){
+  const key="vault.err."+error.code;
+  if(error.code&&Object.prototype.hasOwnProperty.call(CATALOGS[uiLocale]||{},key))return tMsg(key);
+  return tMsg(error.code==="host-mismatch"?"serve.err.hostMismatch":error.status?"viewer.overview.move.error":"viewer.overview.move.unknown");
+}
+function renderOverviewMove(){
+  // 保险箱从别处上锁后，对话框里的审阅名和路径也不能继续留在页面上
+  if(overviewMove&&!overviewMove.busy&&overviewData?.vault&&overviewData.vault.state!=="unlocked")overviewMove=null;
+  const move=overviewMove,dialog=$("overviewMoveDialog");
+  dialog.classList.toggle("on",Boolean(move));
+  if(!move){for(const id of ["overviewMoveText","overviewMoveResult"])$(id).textContent="";$("overviewMoveTarget").value="";return}
+  const {out,stage,busy,name,target,result}=move;
+  const text=key=>tMsg("viewer.overview.move."+key,{name,target});
+  $("overviewMoveTitle").textContent=text(out?"out":"in");
+  $("overviewMoveText").textContent=text(stage==="done"?(out?"outDone":"inDone"):stage==="confirm"?"confirmText":out?"outText":"inText");
+  $("overviewMoveTargetRow").hidden=!(out&&stage==="ask");
+  $("overviewMoveTarget").disabled=busy;
+  const go=$("overviewMoveGo");
+  go.hidden=stage==="done";go.disabled=busy;go.dataset.danger=String(stage==="confirm");
+  go.textContent=text(busy?"working":stage==="confirm"?"confirm":out?"continue":"in");
+  const close=$("overviewMoveClose");
+  close.disabled=busy;close.textContent=tMsg(stage==="done"?"viewer.close":"viewer.cancel");
+  $("overviewMoveError").hidden=!move.error;
+  $("overviewMoveError").textContent=move.error?overviewMoveErrorText(move.error):"";
+  const paths=(key,items)=>items.length?`<p>${escH(text(key))}</p><ul lang="">${items.map(item=>`<li>${escH(item)}</li>`).join("")}</ul>`:"";
+  $("overviewMoveResult").hidden=!result;
+  $("overviewMoveResult").innerHTML=result?paths("originals",result.originals||[])
+    +(result.previousUrl?`<p>${escH(tMsg("viewer.overview.move.browser",{url:result.previousUrl}))}</p>`:"")
+    +paths(out?"leftoverInside":"leftoverOutside",result.leftovers||[])+paths("changed",result.changed||[]):"";
+}
+async function submitOverviewMove(){
+  const move=overviewMove;
+  if(!move||move.busy||move.stage==="done")return;
+  const body={reviewId:move.rid};
+  if(move.out){
+    body.to=move.stage==="confirm"?move.target:$("overviewMoveTarget").value.trim();
+    if(move.stage==="confirm")body.token=move.token;
+    if(!body.to){move.error={code:"move-target-invalid"};renderOverviewMove();$("overviewMoveTarget").focus();return}
+  }
+  move.busy=true;move.error=null;renderOverviewMove();
+  try{
+    const data=await api("POST",move.out?"/api/vault/move-out":"/api/vault/move-in",body,MOVE_TIMEOUT);
+    if(data.reviewId!==move.rid)throw new Error("overview-move-format");
+    if(data.stage==="confirm")Object.assign(move,{stage:"confirm",target:data.target,token:data.token});
+    else{
+      Object.assign(move,{stage:"done",result:data,target:data.target||move.target});
+      overviewStopResults.delete(move.rid);overviewStartNotes.delete(move.rid);overviewStartFailures.delete(move.rid);
+    }
+  }catch(error){
+    // 凭据只能用一次：第二步失败后退回第一步，重新核对目标目录
+    move.error=error;
+    if(move.stage==="confirm")Object.assign(move,{stage:"ask",token:null});
+  }
+  move.busy=false;renderOverviewMove();
+  $(move.stage==="done"?"overviewMoveClose":move.out&&move.stage==="ask"?"overviewMoveTarget":"overviewMoveGo").focus();
+  await loadOverview();
 }
 async function startOverview(row){
   const rid=row.reviewId;
@@ -5510,12 +5595,15 @@ $("overviewWorkspaceFilter").onchange=()=>{overviewWorkspaceFilter=$("overviewWo
 $("overviewVaultUnlock").onclick=()=>{void submitOverviewVaultUnlock()};
 $("overviewVaultPassword").addEventListener("keydown",event=>{if(event.isComposing)return;if(event.key==="Enter"){event.preventDefault();void submitOverviewVaultUnlock()}});
 $("overviewVaultLock").onclick=()=>{void lockOverviewVault()};
+$("overviewMoveGo").onclick=()=>{void submitOverviewMove()};
+$("overviewMoveClose").onclick=closeOverviewMove;
+$("overviewMoveTarget").addEventListener("keydown",event=>{if(event.key==="Enter"&&!event.isComposing){event.preventDefault();void submitOverviewMove()}});
 $("overviewVaultNoticeBtn").onclick=()=>{$("overviewVaultNoticeDialog").classList.add("on")};
 $("archiveUnarchive").onclick=$("overviewUnarchive").onclick=()=>archiveReview(RID,false);
 $("overviewScope").onchange=()=>{overviewData=null;overviewSelected=null;renderOverview();loadOverview()};
 $("overviewList").onclick=event=>{const prune=event.target.closest("[data-overview-prune]");if(prune){void pruneOverview(prune.dataset.overviewPrune);return}const row=event.target.closest("[data-review-id]");if(row){overviewSelected=row.dataset.reviewId;renderOverview();const selected=$("overviewList").querySelector('[aria-pressed="true"]');if(selected)selected.focus({preventScroll:true})}};
 addEventListener("hashchange",overviewRoute);
-setInterval(()=>{if(overviewShown()&&!document.hidden&&!overviewLoading)loadOverview()},4000);
+setInterval(()=>{if(overviewShown()&&!document.hidden&&!overviewLoading&&!overviewMove?.busy)loadOverview()},4000);
 
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!FILE){pollSavePage();poll()}});
 

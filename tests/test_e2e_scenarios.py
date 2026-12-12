@@ -69,6 +69,7 @@ FULL_ORDER = (
     "overview-home",
     "vault-overview",
     "vault-private-review",
+    "vault-move",
 )
 
 # 旧局部参数的原定目标：只跑各自的场景组，不再附带安装交付与语言控件。

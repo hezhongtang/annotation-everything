@@ -15,6 +15,7 @@ import vault
 
 MATERIALS_DIR = "materials"
 TEMP_DIR = vault.TEMP_DIR
+RECORD_FILE = "report-record.json"  # 报告旁的核验记录，总览从这里读用途与受众
 
 
 def temp_dir(root: Path, home: Path | None = None) -> Path:
@@ -160,6 +161,32 @@ def resolve_dir(arg: str | Path) -> Path:
         raise
 
 
+def plan_materials(
+    report: Path | None, script: Path | None, *, asset_root: Path | None = None, assets: set[Path] | None = None
+) -> tuple[dict[Path, Path], Path | None, Path | None, Path | None]:
+    """Lay out originals for a copy, keeping the report's relative paths to its assets.
+
+    Returns {relative target: source} and the relative report, script and asset root. A verification record
+    next to the report travels with it.
+    """
+    files: dict[Path, Path] = {}
+    report_at = script_at = root_at = None
+    if report is not None:
+        report = report.resolve()
+        assets_from = asset_root.resolve() if asset_root is not None else report.parent
+        common = Path(os.path.commonpath((assets_from, report.parent)))
+        record = report.with_name(RECORD_FILE)
+        companions = {record} if record.is_file() and not record.is_symlink() else set()
+        for source in sorted({report, *companions, *(assets or ())}):
+            files[Path("report") / source.relative_to(common)] = source
+        report_at = Path("report") / report.relative_to(common)
+        root_at = Path("report") / assets_from.relative_to(common) if asset_root is not None else None
+    if script is not None:
+        script_at = Path("script") / script.name
+        files[script_at] = script
+    return files, report_at, script_at, root_at
+
+
 def copy_materials(
     root: Path, report: Path, script: Path | None, *, asset_root: Path | None = None, assets: set[Path] | None = None
 ) -> tuple[Path, Path | None, Path | None, bool]:
@@ -174,28 +201,22 @@ def copy_materials(
     if not vault.contains_path(materials) or materials.is_symlink():
         raise vault.VaultError("unsafe-path")
     materials.mkdir(mode=0o700, exist_ok=True)
+    files, report_at, script_at, root_at = plan_materials(
+        report if copy_report else None, script if copy_script else None, asset_root=asset_root, assets=assets
+    )
     copy_root = Path(tempfile.mkdtemp(prefix="review-", dir=materials))
     try:
-        if copy_report:
-            report = report.resolve()
-            assets_from = asset_root.resolve() if asset_root is not None else report.parent
-            common = Path(os.path.commonpath((assets_from, report.parent)))
-            target_root = copy_root / "report"
-            for source in sorted({report, *(assets or ())}):
-                target = target_root / source.relative_to(common)
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                shutil.copyfile(source, target)
-            report = target_root / report.relative_to(common)
-            asset_root = target_root / assets_from.relative_to(common) if asset_root is not None else None
-        if copy_script:
-            target = copy_root / "script" / script.name
-            target.parent.mkdir(mode=0o700)
-            shutil.copyfile(script, target)
-            script = target
+        for relative, source in files.items():
+            target = copy_root / relative
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
     except BaseException:
         shutil.rmtree(copy_root)
         raise
-    return report, script, asset_root, True
+    if report_at is not None:
+        report = copy_root / report_at
+        asset_root = copy_root / root_at if root_at is not None else None
+    return report, copy_root / script_at if script_at is not None else script, asset_root, True
 
 
 def require_materials(review_dir: Path, manifest: dict | None = None, *, home: Path | None = None) -> None:
@@ -243,10 +264,42 @@ def require_materials(review_dir: Path, manifest: dict | None = None, *, home: P
     _resolve_in_vault("script")
 
 
-def lock(box: vault.Vault, *, timeout: float = 10.0) -> vault.VaultStatus:
-    """Coordinate all private reviews before detaching. Reuse this for manual and idle locking."""
+def activity(directory: Path, manifest: dict) -> tuple[str, int | None, bool]:
+    """Report the review's stop state, its live service pid, and whether any work still needs a coordinated stop."""
     import analysis_store
     import notes_store
+    import review_stop
+    import serve
+
+    state = review_stop.status(directory, manifest=manifest)["state"]
+    info = serve.read_status(directory) or {}
+    pid = info.get("pid")
+    pid = pid if type(pid) is int and ledger.pid_alive(pid) else None
+    handoff = notes_store.handoff_state(directory, full=False, manifest=manifest)
+    busy = (
+        state in ("stopping", "incomplete")
+        or pid is not None
+        or serve.read_wait(directory)
+        or handoff.get("error")
+        or handoff.get("claimed")
+        or handoff.get("reviewing")
+        or analysis_store.agent_busy(directory)
+    )
+    return state, pid, bool(busy)
+
+
+def wait_for_exit(pid: int, timeout: float) -> bool:
+    """Wait briefly for a service that has already acknowledged its stop."""
+    deadline = time.monotonic() + timeout
+    while ledger.pid_alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def lock(box: vault.Vault, *, timeout: float = 10.0) -> vault.VaultStatus:
+    """Coordinate all private reviews before detaching. Reuse this for manual and idle locking."""
     import review_stop
     import serve
     import vault_daemon
@@ -272,19 +325,8 @@ def lock(box: vault.Vault, *, timeout: float = 10.0) -> vault.VaultStatus:
                     name = ledger.review_name(manifest) or rid
                     if manifest.get("reviewId") != rid:
                         raise ValueError("review identity mismatch")
-                    state = review_stop.status(directory, manifest=manifest)
-                    info = serve.read_status(directory) or {}
-                    running = type(info.get("pid")) is int and ledger.pid_alive(info["pid"])
-                    handoff = notes_store.handoff_state(directory, full=False, manifest=manifest)
-                    if (
-                        state["state"] not in ("stopping", "incomplete")
-                        and not running
-                        and not serve.read_wait(directory)
-                        and not handoff.get("error")
-                        and not handoff.get("claimed")
-                        and not handoff.get("reviewing")
-                        and not analysis_store.agent_busy(directory)
-                    ):
+                    _state, pid, busy = activity(directory, manifest)
+                    if not busy:
                         continue
                     state = serve._stop_review_from_cli(directory, timeout, wait_for_exit=True)
                     if state["state"] != "stopped":
@@ -292,10 +334,8 @@ def lock(box: vault.Vault, *, timeout: float = 10.0) -> vault.VaultStatus:
                         failed.append(
                             {"reviewId": rid, "name": name, "reasons": reasons or {"request": "stop-incomplete"}}
                         )
-                    elif running:
-                        exit_deadline = time.monotonic() + min(2.0, timeout)
-                        while ledger.pid_alive(info["pid"]) and time.monotonic() < exit_deadline:
-                            time.sleep(0.02)
+                    elif pid is not None:
+                        wait_for_exit(pid, min(2.0, timeout))
                 except (OSError, ValueError, vault.VaultError):
                     failed.append({"reviewId": rid, "name": name, "reasons": {"request": "review-stop-unavailable"}})
             if failed:

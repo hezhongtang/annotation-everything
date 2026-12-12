@@ -354,14 +354,21 @@ def _set_dir(reviews: dict[str, Any], rid: str, d: str) -> dict[str, Any]:
     return e
 
 
-def register(rid: str, review_dir: Path, *, root: str | Path | None = None) -> dict[str, Any]:
-    """登记（或更新目录）一份审阅，返回它的条目。标识不合法时不登记。"""
+def register(
+    rid: str, review_dir: Path, *, root: str | Path | None = None, require_manifest: bool = False
+) -> dict[str, Any]:
+    """登记（或更新目录）一份审阅，返回它的条目。标识不合法时不登记。
+
+    require_manifest：审阅已移走时拒绝登记，免得把旧位置写回台账。在台账锁内检查。
+    """
     _refresh_locale()  # 标识非法的报错也可能先于任何读写发生，语言要已经定好
     if not RID.fullmatch(str(rid or "")):
         raise LedgerError(T("ledger.err.badRid", rid=rid))
     _reject_unc_path(review_dir)
     d = str(Path(review_dir).resolve())
     with _edit(root=root) as (_, doc):
+        if require_manifest and not Path(d, "review.json").is_file():
+            raise LedgerError(T("ledger.err.reviewGone", dir=d))
         return dict(_set_dir(doc["reviews"], rid, d))
 
 
@@ -1192,7 +1199,7 @@ def try_register(rid: Any, review_dir: Path, *, root: str | Path | None = None) 
     if not RID.fullmatch(str(rid or "")):
         return None
     try:
-        register(str(rid), review_dir, root=root)
+        register(str(rid), review_dir, root=root, require_manifest=True)
         return None
     except CopiedDir as e:
         return T("ledger.err.notRegistered", detail=e)
