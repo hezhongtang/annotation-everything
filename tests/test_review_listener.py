@@ -386,6 +386,32 @@ class ListenerTests(unittest.TestCase):
         self.assertTrue(out["reason"])
         self.assertEqual(self.marks(), [])
 
+    @unittest.skipUnless(_POSIX, "POSIX links and permission bits")
+    def test_unsafe_listener_lock_never_changes_another_file(self):
+        target = self.review / "synthetic.txt"
+        target.write_bytes(b"preserve")
+        target.chmod(0o600)
+        for kind in ("symlink", "hardlink", "public"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    self.lock().symlink_to(target)
+                elif kind == "hardlink":
+                    os.link(target, self.lock())
+                else:
+                    self.lock().write_bytes(b"preserve")
+                    self.lock().chmod(0o644)
+                code, out = self.cli_args("--timeout", "1")
+                self.assertEqual((code, json.loads(out)["state"]), (7, "lock-failed"))
+                self.assertEqual(self.lock().read_bytes(), b"preserve")
+                self.lock().unlink()
+                self.assertEqual(target.read_bytes(), b"preserve")
+
+    def test_dispatch_lock_failure_prevents_reservation(self):
+        with patch.object(wakeup, "dispatch_lock", side_effect=OSError("unavailable")):
+            with listener.ensure(self.review, HARNESS, SESSION) as result:
+                self.assertEqual(result["state"], "lock-failed")
+        self.assertFalse(self.lock().exists())
+
     @unittest.skipUnless(_POSIX, "file modes and symlinks are checked the POSIX way here")
     def test_marks_that_are_not_private_are_ignored(self):
         mark = self.fake_mark(os.getpid(), expiresAt=time.time() + 60)
@@ -485,8 +511,32 @@ class ListenerTests(unittest.TestCase):
             code = notes_cli.main(["ensure-wait", str(self.review), "--harness", HARNESS, "--session", SESSION])
         self.assertEqual(code, 0)
         kwargs = wait.call_args.kwargs
-        self.assertEqual((kwargs["harness"], kwargs["session"], kwargs["listener_held"]), (HARNESS, SESSION, True))
+        self.assertEqual((kwargs["harness"], kwargs["session"]), (HARNESS, SESSION))
+        self.assertEqual(kwargs["listener_binding_id"], self.binding["bindingId"])
         self.assertEqual(self.state(), "missing")  # the listener lock is released with the listener
+
+    def test_ensure_wait_rechecks_the_reserved_binding_before_first_poll(self):
+        store.handoff_submit(self.review, "synthetic pending")
+        wait = notes_cli.wait
+
+        def change_binding(*args, **kwargs):
+            (self.review / wakeup.BINDING_FILE).unlink()
+            if rebind:
+                wakeup.bind_wait(self.review, HARNESS, SESSION)
+            return wait(*args, **kwargs)
+
+        for rebind in (True, False):
+            with (
+                self.subTest(rebind=rebind),
+                patch.object(notes_cli, "wait", change_binding),
+                redirect_stderr(io.StringIO()),
+            ):
+                code = notes_cli.main(
+                    ["ensure-wait", str(self.review), "--harness", HARNESS, "--session", SESSION, "--timeout", "1"]
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(store.handoff_load(self.review)["items"][0]["status"], "pending")
+                self.assertEqual(self.marks(), [])
 
     # ---------- service start / continue ----------
     def printed_command(self):

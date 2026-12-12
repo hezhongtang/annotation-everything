@@ -1739,7 +1739,7 @@ def _main_locked(argv: list[str] | None = None) -> int:
                     session=a.session,
                     manifest=manifest,
                     events="analysis",
-                    listener_held=True,
+                    listener_binding_id=result["bindingId"],
                 )
         print(json.dumps(result, ensure_ascii=False))
         return listener.EXIT_CODES.get(result["state"], 6)
@@ -2812,14 +2812,14 @@ def wait(
     session: str | None = None,
     manifest: dict[str, Any] | None = None,
     events: str | None = None,
-    listener_held: bool = False,
+    listener_binding_id: str | None = None,
 ) -> int:
     """阻塞等待「交给 Agent」提交。已经在等待中的提交（之前没人接收）会立即返回。
 
     manifest：调用方已读好的 review.json（接收方绑定的校验用它，不重复打开同一份文件）。
     events="analysis"：同时接收分析轮次（显式声明；默认只等批次，旧进程领不到轮次），
     改稿批次与分析轮次合在一起按交出先后领取，一次只处理一项。
-    listener_held：调用方（ensure-wait）已持有这份绑定的监听锁；否则接收全部提交（events="analysis"、
+    listener_binding_id：调用方（ensure-wait）持锁的绑定标识，首次领取前也须核对；否则接收全部提交（events="analysis"、
     stage="any"）的带绑定认领等待自己尝试持有，拿不到（已有别的监听者）、锁文件打不开或一直被占用时照常等待。
     只等批次或只等某一阶段的等待不持锁，不算监听者（见 listener.py）。"""
     t = cli_text(lang)
@@ -2835,7 +2835,14 @@ def wait(
             if binding and binding["adapter"] == "codex-desktop":
                 print(t("cli.hand.eventWaitRefused"), file=sys.stderr)
                 return 2
-            wakeup.assert_claim_owner(d, harness, session, binding=binding, manifest=manifest)
+            wakeup.assert_claim_owner(
+                d,
+                harness,
+                session,
+                expected_binding=listener_binding_id or (binding or {}).get("bindingId"),
+                binding=binding,
+                manifest=manifest,
+            )
         except (OSError, ValueError, KeyError) as error:
             print(t("cli.hand.agentBindingError", reason=str(error)), file=sys.stderr)
             return 2
@@ -2882,7 +2889,7 @@ def wait(
     next_force = time.monotonic() + force_read
     listener_lock = contextlib.ExitStack()  # 存活证据：进程退出（含被强杀）时由系统释放，见 listener.py
     try:
-        if claim and binding and include_analysis and stage == "any" and not listener_held:
+        if claim and binding and include_analysis and stage == "any" and listener_binding_id is None:
             with contextlib.suppress(OSError):  # 锁文件打不开或一直被占用时这个等待照常工作，新鲜标记仍算存活
                 listener_lock.enter_context(listener.reserve(d, binding))
         while True:

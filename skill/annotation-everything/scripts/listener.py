@@ -69,9 +69,21 @@ def full_scope(mark):
     return mark.get("events") == "analysis" and mark.get("stage") == "any"
 
 
-def _write_holder(fd, record):
+def _check_lock(path, fd):
+    """Only the binding's own private file may be truncated, including on release."""
+    try:
+        info = fsutil.check_private_regular_file(path)
+    except ValueError as error:
+        raise OSError(errno.EPERM, "unsafe listener lock") from error
+    opened = os.fstat(fd)
+    if opened.st_nlink != 1 or not os.path.samestat(info, opened):
+        raise OSError(errno.EPERM, "unsafe listener lock")
+
+
+def _write_holder(path, fd, record):
     """Replace the holder record in the held lock file. Best effort: the lock alone proves that a listener exists."""
     with contextlib.suppress(OSError):
+        _check_lock(path, fd)
         os.ftruncate(fd, 0)
         if record is not None:
             os.lseek(fd, 0, os.SEEK_SET)
@@ -90,7 +102,9 @@ def _acquire(stack, review, binding_id):
     deadline = time.monotonic() + RESERVE_SECONDS
     while True:
         try:
-            fd = stack.enter_context(fsutil.flocked(path, exclusive=True, deadline=time.monotonic() + HOLD_SECONDS))
+            fd = stack.enter_context(
+                fsutil.flocked(path, exclusive=True, nofollow=True, deadline=time.monotonic() + HOLD_SECONDS)
+            )
         except BlockingIOError as error:
             holder = _holder(review, binding_id)
             if holder is not None:
@@ -100,8 +114,9 @@ def _acquire(stack, review, binding_id):
                     errno.EWOULDBLOCK, "listener lock stays busy with no listener holding it"
                 ) from error
             continue
-        _write_holder(fd, {"version": 1, "pid": os.getpid(), "since": store.now_iso()})
-        stack.callback(_write_holder, fd, None)  # runs before the unlock: a clean exit leaves no holder behind
+        _check_lock(path, fd)
+        _write_holder(path, fd, {"version": 1, "pid": os.getpid(), "since": store.now_iso()})
+        stack.callback(_write_holder, path, fd, None)
         return None
 
 
@@ -123,7 +138,7 @@ def _holder(review, binding_id):
     """
     path = lock_path(review, binding_id)
     try:
-        with fsutil.flocked(path, nonblocking=True, create=False):
+        with fsutil.flocked(path, nonblocking=True, create=False, nofollow=True):
             return None
     except BlockingIOError:
         pass
@@ -261,7 +276,8 @@ def inspect(review, harness=None, session=None, *, clean=False, check_caller=Tru
         if analysis_store.agent_busy(review):
             result["batch"] = "in-progress"
         elif analysis_store.queue(review) or any(
-            i.get("status") in store.CLAIM_STATUSES["any"] for i in store.handoff_load(review)["items"]
+            i.get("status") in store.CLAIM_STATUSES["any"]
+            for i in store.receiver_batches(review, store.handoff_load(review)["items"])
         ):
             result["batch"] = "pending"
     except (OSError, ValueError, KeyError):
@@ -298,14 +314,8 @@ def ensure_command(review, binding):
     ]
 
 
-@contextlib.contextmanager
 def _dispatch(review):
-    """The dispatch lock, best effort: a bind, unbind or another reservation never slips between a check and a
-    reservation made under it."""
-    with contextlib.ExitStack() as stack:
-        with contextlib.suppress(OSError):
-            stack.enter_context(wakeup.dispatch_lock(review, deadline=time.monotonic() + 5))
-        yield
+    return wakeup.dispatch_lock(review, deadline=time.monotonic() + 5)
 
 
 @contextlib.contextmanager
@@ -322,7 +332,12 @@ def ensure(review, harness=None, session=None):
     """
     review = Path(review).resolve()
     with contextlib.ExitStack() as listener_lock:
-        with _dispatch(review):
+        with contextlib.ExitStack() as dispatch:
+            try:
+                dispatch.enter_context(_dispatch(review))
+            except OSError as error:
+                yield {"state": "lock-failed", "reason": str(error), "limited": []}
+                return
             result = inspect(review, harness, session, clean=True)
             unconfirmed = result["state"] == "alive" and not result["pids"]
             if result["state"] in RESTORABLE or unconfirmed:
