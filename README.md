@@ -82,9 +82,17 @@ Neither JSON nor Markdown exports include analysis questions, events, or trees; 
 
 </details>
 
-### Lock files in a macOS vault
+### Private reviews: lock sensitive reviews in the vault
 
-Use the terminal to create and manage an AES-256 encrypted vault on macOS. Locking unmounts the volume. Files kept inside the vault are available after unlocking.
+<p align="center"><img src="docs/assets/vault.en.png" alt="Overview home with an unlocked vault, a synthetic private review marked Private, and a button to move it out of the vault" width="92%"></p>
+
+- **One place, locked as a whole.** The vault is an AES-256 encrypted volume on macOS. While it is locked, material, annotations, review names, and paths of private reviews exist only as ciphertext. The review overview shows “Vault · Locked” without a count.
+- **Review as usual after unlocking.** The reviewer enters the password on the overview home or in a terminal, and it never goes through the agent. HTML, DOCX, PPTX, and local MP4 reviews support annotation, agent revisions, and analysis as usual. Revisions edit only the originals inside the vault.
+- **Auto-lock.** The vault locks itself after 30 minutes without annotation writes or agent work, and the time is configurable. Running private reviews are stopped first. Any review that has not fully stopped is listed with its reason.
+- **Move in and out.** A stopped ordinary review can move into the vault, and a private review can move out after two confirmations. The review ID, annotations, batches, and analysis records stay the same. A failed move restores the previous state.
+- **Clear limits.** Private reviews do not support native Word review, linked source projects, or engine rendering. The first version supports macOS only.
+
+While the vault is unlocked, a receiving session can read plaintext and the content is sent to the model provider. A forgotten password makes the vault’s contents unrecoverable. Read [The vault and private reviews](docs/vault-privacy.en.md) before you create one.
 
 ## Quick start
 
@@ -144,7 +152,9 @@ See the [English format reference](skill/annotation-everything/references/format
 | Command | What it does |
 |---|---|
 | `ae.py install` / `upgrade` / `doctor` / `repair` / `uninstall` | Management commands run from the repository root: install the skill copy into `~/.claude/skills/` (`--target <dir>` for another skills root; `--link codex,agents,zcode` or `name=path` symlinks it into other agents' skill directories); `upgrade` stops/refuses active services first and performs a reliable manual upgrade from the checkout (required for Phase 1 Windows); `doctor` checks installation, runtime, optional tools and dev environment (`--json` for structured output); `repair` prints a plan first, fixes safe items automatically, `--forget-stale`/`--stop-orphans`/`--replace-with-links` run the destructive ones explicitly, `--dry-run` only prints; `uninstall` removes the skill copy and the links pointing at it, keeps the review ledger by default (`--purge` deletes it too; review directories are never touched; a running `serve.py` blocks uninstall unless `--stop-servers` stops it first). All subcommands accept `--target <dir>` to locate a custom copy |
-| `ae.py vault` | macOS vault commands. Use `create`, `unlock`, `lock`, `status [--json]`, `passwd` or `destroy`. Lock the vault before changing its password or deleting it. |
+| `ae.py vault create` / `unlock` / `lock` / `status [--json]` / `passwd` / `destroy` | Create, unlock, lock, inspect, change the password of, and permanently delete the macOS vault. Lock it before changing its password or deleting it. The reviewer enters the password in an interactive terminal |
+| `ae.py vault config [--idle-timeout MINUTES] [--json]` | Show or set the idle auto-lock timeout of the vault, 30 minutes by default |
+| `ae.py vault move-in <review>` / `move-out <review> --to <directory>` | Move a stopped review into or out of the vault. The reviewer confirms a move out twice in an interactive terminal, and the target must be a new or empty directory |
 | `update.py auto` / `check` / `now` | Check and automatically install a release / only check / check and install immediately from the skill copy on macOS/Linux (Phase 1 Windows skips auto-install and defers to `ae.py upgrade`); the skill entry runs `auto` at most once a day |
 | `verify.py plan` / `run` / `report` | Unified verification entry run from the repository root: `plan` explains the groups and commands without starting anything (`plan --phase development` also shows what the current changes should run, why, and when it falls back to the full check); `run` executes and writes structured records plus raw logs into `.verify/` (git-ignored), records the shadow comparison between the suggested selection and the full gate by default, and lets later stages reference currently valid passing evidence (`--no-reuse` forces a full rerun); `report` only reads records and shows the evidence chain. Groups: `unit` (full unit), `unit-related` (explicitly named cases, always augmented with the global dictionary contract in `tests/test_i18n_catalog_contract.py`), `browser` (full browser), `serve-check` (server security self-check), `lint` (pinned `ruff==0.17.5` full-repo read-only lint and format check; reproducible command `python3 verify.py _lint-runner`, running both `ruff check .` and `ruff format --check .` and returning `1` if either fails), `all` (runs `unit` → `serve-check` → `browser` in order). Field contract: [docs/verify/record-contract.md](docs/verify/record-contract.md), selection strategy: [docs/verify/selection-strategy.md](docs/verify/selection-strategy.md) |
 | `build_viewer.py --report … [--script …] --out <review-dir>` | Build a review from HTML, DOCX, PPTX, a local MP4, or a single-engine video project. Documents accept optional speaker notes; `--rebuild <review-dir>` rebuilds it with the recorded options; `--locale auto`, `zh-CN`, or `en` sets the interface language. Omit it and a new review stays in Chinese; a rebuild keeps the saved choice |
@@ -332,7 +342,7 @@ The review page can use Simplified Chinese or English. Pass `--locale auto`, `zh
 
 ## Installation and maintenance
 
-The management command is `ae.py` at the repository root (Python standard library only), with four subcommands: `install`, `doctor`, `repair`, `uninstall`. The tool is an Agent Skills skill: any agent that adopts the open Agent Skills standard can load `SKILL.md` and follow it. It installs into Claude Code's skill directory by default. `--target` and `--link` cover every other agent's skill directory (see below).
+The management command is `ae.py` at the repository root (Python standard library only), with these subcommands: `install`, `upgrade`, `doctor`, `repair`, `uninstall`, and `vault` for the macOS vault. The tool is an Agent Skills skill: any agent that adopts the open Agent Skills standard can load `SKILL.md` and follow it. It installs into Claude Code's skill directory by default. `--target` and `--link` cover every other agent's skill directory (see below).
 
 ### Installation commands and maintenance options
 
@@ -392,9 +402,16 @@ Before an agent runs a repair with `--purge`, `--forget-stale`, `--stop-orphans`
 | Only what is needed is exposed | Only `index.html` and the `/api/*` endpoints are served; no other file in the review directory is reachable through the server |
 | No third-party Python packages | The runtime uses the Python standard library only; the font check calls `fc-list` (or the Windows font registry fallback when `fc-list` is absent on Windows) and `pdffonts`, and explains how to install missing tools |
 | Network access | Review servers coordinate through the local loopback interface. The updater contacts the installation's Git remote without sending review data or telemetry. The page embeds local images and fonts and blocks external report resources |
-| Your data stays local | Annotations and the review page live in the review directory you choose; the local review ledger `~/.annotation-everything/` records only review IDs, directory paths and ports |
+| Your data stays local | Annotations and the review page live in the review directory you choose; the local review ledger `~/.annotation-everything/` records only review IDs, directory paths and ports. Private reviews are registered only inside the vault |
 
-The vault uses a macOS APFS disk image encrypted with AES-256. It is hidden in Finder and Spotlight indexing is disabled after unlocking. The reviewer enters the password directly in an interactive terminal. When the vault is unlocked, a receiving session can read plaintext and send it to the model provider. Agent session history and traces left by external apps fall outside the vault’s protection. A forgotten password makes the vault contents unrecoverable. The vault provides no guarantee of secure erasure on an SSD. If a vault is present, `ae.py uninstall --purge` refuses to delete the review ledger.
+Private reviews are stored in the vault, a macOS volume encrypted with AES-256:
+
+- **While locked**: material, annotations, review names, titles, and paths exist only as ciphertext. The review ledger records only the port range reserved for the vault.
+- **While unlocked**: review pages do not read or write localStorage or sessionStorage, responses are not stored in the browser cache, and the tab title is always “Private review”. The vault does not appear in the Finder sidebar, and Spotlight indexing is off.
+- **Password**: the reviewer enters it on the overview home or in a terminal. It is never written to logs, files, or the keychain, and never goes through the agent. A forgotten password cannot be recovered.
+- **Not protected**: content sent to the model provider, agent host session history, access by other local programs while unlocked, traces left by external programs, and data left on an SSD.
+
+If a vault is present, `ae.py uninstall --purge` refuses to delete the review ledger. See [The vault and private reviews](docs/vault-privacy.en.md) for the full scope, limits, and operations.
 
 Full validation during PR review includes `serve.py check` to verify these constraints; server security checks are deferred to that stage during implementation.
 
@@ -543,7 +560,10 @@ skill/annotation-everything/       the skill itself, copied as a whole on instal
 │   ├── analysis_store.py          append-only analysis events, round state and annotation links
 │   ├── export_format.py           annotation exchange format: the marked Markdown grammar and the JSON backup
 │   ├── ledger.py                  review ledger: review IDs, review directories and dedicated ports (including the overview home's reserved port); service status file and liveness check, copied-directory check
-│   ├── vault.py                   macOS encrypted vault lifecycle and mounted path checks
+│   ├── vault.py                   macOS vault: encrypted volume backend, lifecycle and path checks
+│   ├── vault_reviews.py           registers and finds private reviews, copies their material and runs the lock procedure
+│   ├── vault_daemon.py            idle timer and auto-lock daemon for the vault
+│   ├── vault_move.py              moves reviews into and out of the vault: verified copy, path rewrite, ledger transfer and rollback
 │   ├── match.py                   finds matching sentences between the report and the speaker notes
 │   ├── skill_sources.py           discovers skill directories on this machine
 │   ├── fsutil.py                  shared helper for atomic writes, file locks and CSP script hashes
