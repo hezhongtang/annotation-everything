@@ -112,7 +112,8 @@ def last_activity(directory: Path) -> float | None:
 
 
 def wait_command(review_id: str, *, hook: bool, receiver: Any) -> str | None:
-    """可复制的等待命令：等待型绑定提示从绑定会话运行；未绑定且未配置自定义钩子时也提供。
+    """可复制的等待命令：等待型绑定给 `ensure-wait`，从绑定会话运行，成为接收全部提交的监听者
+    （已有存活的监听者时立即返回）；未绑定且未配置自定义钩子时给 `wait`。
 
     Codex 桌面事件绑定按现有协议投递与接手，省略认领型等待命令；已配置自定义钩子时
     显示「已配置」，不另给等待命令。adapter 只认公开接收方状态里的值。
@@ -120,7 +121,9 @@ def wait_command(review_id: str, *, hook: bool, receiver: Any) -> str | None:
     if hook:
         return None
     adapter = (receiver or {}).get("adapter") if isinstance(receiver, dict) else None
-    return f"notes.py wait {review_id[:8]}" if adapter in (None, "wait") else None
+    if adapter == "wait":
+        return f"notes.py ensure-wait {review_id[:8]}"
+    return f"notes.py wait {review_id[:8]}" if adapter is None else None
 
 
 def report_metadata(directory: Path, review_id: str) -> dict[str, Any]:

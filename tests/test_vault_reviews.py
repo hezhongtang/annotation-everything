@@ -240,7 +240,7 @@ class VaultReviewTests(_VaultCLITestCase):
         self.assertEqual(process.wait(timeout=5), 0)
         self.assert_status(exists=True, unlocked=False)
         self.assert_no_external_trace(rid, directory.name, str(directory), self.REVIEW_NAME)
-        for command in ("claim", "wait", "show"):
+        for command in ("claim", "wait", "ensure-wait", "show"):
             with self.subTest(command=command):
                 result = self.cli("notes.py", command, directory)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -336,6 +336,32 @@ class VaultReviewTests(_VaultCLITestCase):
         self.assertIn(self.REVIEW_NAME, refused_en.stderr)
         self.assertIn("Agent work", refused_en.stderr)
 
+    def test_private_waiters_require_their_own_registered_directory(self):
+        self.create_vault(self.PASSWORD)
+        self.unlock()
+        original = self.mount / "private-original"
+        copy = self.mount / "private-copy"
+        result = self.build(self.make_report(), original)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        shutil.copytree(original, copy)
+        manifest_file = copy / "review.json"
+        manifest = json.loads(manifest_file.read_bytes())
+        rid = manifest["reviewId"]
+        identity = ("--harness", "synthetic", "--session", "copy-session")
+        bound = self.cli("wakeup.py", "bind", copy, "--adapter", "wait", *identity)
+        self.assertEqual(bound.returncode, 0, bound.stderr)
+        for review_id in (rid, "invalid"):
+            manifest["reviewId"] = review_id
+            manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+            for command in ("wait", "ensure-wait"):
+                with self.subTest(command=command, review_id=review_id):
+                    refused = self.cli("notes.py", command, copy, "--timeout", "1", *identity)
+                    self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                    self.assertIn("wait-registration-failed", refused.stderr)
+                    self.assertFalse(list(copy.glob(".annotation-wait.*.json")))
+                    entries = json.loads((self.mount / "reviews.json").read_bytes())["reviews"]
+                    self.assertEqual(entries[rid]["dir"], str(original))
+
     def test_lock_stops_multiple_reviews_and_waiters_and_keeps_unlocked_when_volume_is_busy(self):
         self.create_vault(self.PASSWORD)
         self.unlock()
@@ -349,6 +375,23 @@ class VaultReviewTests(_VaultCLITestCase):
 
         first_proc, _ = self.start_server(first_rid)
         second_proc, _ = self.start_server(second_rid)
+        identity = ("--harness", "synthetic", "--session", "vault-listener")
+        bound = self.cli("wakeup.py", "bind", second_rid, "--adapter", "wait", *identity)
+        self.assertEqual(bound.returncode, 0, bound.stderr)
+        listener = subprocess.Popen(
+            [sys.executable, str(SCRIPTS / "notes.py"), "ensure-wait", second_rid, "--timeout", "30", *identity],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+        )
+        self.addCleanup(self.stop_server, listener)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not list(second_dir.glob(".annotation-wait.*.json")):
+            if listener.poll() is not None:
+                self.fail(listener.communicate()[1].decode("utf-8", errors="replace"))
+            time.sleep(0.03)
+        self.assertTrue(list(second_dir.glob(".annotation-wait.*.json")), "listener marker was not created")
         waiter = subprocess.Popen(
             [sys.executable, str(SCRIPTS / "notes.py"), "wait", first_rid, "--timeout", "30"],
             env=self.env,
@@ -372,6 +415,7 @@ class VaultReviewTests(_VaultCLITestCase):
         self.assertEqual(first_proc.wait(timeout=5), 0)
         self.assertEqual(second_proc.wait(timeout=5), 0)
         self.assertEqual(waiter.wait(timeout=5), 4)
+        self.assertEqual(listener.wait(timeout=5), 4)
         self.assert_status(exists=True, unlocked=True)
 
         self.env["AE_VAULT_FAKE_BUSY"] = "0"

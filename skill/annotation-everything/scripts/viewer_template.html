@@ -3377,9 +3377,12 @@ const BATCH_STAGE={draft:"viewer.batch.stage.draft",review:"viewer.batch.stage.r
 const batchStatus=s=>tMsg(BATCH_STATUS[s]||"")||s;   // 旧数据里的未知状态按原文显示
 const DELIVERY_LABEL={bound:"viewer.agent.bound",connecting:"viewer.agent.connecting",sending:"viewer.agent.sending",accepted:"viewer.agent.accepted",received:"viewer.agent.received",failed:"viewer.agent.failed",unconfirmed:"viewer.agent.unconfirmed",unknown:"viewer.agent.unknown",error:"viewer.agent.error"};
 const RECEIVER_LABEL={unconfigured:"viewer.receiver.unconfigured",waiting:"viewer.receiver.waiting",processing:"viewer.receiver.processing",idle:"viewer.receiver.idle",event:"viewer.receiver.event","restart-required":"viewer.receiver.restart",error:"viewer.receiver.error"};
+const LISTENER_DETAIL={exited:"viewer.receiver.listener.exited",stale:"viewer.receiver.listener.stale",unresponsive:"viewer.receiver.listener.unresponsive"};
+function listenerDetail(r){return r&&r.state==="idle"&&LISTENER_DETAIL[r.listener]?tMsg(LISTENER_DETAIL[r.listener]):""}
 function receiverText(r){
+  const detail=FILE||mode!=="server"?"":listenerDetail(r);
   const state=FILE?tMsg("viewer.receiver.file"):mode!=="server"?tMsg("viewer.receiver.offline")
-    :tMsg(RECEIVER_LABEL[r&&r.state]||"viewer.receiver.legacy");
+    :tMsg(RECEIVER_LABEL[r&&r.state]||"viewer.receiver.legacy")+(detail?" · "+detail:"");
   if(!r||!r.harness||!r.sessionId)return state;
   const id=String(r.sessionId),short=id.length>16?id.slice(0,8)+"…"+id.slice(-4):id;
   return tMsg("viewer.receiver.identity",{harness:r.harness,session:short,state})}
@@ -3387,6 +3390,7 @@ function handReceiverText(){const changed=(handDestination&&handDestination.bind
   return receiverText(changed?handDestination:receiver)+(changed?" · "+tMsg("viewer.receiver.changed"):"")}
 function renderReceiver(){const el=$("receiver");el.textContent=receiverText(receiver);
   el.title=receiver&&receiver.sessionId?tMsg("viewer.receiver.full",{harness:receiver.harness,session:receiver.sessionId}):el.textContent;
+  if(mode==="server"&&receiver&&receiver.state==="idle"&&receiver.adapter==="wait")el.title+="\n"+tMsg("viewer.receiver.idleHint");
   el.className=mode!=="server"||!receiver||["unconfigured","restart-required","error"].includes(receiver.state)?"warn":"";
   updateStatusBar();
   if($("hand").classList.contains("on"))$("handReceiver").textContent=handReceiverText()}
@@ -5186,7 +5190,8 @@ function overviewReceiverText(row){
   if(d.state==="unconfigured")return tMsg("viewer.overview.receiver.unconfigured");
   if(d.adapter==="codex-desktop")return tMsg("viewer.overview.receiver.event",who||{harness:"",session:""});
   if(inner==="waiting")return tMsg("viewer.overview.receiver.waiting",who||{harness:"",session:""});
-  if(inner==="idle")return tMsg("viewer.overview.receiver.idle",who||{harness:"",session:""});
+  if(inner==="idle"){const detail=listenerDetail(d.receiver);
+    return tMsg("viewer.overview.receiver.idle",who||{harness:"",session:""})+(detail?" · "+detail:"")}
   return tMsg("viewer.overview.receiver.bound");
 }
 function overviewTempStale(row){

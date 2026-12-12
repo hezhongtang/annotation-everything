@@ -52,6 +52,7 @@ import vault_reviews  # noqa: E402
 import video_review  # noqa: E402
 import video_source  # noqa: E402
 import wakeup  # noqa: E402
+import listener  # noqa: E402
 import analysis_store  # noqa: E402
 from build_viewer import (
     BuildError,
@@ -256,6 +257,7 @@ ACTION_KEY = {
 STAGE_KEY = {"draft": "cli.batch.stageName.draft", "review": "cli.batch.stageName.review"}
 # 人读命令遵循同一语言优先级；claim 的原始 JSON 与技能设置另有归属。
 LOCALIZED_CMDS = (
+    "ensure-wait",
     "show",
     "wait",
     "batches",
@@ -1338,6 +1340,11 @@ def _main_locked(argv: list[str] | None = None) -> int:
     w.add_argument("--by", default=default_agent(), help=t("cli.notes.help.wait.by"))
     w.add_argument("--stage", choices=("any", "draft", "review"), default="any", help=t("cli.notes.help.wait.stage"))
     w.add_argument("--events", choices=("analysis",), default=None, help=t("cli.notes.help.wait.events"))
+    ew = sub.add_parser("ensure-wait", help=t("cli.notes.help.command.ensureWait"))  # 监听者总是接收全部阶段
+    ew.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
+    ew.add_argument("--timeout", type=float, default=0, help=t("cli.notes.help.wait.timeout"))
+    ew.add_argument("--interval", type=float, default=1.0, help=t("cli.notes.help.wait.interval"))
+    ew.add_argument("--by", default=default_agent(), help=t("cli.notes.help.wait.by"))
     sk = sub.add_parser("skills", help=t("cli.notes.help.command.skills"))
     sk.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
     sk.add_argument(
@@ -1470,6 +1477,7 @@ def _main_locked(argv: list[str] | None = None) -> int:
     for name, parser in sub.choices.items():
         if name in (
             "wait",
+            "ensure-wait",
             "claim",
             "resolve",
             "reopen",
@@ -1528,11 +1536,18 @@ def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -
             return 2
     t = cli_text(lang)
     ledger.set_locale(lang)
+    rid = manifest.get("reviewId")
+    private_wait = root is not None and a.cmd in ("wait", "ensure-wait")
     if root is not None:
-        rid = manifest.get("reviewId")
-        if not rid or ledger.get(rid, root=root) is None:
+        if private_wait and (not isinstance(rid, str) or not ledger.RID.fullmatch(rid)):
+            raise vault.VaultError("wait-registration-failed")
+        entry = ledger.get(rid, root=root) if rid else None
+        if entry is None or (private_wait and entry["dir"] != str(d)):
             vault_reviews.require_materials(d, manifest)
-    warn = ledger.try_register(manifest.get("reviewId"), d, root=root)
+    warn = ledger.try_register(rid, d, root=root)
+    # 上锁只会停止台账中的审阅。未登记的副本不能留下无法按台账找到的等待进程。
+    if private_wait and (warn or (ledger.get(rid, root=root) or {}).get("dir") != str(d)):
+        raise vault.VaultError("wait-registration-failed")
     if warn:
         print(t("cli.notes.warning", reason=warn), file=sys.stderr)
 
@@ -1730,6 +1745,27 @@ def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -
         else:
             sys.stdout.write(body)
         return 0
+    if a.cmd == "ensure-wait":
+        with listener.ensure(d, a.harness, a.session) as result:
+            if result["state"] == "restoring":  # this process holds the listener lock and becomes the listener
+                print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
+                return wait(
+                    d,
+                    a.timeout,
+                    a.interval,
+                    claim=True,
+                    by=a.by,
+                    stage="any",
+                    lang=lang,
+                    harness=a.harness,  # the caller's own identity; wait re-checks it against the binding
+                    session=a.session,
+                    manifest=manifest,
+                    events="analysis",
+                    listener_binding_id=result["bindingId"],
+                    admitted=access.close if root is not None else None,
+                )
+        print(json.dumps(result, ensure_ascii=False))
+        return listener.EXIT_CODES.get(result["state"], 6)
     if a.cmd == "wait":
         return wait(
             d,
@@ -2800,13 +2836,17 @@ def wait(
     session: str | None = None,
     manifest: dict[str, Any] | None = None,
     events: str | None = None,
+    listener_binding_id: str | None = None,
     admitted: Callable[[], None] | None = None,
 ) -> int:
     """阻塞等待「交给 Agent」提交。已经在等待中的提交（之前没人接收）会立即返回。
 
     manifest：调用方已读好的 review.json（接收方绑定的校验用它，不重复打开同一份文件）。
     events="analysis"：同时接收分析轮次（显式声明；默认只等批次，旧进程领不到轮次），
-    改稿批次与分析轮次合在一起按交出先后领取，一次只处理一项。"""
+    改稿批次与分析轮次合在一起按交出先后领取，一次只处理一项。
+    listener_binding_id：调用方（ensure-wait）持锁的绑定标识，首次领取前也须核对；否则接收全部提交（events="analysis"、
+    stage="any"）的带绑定认领等待自己尝试持有，拿不到（已有别的监听者）、锁文件打不开或一直被占用时照常等待。
+    只等批次或只等某一阶段的等待不持锁，不算监听者（见 listener.py）。"""
     t = cli_text(lang)
     sep = t("cli.hand.itemSep")
     include_analysis = events == "analysis"
@@ -2820,7 +2860,14 @@ def wait(
             if binding and binding["adapter"] == "codex-desktop":
                 print(t("cli.hand.eventWaitRefused"), file=sys.stderr)
                 return 2
-            wakeup.assert_claim_owner(d, harness, session, binding=binding, manifest=manifest)
+            wakeup.assert_claim_owner(
+                d,
+                harness,
+                session,
+                expected_binding=listener_binding_id or (binding or {}).get("bindingId"),
+                binding=binding,
+                manifest=manifest,
+            )
         except (OSError, ValueError, KeyError) as error:
             print(t("cli.hand.agentBindingError", reason=str(error)), file=sys.stderr)
             return 2
@@ -2833,6 +2880,8 @@ def wait(
     wait_info = {"version": 1, "pid": os.getpid(), "stage": stage, "since": store.now_iso()}
     if claim and binding:
         wait_info.update(bindingId=binding["bindingId"], **wakeup.binding_identity(binding))
+        if include_analysis:  # 监听存活只认接收全部提交的等待：带上它接收什么
+            wait_info["events"] = events
     mark_window = max(5, interval * 3)  # 等待标记的有效期；服务端据此判断「有代理在等」
     mark_expires = time.time() + mark_window
     # 有效期只对带绑定的标记有意义（只有它会按有效期重写）；没有绑定的标记格式不变
@@ -2867,7 +2916,11 @@ def wait(
     force_read = WAIT_FORCE_READ_SECONDS
     last_sig: tuple[tuple[int, int, int, int] | None, ...] | None = None  # None = 还没读过，首轮必读
     next_force = time.monotonic() + force_read
+    listener_lock = contextlib.ExitStack()  # 存活证据：进程退出（含被强杀）时由系统释放，见 listener.py
     try:
+        if claim and binding and include_analysis and stage == "any" and listener_binding_id is None:
+            with contextlib.suppress(OSError):  # 锁文件打不开或一直被占用时这个等待照常工作，新鲜标记仍算存活
+                listener_lock.enter_context(listener.reserve(d, binding))
         while True:
             watch = poll_paths + (sorted((d / "analysis").glob("*/events.jsonl")) if include_analysis else [])
             sig = tuple(_poll_signature(p) for p in watch)
@@ -2946,7 +2999,9 @@ def wait(
     except KeyboardInterrupt:
         return 130
     finally:
+        # 先删标记再放锁：这段空档里持锁者没有标记，ensure-wait 会等它放锁后接替，不会当成存活
         _drop_wait_mark(mark)
+        listener_lock.close()
         for sig, h in old_handlers.items():
             with contextlib.suppress(ValueError, OSError):
                 signal.signal(sig, h)
