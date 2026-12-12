@@ -118,6 +118,41 @@ class VaultReviewTests(_VaultCLITestCase):
                     if path.is_file():
                         self.assertNotIn(marker.encode(), path.read_bytes())
 
+    def test_private_review_checks_sections_on_build_and_rebuild(self):
+        self.create_vault(self.PASSWORD)
+        self.unlock()
+        source = self.make_report()
+        directory = self.mount / "synthetic-section-review"
+        section = "Synthetic private section"
+        source.write_text(
+            source.read_text(encoding="utf-8").replace(
+                "<section",
+                f'<a data-range-start="first-page" data-range-end="first-page">'
+                f'<span class="toc-label">{section}</span></a><section',
+            ),
+            encoding="utf-8",
+        )
+        result = self.build(source, directory, "--expect-section", section)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest_file = directory / "review.json"
+        before = manifest_file.read_bytes()
+        manifest = json.loads(before)
+        self.assertEqual(manifest["build"]["sectionCheck"], {"names": [section]})
+        self.assertEqual(manifest["pages"][0]["section"], section)
+        inside = (directory / manifest["sources"]["report"]).resolve()
+        self.assertTrue(inside.is_relative_to(self.mount / "materials"))
+        original = inside.read_text(encoding="utf-8")
+        inside.write_text(original.replace(section, "Changed section"), encoding="utf-8")
+        rejected = self.cli("build_viewer.py", "--rebuild", directory)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(section, rejected.stderr)
+        self.assertEqual(manifest_file.read_bytes(), before)
+        inside.write_text(original, encoding="utf-8")
+        rebuilt = self.cli("build_viewer.py", "--rebuild", directory)
+        self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+        self.assertEqual(json.loads(manifest_file.read_bytes())["sections"], manifest["sections"])
+        self.assert_no_external_trace(section, manifest["reviewId"])
+
     def test_new_review_copies_material_and_registers_only_inside_the_vault(self):
         self.create_vault(self.PASSWORD)
         self.unlock()

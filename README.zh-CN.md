@@ -36,6 +36,7 @@ README 随 `main` 分支更新；自动更新只安装正式版本标签。升�
 ### 批注：指出哪里改，报告与讲稿一起改
 
 - **对着材料写意见**：报告与讲稿按页对照；选中文字即可引用、删除或改写，也能在报告上放点、框选区域。对应句子可提示两侧一起改。
+- **交付前核对板块导航**。多事项审阅可以要求必须有板块，还可核对数量和名称。分组不符合要求时停止构建，保留上次的审阅页面。
 - **Word 文档直接审阅**：`.docx` 不用先转 HTML，按 Word 保存的原分页和页面方向生成对照页；分页可信度与只能近似显示的结构在页面和命令行都标明；批注记录所在段落和文字位置，Word 重排后重建对照页，批注仍跟着原段落。支持的纯文字删除／替换可按批次或批注回写 `.docx`，先校验和备份，再原子替换；只读结构会说明限制。
 - **桌面 Word 原页审阅**。在支持 WordApi 1.6 的 macOS Word 中连接新建或已有的 DOCX 审阅，Mac 16.115.2 已实测开发侧载，Windows 入口待真机验收。在原页选中文字交给 Agent，可填写附言。窗格只附上勾选的 Word 批注。发表和回复批注在 Word 的「审阅 → 批注」中操作。窗格按批次显示 Agent 说明与建议。勾选建议并预检全部所选项，再在原页写为修订。重连后逐项核对 Word 原生修订。建议若与原有 Word 批注交叠，侧栏保留建议，Mac 实测原 Word 批注和回复都在。[从 skill 打开与重连](skill/annotation-everything/references/word-native.zh-CN.md) · [原型实测步骤](docs/word-taskpane-prototype.md) · [收件人验收矩阵](docs/word-recipient-acceptance.md)
 - **PPT 演示文稿直接审阅**：`.pptx` 也不用先转图，一张幻灯片生成一页对照页，保留原始尺寸、方向与顺序；幻灯片由本机 LibreOffice 与 Poppler 渲染成图（缺工具、转换失败给出明确诊断，不会拿文字预览冒充视觉审阅）；演讲者备注进讲稿侧。在幻灯片下方的「元素文本」区拖选普通文本，批注保留元素身份、段落和字符偏移；画布上的元素点选、标点和框选保持可用。元素文本区按内容排版，幻灯片的视觉核对以渲染图为准。批注带幻灯片定位——幻灯片身份、元素目标、逻辑段落与码点偏移、归一化区域坐标——重建和页面重排后仍指向原来的幻灯片与元素。图表、SmartArt、图片、组合内部、媒体等只读结构可以选中批注，但明确标为只读元素。支持的文本与备注修改以及白名单内的几何、样式修改经整组预检回写，先存 0600 快照再原子替换；转换前后的字体证据与逐页视觉核验始终显式记录，不以结构成功代替视觉通过。[查看文本选择示例](docs/assets/pptx-text.zh.png)。
@@ -158,6 +159,7 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 | `update.py auto` / `check` / `now` | 在 macOS/Linux 技能副本中检查正式版本并自动更新 / 只检查 / 立即检查并安装（Windows 首期跳过自动原地更新并引导改用 `ae.py upgrade`）；`auto` 由技能入口触发，最多每天一次 |
 | `verify.py plan` / `run` / `report` | 仓库根目录的统一验证入口：`plan` 解释将执行哪些组与命令，不启动测试（`plan --phase development` 还给出当前改动选测建议与回退原因）；`run` 执行并把结构化记录和原始日志写进 `.verify/`（已忽略），默认影子模式记录选测建议与完整检查的对照，并把当前仍有效的通过证据跨阶段引用给后续阶段（`--no-reuse` 强制全部重跑）；`report` 只读记录并展示证据链。组有 `unit`（完整单元）、`unit-related`（显式指定的相关单元，自动附带 `tests/test_i18n_catalog_contract.py` 的全局词典一致性契约）、`browser`（完整浏览器）、`serve-check`（服务安全自检）、`lint`（锁定 `ruff==0.17.5` 的全仓只读静态与格式检查；复现命令 `python3 verify.py _lint-runner` 依次执行 `ruff check .` 和 `ruff format --check .`，任一项失败返回 `1`）、`all`（按 `unit` → `serve-check` → `browser` 顺序执行）。字段契约见 [docs/verify/record-contract.md](docs/verify/record-contract.md)，选测策略见 [docs/verify/selection-strategy.md](docs/verify/selection-strategy.md) |
 | `build_viewer.py --report … [--script …] --out 审阅目录` | 从 HTML、DOCX、PPTX、本地 MP4 或单引擎视频工程生成对照页，文档可附讲稿。`--rebuild 审阅目录` 按上次记录的参数重新生成；`--locale auto`、`zh-CN` 或 `en` 设定界面语言，省略时新审阅保持中文，重建沿用已保存的选择 |
+| `build_viewer.py … --require-sections` | 新建和重建时核对推断或指定的板块。用 `--expect-section-count N` 指定数量，或重复使用 `--expect-section 名称` 按导航顺序列出全部名称。`--no-sections` 清除已存检查。 |
 | `video_engines.py inspect PROJECT` / `build_viewer.py --report PROJECT --video-composition ENTRY --out REVIEW` | 列出可用合成，从选定入口开始审阅。`--reuse-movie PATH` 确认已有成片，`--no-reuse` 要求重新渲染 |
 | `notes.py video-receipt REVIEW --seq N --review-id ID --receipt-id KEY --receipt FILE --movie CUT.mp4` | 登记新成片，按原批注交回处理结果。未收到回执响应时，用原标识重试。补交修好的成片时换用新标识。渲染失败时用 `--render-error REASON` 记录原因 |
 | `docx_edit.py apply 审阅目录 --batch N` / `replace 审阅目录 --paragraph N --from 原文 --to 新文` | 回写 DOCX 快捷修改／自由批注的单条替换；`--id ID` 可重复选择批注，`--dry-run` 预演，`--output 新路径` 另存；默认备份后原地写入，不自动处理批注状态 |
@@ -588,6 +590,7 @@ fixtures/external-report-skill/    合成外部生成技能，测试外部产物
 fixtures/external-report-skill-lite/ 合成外部生成技能的精简变体，验证缺依据时如实列为缺口
 tests/                             单元测试和浏览器端到端测试
 tests/test_report_alignment.py     初稿九维度对齐、信息密度与篇幅、视觉与任务导向导航契约
+tests/test_section_requirements.py 新建与重建时的板块检查、页面导航和兼容性
 tests/test_docx_review.py          DOCX 渲染、分页、不可信输入与集成回归
 tests/test_docx_anchor.py          DOCX 批注段落定位、重建重映射、show 与导出
 tests/test_docx_edit.py            DOCX 回写、字节保留、写前闸门、失败恢复与命令行

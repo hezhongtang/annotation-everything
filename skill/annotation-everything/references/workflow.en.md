@@ -91,7 +91,11 @@ python3 "$S/build_viewer.py" --rebuild "$R"
 
 Name the directory after the material, such as `q3-review/`. The report uses one `<section class="page" data-page="N" data-key="stable-key">` per page. Speaker notes use `### Page N｜Title` and `**Duration**`, `**Talking points**`, `**Transition**`, `**Likely questions**`. Chinese headers and mixed-language notes also work. See the [format reference](formats.en.md) before adapting unfamiliar material.
 
-`--script` is optional. Page mismatches stop generation; use `--lenient` only after confirming missing note pages are intentional. Malformed headers and duplicate page numbers remain errors. Read warnings about fields, duration, unstable keys, and skipped resources before delivery. Local assets are embedded only within the allowed asset root. Use `--sections "Opening:1-4,Main line:5-6"` if inferred navigation is wrong; `--title` overrides the title.
+`--script` is optional. Page mismatches stop generation. Use `--lenient` only after confirming missing note pages are intentional. Malformed headers and duplicate page numbers remain errors. Read warnings about fields, duration, unstable keys, and skipped resources before delivery. Local assets are embedded only within the allowed asset root. Use `--sections "Opening:1-4,Main line:5-6"` if inferred navigation is wrong. `--title` overrides the title.
+
+For a multi-topic review that needs navigation, add `--require-sections` on a build or rebuild to require at least one valid section. Optionally specify `--expect-section-count 2` or list every name in navigation order with `--expect-section Opening --expect-section "Main line"`. Either option enables checking, and they can be combined. You choose the grouping. The builder checks your requirements without inferring categories from topics or page count. On failure, correct the navigation links or provide `--sections` before delivery.
+
+A successful build saves the checks in `review.json` under `build.sectionCheck` for subsequent rebuilds. Without requirements, zero sections are valid. `--no-sections` hides navigation and clears saved checks. It cannot be combined with a request to require sections.
 
 For PPTX inputs, run `check_pptx_fonts.py input.pptx --locale en` before conversion and add `--pdf converted.pdf` afterwards. Exit codes are 0 for no detected difference, 1 for discrepancies or unknowns, and 2 for input or tool errors. Verify wrapping, spacing, and overlap on every converted page; matching font names do not prove correct glyph rendering.
 
