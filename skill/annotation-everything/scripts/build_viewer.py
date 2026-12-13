@@ -440,6 +440,40 @@ def parse_sections_arg(arg: str, *, locale: str | None = None) -> list[list]:
     return out
 
 
+def check_sections(sections: list[list], page_numbers: set[int], check: dict, locale: str | None) -> None:
+    """核对交付方声明的板块导航。页面和清单都使用同一份 sections。"""
+    if not isinstance(check, dict):
+        raise BuildError(diag(locale, "build.sections.invalid"))
+    names = check.get("names", [])
+    count = check.get("count")
+    if (
+        not isinstance(names, list)
+        or any(not isinstance(name, str) or not name.strip() for name in names)
+        or (count is not None and (type(count) is not int or count < 1))
+    ):
+        raise BuildError(diag(locale, "build.sections.invalid"))
+    errors = []
+    if not sections:
+        errors.append(diag(locale, "build.sections.missing"))
+    if count is not None and count != len(sections):
+        errors.append(diag(locale, "build.sections.count", expected=count, actual=len(sections)))
+    for index, (name, start, end) in enumerate(sections, 1):
+        if not name.strip() or start > end or start not in page_numbers or end not in page_numbers:
+            errors.append(diag(locale, "build.sections.range", index=index, name=name, start=start, end=end))
+    if names:
+        for i in range(max(len(names), len(sections))):
+            if i >= len(sections):
+                errors.append(diag(locale, "build.sections.absent", index=i + 1, expected=names[i]))
+            elif i >= len(names):
+                errors.append(diag(locale, "build.sections.extra", index=i + 1, actual=sections[i][0]))
+            elif names[i] != sections[i][0]:
+                errors.append(
+                    diag(locale, "build.sections.name", index=i + 1, expected=names[i], actual=sections[i][0])
+                )
+    if errors:
+        raise BuildError("\n".join(errors))
+
+
 # ---------- 资源内联 ----------
 ASSET_TYPES = ("image/", "font/", "audio/", "video/")
 
@@ -1011,6 +1045,7 @@ def build(
     reuse_movie: Path | None = None,
     no_reuse: bool = False,
     render_timeout: float | None = None,
+    section_check: dict | None = None,
 ) -> dict:
     try:
         with vault_reviews.operation(out) as root:
@@ -1032,6 +1067,7 @@ def build(
                 no_reuse,
                 render_timeout,
                 root,
+                section_check,
             )
     except vault.VaultError as exc:
         raise BuildError(f"{exc.code}: {diag(locale, f'vault.err.{exc.code}')}") from None
@@ -1055,6 +1091,7 @@ def _build(
     no_reuse,
     render_timeout,
     root,
+    section_check,
 ) -> dict:
     for item in (report, script, out, asset_root, reuse_movie, *(skills_from or ())):
         _reject_unc_path(item)
@@ -1073,7 +1110,14 @@ def _build(
         )
     except i18n.LocaleError as exc:
         raise SystemExit(f"错误：{exc}") from exc
-    aliases = (preview.get("build") or {}).get("assetAliases")
+    # 命令行预读语言时卷可能尚未挂载。只在进入审阅操作锁后继承实际清单里的检查条件。
+    stored_build = preview.get("build") or {}
+    stored_check = stored_build.get("sectionCheck")
+    if not no_sections and stored_check is not None:
+        if not isinstance(stored_check, dict) or (section_check is not None and not isinstance(section_check, dict)):
+            raise BuildError(diag(locale_choice, "build.sections.invalid"))
+        section_check = {**stored_check, **(section_check or {})}
+    aliases = stored_build.get("assetAliases")
     aliases = {key: val for key, val in aliases.items() if isinstance(val, str)} if isinstance(aliases, dict) else {}
     copied_material = False
     has_engine_opts = video_composition is not None or reuse_movie is not None or no_reuse or render_timeout is not None
@@ -1314,6 +1358,8 @@ def _build(
         sections = []
     else:
         sections = infer_sections(doc, sects)
+    if not no_sections and section_check is not None:
+        check_sections(sections, {p["n"] for p in pages}, section_check, locale_choice)
     final_title = title or rtitle or h1 or (video_default_title if video_meta is not None else report.stem)
     if not intro:
         # 讲稿没有前言时用系统默认简介：句子走词典，页面切语言时由 applyLocale 重写
@@ -1459,6 +1505,7 @@ def _build(
             "name": (name or "").strip() or None,
             "sections": sections_arg,
             "noSections": no_sections,
+            **({"sectionCheck": section_check} if not no_sections and section_check is not None else {}),
             "lenient": lenient,
             "assetRoot": str(asset_root.resolve()) if asset_root else None,
             "skillsFrom": [str(x.expanduser().absolute()) for x in skills_from] if skills_from is not None else None,
@@ -1742,6 +1789,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--name", help=t("build.cli.name"))
     ap.add_argument("--sections", help=t("build.cli.sections"))
     ap.add_argument("--no-sections", action="store_true", help=t("build.cli.noSections"))
+    ap.add_argument("--require-sections", action="store_true", help=t("build.cli.requireSections"))
+    ap.add_argument("--expect-section", action="append", metavar="NAME", help=t("build.cli.expectSection"))
+    ap.add_argument("--expect-section-count", type=int, metavar="N", help=t("build.cli.expectSectionCount"))
     ap.add_argument("--lenient", action="store_true", help=t("build.cli.lenient"))
     ap.add_argument("--asset-root", type=Path, help=t("build.cli.assetRoot"))
     ap.add_argument(
@@ -1763,6 +1813,16 @@ def main(argv: list[str] | None = None) -> int:
         "--render-timeout", type=float, metavar=t("build.cli.renderTimeout"), help=t("build.cli.renderTimeout")
     )
     a = ap.parse_args(argv)
+    requested_check = a.require_sections or a.expect_section is not None or a.expect_section_count is not None
+    if a.no_sections and requested_check:
+        ap.error(t("build.sections.conflict"))
+    section_check = None
+    if requested_check:
+        section_check = {}
+        if a.expect_section is not None:
+            section_check["names"] = [name.strip() for name in a.expect_section]
+        if a.expect_section_count is not None:
+            section_check["count"] = a.expect_section_count
     if a.rebuild:
         try:
             with vault_reviews.operation(a.rebuild):
@@ -1776,7 +1836,7 @@ def main(argv: list[str] | None = None) -> int:
         a.title = a.title or opt.get("title")
         a.name = a.name or opt.get("name")
         a.sections = a.sections or opt.get("sections")
-        a.no_sections = a.no_sections or bool(opt.get("noSections"))
+        a.no_sections = a.no_sections or (bool(opt.get("noSections")) and not requested_check)
         a.lenient = a.lenient or bool(opt.get("lenient"))
         a.asset_root = a.asset_root or (Path(opt["assetRoot"]) if opt.get("assetRoot") else None)
         explicit_sources = a.skills_from is not None
@@ -1805,6 +1865,7 @@ def main(argv: list[str] | None = None) -> int:
         reuse_movie=a.reuse_movie,
         no_reuse=a.no_reuse,
         render_timeout=a.render_timeout,
+        section_check=section_check,
     )
     for w in r["warnings"]:
         print(t("cli.notes.warning", reason=w), file=sys.stderr)
