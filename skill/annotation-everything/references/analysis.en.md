@@ -6,7 +6,7 @@ Here, `$S` is this skill's `scripts` directory and `$R` is the current review di
 
 ## Receive and read
 
-When the host supplies completion notifications and keeps background waiters alive across turns, use `notes.py wait "$R" --events analysis --locale en`; otherwise choose bounded waiting, `claim` polling, or `--on-handoff` per [Agent mechanisms](agent-mechanisms.en.md) and tell the reviewer when to keep the session running or return to chat. Without the explicit option, a waiter receives revision batches only. Both queues follow submission order, with one item in progress at a time. An exact claim returns 3 when an earlier item is at the head; finish that item first instead of bypassing it.
+When the host supplies completion notifications and keeps background waiters alive across turns, use `notes.py ensure-wait "$R" --harness "<HARNESS>" --session CURRENT_SESSION_ID --locale en` (it waits with `--events analysis` and returns at once when a live waiter exists); otherwise choose bounded waiting, `claim` polling, or `--on-handoff` per [Agent mechanisms](agent-mechanisms.en.md) and tell the reviewer when to keep the session running or return to chat. Without the explicit option, a waiter receives revision batches only. Both queues follow submission order, with one item in progress at a time. An exact claim returns 3 when an earlier item is at the head; finish that item first instead of bypassing it.
 
 On a desktop event, run the supplied `wakeup.py ack ...` command first, then its matching claim command. Analysis uses a review-wide round number; revision uses a batch sequence. Keep them distinct:
 

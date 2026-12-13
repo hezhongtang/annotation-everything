@@ -77,7 +77,7 @@ An agent can propose that an option or an entire line is a dead end. Reviewer co
 
 
 
-Waiters receive revision batches by default; opt in with `--events analysis` to receive analysis rounds. Agents read context with `notes.py analysis --round N --json` and use `analysis-writeback` with the accepted baseline revision. An unsupported service hides analysis and explains how to upgrade. Opening the HTML directly in file mode does not provide analysis.
+For a wait binding, the agent runs `notes.py ensure-wait` after each start or resume to receive both revision batches and analysis rounds. When using `notes.py wait` directly, include `--events analysis` to receive analysis rounds. Agents read context with `notes.py analysis --round N --json` and use `analysis-writeback` with the accepted baseline revision. An unsupported service hides analysis and explains how to upgrade. Opening the HTML directly in file mode does not provide analysis.
 
 Neither JSON nor Markdown exports include analysis questions, events, or trees; JSON is not a complete review backup. Older importers and pages treat an unknown held status as open, while old services still submit only `open` annotations. After upgrading, restart the service, rebuild the page, and refresh it. See the [format reference](skill/annotation-everything/references/formats.en.md#analysis-data).
 
@@ -179,6 +179,7 @@ See the [English format reference](skill/annotation-everything/references/format
 | `serve.py check` | Run the server's security self-check |
 | `wakeup.py bind` / `status` / `check` / `ack` / `unbind` | Bind the receiving harness and session and inspect identity and state; Codex desktop uses events, other harnesses can use `--adapter wait`; transfer with `bind --replace` after active batches finish |
 | `notes.py wait` / `claim` | Wait for or claim work. Opt in with `--events analysis`; default receivers never claim analysis or skip an earlier round. `--round N` requires that opt-in; `--seq N` targets a batch. Every filter respects the shared queue head |
+| `notes.py ensure-wait REVIEW_DIR --harness H --session S` | Run in the bound session after every start or continue of the service. Returns at once (exit 10) when its waiter is alive; when it is missing, stale or exited, becomes the claiming `wait`. It never takes over a stopped review, a mismatched binding or an in-progress batch |
 | `notes.py analysis REVIEW_DIR --round N --json` / `analysis-writeback REVIEW_DIR --round N --base-rev R --proposals FILE` | Read round context / write back a JSON proposal list or an object with proposals, assumptions, facts, annotation updates and dead ends; `-` reads stdin. Writeback must match the accepted baseline revision |
 | `notes.py suggest-analysis REVIEW_DIR NOTE_ID --reason REASON` | Suggest analysis of an open annotation; the reviewer decides whether to start it |
 | `notes.py analysis-check REVIEW_DIR --json` | Read current-line conclusions and review items without changing state; works without an open round |
@@ -557,6 +558,7 @@ skill/annotation-everything/       the skill itself, copied as a whole on instal
 │   ├── review_save.py             save receipts from the target review's browser
 │   ├── review_stop.py             persistent review stop state and coordinated component shutdown
 │   ├── wakeup.py                  Receiving session binding; Codex events, receipts, cancellation and deduplication
+│   ├── listener.py                Bound session listener status and waiter coordination
 │   ├── notes.py                   annotation command line: wait / show / resolve / done / review and more
 │   ├── notes_store.py             annotation storage: atomic writes, file locks, change log
 │   ├── analysis_store.py          append-only analysis events, round state and annotation links

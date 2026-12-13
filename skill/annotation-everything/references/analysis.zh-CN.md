@@ -6,7 +6,7 @@
 
 ## 接收与读取
 
-等待机制支持通知且后台进程在回合间存活时，使用 `notes.py wait "$R" --events analysis --locale zh-CN`；不支持后台通知时按[各 Agent 的对应机制](agent-mechanisms.zh-CN.md)改用限时等待、`claim` 轮询或 `--on-handoff`，并提示审阅人保持会话或回聊天继续。没有显式参数的等待进程只接收改稿批次，不会领取分析轮次。两个队列统一按交出先后领取，一次处理一项；精确领取遇到更早的队首时返回 3，先完成更早的项，不能绕过它。
+等待机制支持通知且后台进程在回合间存活时，使用 `notes.py ensure-wait "$R" --harness "<HARNESS>" --session CURRENT_SESSION_ID --locale zh-CN`（它带 `--events analysis` 等待，已有存活的等待进程时立即返回）；不支持后台通知时按[各 Agent 的对应机制](agent-mechanisms.zh-CN.md)改用限时等待、`claim` 轮询或 `--on-handoff`，并提示审阅人保持会话或回聊天继续。没有显式参数的等待进程只接收改稿批次，不会领取分析轮次。两个队列统一按交出先后领取，一次处理一项；精确领取遇到更早的队首时返回 3，先完成更早的项，不能绕过它。
 
 桌面事件到达时，先运行提示中给出的 `wakeup.py ack ...`，然后运行对应领取命令。分析用审阅内唯一的轮次号，批次用批次序号，两者不能混用：
 

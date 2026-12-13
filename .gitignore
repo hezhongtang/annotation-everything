@@ -50,6 +50,7 @@ handoff.json
 skills.json
 .skill-sources.json
 .annotation-wait.*.json
+.annotation-listener.*.lock
 .annotation-server.json
 .annotation-serving.lock
 .annotation-stop.json

@@ -4177,12 +4177,12 @@ class OverviewHandoffTests(unittest.TestCase):
             ),
             ("Claude Code", "session-159", "idle"),
         )
-        self.assertEqual(body["waitCommand"], f"notes.py wait {self.rid[:8]}")
+        self.assertEqual(body["waitCommand"], f"notes.py ensure-wait {self.rid[:8]}")
         self.assertEqual((self.review / wakeup.BINDING_FILE).read_bytes(), binding_before, "启动只读绑定")
         self.assertEqual(list(self.review.glob(ledger.WAIT_PREFIX + "*.json")), [], "启动不代挂等待进程")
         row = self.overview_row()
         self.assertEqual((row["agentDelivery"]["adapter"], row["agentDelivery"]["receiver"]["state"]), ("wait", "idle"))
-        self.assertEqual(row["waitCommand"], f"notes.py wait {self.rid[:8]}")
+        self.assertEqual(row["waitCommand"], f"notes.py ensure-wait {self.rid[:8]}")
         self.assertFalse(row["hook"])
 
     def test_start_without_receiver_notes_how_to_receive(self):

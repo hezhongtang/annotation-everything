@@ -16,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skill/annotation-everything/scripts"))
 
+import listener
 import notes as notes_cli
 import notes_store
 import word_context
@@ -284,7 +285,9 @@ class WordContextTests(unittest.TestCase):
 
     def test_changed_receiver_cannot_collect_previously_selected_material(self):
         seq = word_context.submit(self.review, self.receiver, self.fp, [self.para], "word-rebind", lambda: None)
+        self.assertEqual(listener.public_status(self.review)["batch"], "pending")
         wakeup.bind_wait(self.review, "Codex", "synthetic-other", replace=True)
+        self.assertEqual(listener.public_status(self.review)["batch"], "none")
         self.assertIsNone(notes_store.handoff_claim(self.review, seq=seq))
         word_context.recall(self.review, seq, lambda: None)
         self.assertEqual(notes_store.handoff_load(self.review)["items"][0]["status"], "void")
