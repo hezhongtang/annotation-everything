@@ -330,7 +330,43 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(self.state(), "stale")
         proc = self.start_listener()
         self.assertEqual(listener.listener_state(self.review, self.binding), ("alive", [proc.pid]))
-        self.assertFalse(reused.exists())  # dropped at takeover, so it cannot mislead a later one
+        self.assertTrue(reused.exists())  # stop must still account for a possible paused waiter
+
+    @unittest.skipUnless(_POSIX, "SIGSTOP is POSIX-only")
+    def test_takeover_preserves_a_suspended_waiter_for_stop(self):
+        holder = self.start_listener()
+        other = self.spawn(self.wait_argv("--events", "analysis", "--interval", "0.2"))
+        first = self.wait_for_mark(other)
+        # The first heartbeat proves the second waiter left the dispatch lock and reached its polling loop.
+        deadline = time.monotonic() + 12
+        while self.wait_for_mark(other)["expiresAt"] == first["expiresAt"]:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        os.kill(other.pid, signal.SIGSTOP)
+        with_kill(holder.pid)
+        holder.communicate(timeout=10)
+        self.fake_mark(other.pid, expiresAt=time.time() - 1)
+        code, _ = self.cli_args("--timeout", "0.3", "--interval", "0.1")
+        self.assertEqual(code, 3)
+        self.assertEqual(review_stop._live_waiters(self.review), [other.pid])
+        self.assertTrue(serve.read_wait(self.review))  # vault must still see the suspended process
+
+    def test_legacy_wait_scope_does_not_start_a_second_listener(self):
+        pid = self.bystander()
+        mark = self.fake_mark(pid, expiresAt=time.time() + 60)
+        old = json.loads(mark.read_text())
+        del old["events"]
+        mark.write_text(json.dumps(old))
+        code, out = self.cli_args("--timeout", "1")
+        self.assertEqual(code, 8, out)
+        result = json.loads(out)
+        self.assertEqual((result["state"], result["pids"]), ("legacy-waiter", [pid]))
+        self.assertIn(str(pid), self.server_notice())
+        self.assertEqual(self.live_pids(), [pid])
+        self.start_listener(self.wait_argv("--events", "analysis"))
+        code, out = self.cli()
+        self.assertEqual((code, out["legacy"]), (10, [pid]))
+        self.assertIn(str(pid), self.server_notice())
 
     # ---------- lock probes and the holder ----------
     def test_a_status_probe_is_not_taken_for_a_listener(self):
@@ -430,7 +466,7 @@ class ListenerTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 waiter = self.spawn(self.wait_argv(*extra))
                 mark = self.wait_for_mark(waiter)
-                self.assertEqual(mark.get("events"), "analysis" if extra else None)
+                self.assertEqual(mark.get("events"), "analysis" if extra else "batches")
                 self.assertEqual(wakeup.receiver_status(self.review)["state"], "waiting")  # it does receive batches
                 self.assertEqual(listener.inspect(self.review, HARNESS, SESSION)["state"], "missing")
                 with patch.object(serve, "T", side_effect=lambda key, **kw: f"{key} {kw.get('pids')}"):
@@ -466,6 +502,24 @@ class ListenerTests(unittest.TestCase):
             serve.list_reviews(self.review.parent, False)
         hint = next(line for line in out.getvalue().splitlines() if "notes.py" in line)
         self.assertTrue(hint.endswith(self.printed_command()), hint)  # the same command as the start report
+
+    def test_list_does_not_prescribe_claiming_wait_for_desktop_events(self):
+        ledger.register(self.binding["reviewId"], self.review)
+        store.handoff_submit(self.review, "synthetic event")
+        desktop = {**self.binding, "adapter": "codex-desktop", "threadId": "synthetic-thread"}
+        with patch.object(wakeup, "load_binding", return_value=desktop), redirect_stdout(io.StringIO()) as out:
+            serve.list_reviews(self.review.parent, False)
+        self.assertNotIn("notes.py", out.getvalue())
+        self.assertIn(serve.T("serve.listener.eventPending"), out.getvalue())
+
+    def test_invalid_binding_does_not_suggest_an_adapter(self):
+        ledger.register(self.binding["reviewId"], self.review)
+        store.handoff_submit(self.review, "synthetic pending")
+        (self.review / wakeup.BINDING_FILE).write_text("{}")
+        with redirect_stdout(io.StringIO()) as out:
+            serve.list_reviews(self.review.parent, False)
+        self.assertIn(serve.T("serve.listener.receiverError"), out.getvalue())
+        self.assertNotIn("notes.py", out.getvalue())
 
     # ---------- work reaches the bound session ----------
     def test_backlog_is_received_by_the_foreground_listener(self):
@@ -559,16 +613,55 @@ class ListenerTests(unittest.TestCase):
         self.assertTrue(notice.startswith(fsutil.python_cli() + " "), notice)
         self.assertNotIn("Synthetic Python", notice)
 
-    def test_server_notice_is_silent_when_listener_alive(self):
+    def test_running_service_resumes_with_listener_status_and_command(self):
+        (self.review / "index.html").write_text("<title>synthetic</title>")
         self.start_listener()
-        self.assertEqual(self.server_notice(), "")
+        url = "http://127.0.0.1:43901/"
+        health = {"features": ["receiver-binding"], "receiver": {"bindingId": self.binding["bindingId"]}}
+        with (
+            patch.object(serve, "plan_port", return_value=(43901, 43901, {})),
+            patch.object(serve, "bind", return_value=(None, url, [])),
+            patch.object(serve, "probe", return_value=health),
+            patch.object(serve, "resume_running_review", return_value=True) as resume,
+            redirect_stderr(io.StringIO()) as err,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(serve.serve(self.review, None, False, False), 0)
+        resume.assert_called_once()
+        self.assertIn(self.printed_command(), err.getvalue())
+        self.assertEqual(len(self.live_pids()), 1)
+
+    def test_pending_work_with_unresponsive_listener_is_reported(self):
+        self.fake_mark(os.getpid(), expiresAt=time.time() - 1)
+        store.handoff_submit(self.review, "synthetic backlog")
+        with (
+            listener.hold(self.review, self.binding["bindingId"]),
+            patch.object(serve, "T", side_effect=lambda k, **kw: k),
+        ):
+            self.assertEqual(self.server_notice().split(), ["serve.listener.unresponsive", "serve.listener.backlog"])
+
+    def test_list_and_status_exclude_stale_unbound_and_foreign_waiters(self):
+        rid = self.binding["reviewId"]
+        ledger.register(rid, self.review)
+        store.handoff_submit(self.review, "synthetic unattended")
+        for fields in ({"expiresAt": 0}, {"bindingId": None}, {"sessionId": "another-session"}):
+            with self.subTest(fields=fields):
+                self.fake_mark(os.getpid(), **{"expiresAt": time.time() + 30, **fields})
+                row = serve.review_row(rid, {"dir": str(self.review)})
+                self.assertTrue(row["unattended"])
+                self.assertFalse(row["waiting"])
+                with patch.object(serve, "probe", return_value=None), redirect_stdout(io.StringIO()) as status:
+                    serve.status(self.review)
+                self.assertEqual(json.loads(status.getvalue())["agent_waiting"], [])
+        self.fake_mark(os.getpid(), expiresAt=time.time() + 30)
+        self.assertTrue(serve.review_row(rid, {"dir": str(self.review)})["waiting"])
 
     def test_server_notice_names_limited_waiters_beside_a_listener(self):
         self.start_listener()
         waiter = self.spawn(self.wait_argv())  # takes only batches, e.g. one an old host process left behind
         self.wait_for_mark(waiter)
         with patch.object(serve, "T", side_effect=lambda key, **kw: f"{key} {kw.get('pids')}"):
-            self.assertEqual(self.server_notice().split(), ["serve.listener.limitedAlongside", str(waiter.pid)])
+            self.assertEqual(self.server_notice().splitlines()[-1], f"serve.listener.limitedAlongside {waiter.pid}")
         code, out = self.cli()
         self.assertEqual((code, out["limited"]), (10, [waiter.pid]), out)
 

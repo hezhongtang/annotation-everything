@@ -2880,8 +2880,8 @@ def wait(
     wait_info = {"version": 1, "pid": os.getpid(), "stage": stage, "since": store.now_iso()}
     if claim and binding:
         wait_info.update(bindingId=binding["bindingId"], **wakeup.binding_identity(binding))
-        if include_analysis:  # 监听存活只认接收全部提交的等待：带上它接收什么
-            wait_info["events"] = events
+        # 旧版全阶段等待未声明范围，续接时不能把它误认成只收批次的等待。
+        wait_info["events"] = "analysis" if include_analysis else "batches"
     mark_window = max(5, interval * 3)  # 等待标记的有效期；服务端据此判断「有代理在等」
     mark_expires = time.time() + mark_window
     # 有效期只对带绑定的标记有意义（只有它会按有效期重写）；没有绑定的标记格式不变

@@ -77,7 +77,7 @@ Agent 可提议选项或整条线是死局，由审阅人在下一轮确认。�
 
 
 
-等待命令默认只接收改稿，需加 `--events analysis` 才接收分析轮次。Agent 用 `notes.py analysis --round N --json` 读上下文，用带基线版本的 `analysis-writeback` 写回。服务不支持分析时隐藏入口并提示升级；直接打开 HTML 的文件模式不提供分析。
+等待型绑定的 Agent 每次开始或继续审阅时运行 `notes.py ensure-wait`，同时接收改稿和分析轮次。手动运行 `notes.py wait` 时，需加 `--events analysis` 才接收分析轮次。Agent 用 `notes.py analysis --round N --json` 读上下文，用带基线版本的 `analysis-writeback` 写回。服务不支持分析时隐藏入口并提示升级；直接打开 HTML 的文件模式不提供分析。
 
 JSON 与 Markdown 导出都不包含分析问答、事件和问题树，JSON 不是整份审阅的完整备份。旧版工具导入「搁住」或旧页面显示该状态时，会把它当作未处理；旧服务的快照仍只收 `open`。升级后应重启服务，重新生成并刷新对照页。详见[格式说明](skill/annotation-everything/references/formats.md#分析数据)。
 
@@ -558,6 +558,7 @@ skill/annotation-everything/       技能本体，安装时整体复制
 │   ├── review_save.py             目标审阅浏览器的保存回执
 │   ├── review_stop.py             审阅级持久停止状态与各组件停止协调
 │   ├── wakeup.py                  接收会话绑定；Codex 事件投递、回执、取消与去重
+│   ├── listener.py                检查绑定会话的监听状态，协调等待进程接替
 │   ├── notes.py                   批注命令行：wait / show / resolve / done / review 等
 │   ├── notes_store.py             批注存储：原子写入、文件锁、操作日志
 │   ├── analysis_store.py          分析存储：只追加事件、轮次推导与批注联动

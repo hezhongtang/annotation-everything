@@ -77,7 +77,7 @@ An agent can propose that an option or an entire line is a dead end. Reviewer co
 
 
 
-Waiters receive revision batches by default; opt in with `--events analysis` to receive analysis rounds. Agents read context with `notes.py analysis --round N --json` and use `analysis-writeback` with the accepted baseline revision. An unsupported service hides analysis and explains how to upgrade. Opening the HTML directly in file mode does not provide analysis.
+For a wait binding, the agent runs `notes.py ensure-wait` after each start or resume to receive both revision batches and analysis rounds. When using `notes.py wait` directly, include `--events analysis` to receive analysis rounds. Agents read context with `notes.py analysis --round N --json` and use `analysis-writeback` with the accepted baseline revision. An unsupported service hides analysis and explains how to upgrade. Opening the HTML directly in file mode does not provide analysis.
 
 Neither JSON nor Markdown exports include analysis questions, events, or trees; JSON is not a complete review backup. Older importers and pages treat an unknown held status as open, while old services still submit only `open` annotations. After upgrading, restart the service, rebuild the page, and refresh it. See the [format reference](skill/annotation-everything/references/formats.en.md#analysis-data).
 
@@ -558,6 +558,7 @@ skill/annotation-everything/       the skill itself, copied as a whole on instal
 │   ├── review_save.py             save receipts from the target review's browser
 │   ├── review_stop.py             persistent review stop state and coordinated component shutdown
 │   ├── wakeup.py                  Receiving session binding; Codex events, receipts, cancellation and deduplication
+│   ├── listener.py                Bound session listener status and waiter coordination
 │   ├── notes.py                   annotation command line: wait / show / resolve / done / review and more
 │   ├── notes_store.py             annotation storage: atomic writes, file locks, change log
 │   ├── analysis_store.py          append-only analysis events, round state and annotation links

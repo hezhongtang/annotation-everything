@@ -56,6 +56,7 @@ EXIT_CODES = {
     "in-progress": 5,
     "unresponsive": 6,
     "lock-failed": 7,
+    "legacy-waiter": 8,
 }
 RESTORABLE = ("missing", "exited", "stale")
 
@@ -185,8 +186,8 @@ def listener_state(review, binding, *, scope="full", clean=False):
     stale: an expired mark whose pid is in use, but no listener holds the lock (e.g. a reused pid).
     exited: only marks of dead processes. missing: no mark at all.
 
-    clean=True drops the marks that cannot belong to a working listener: those of dead processes and, while no
-    listener holds the lock, the bound identity's expired ones (a suspended waiter rewrites its mark on resume).
+    clean=True only removes marks of dead processes. Stop and vault lock need to find suspended waiters,
+    even when their marks have expired and another listener held the lock.
     """
     holder = _holder(review, binding["bindingId"])
     fresh, expired, dead, holder_expired = [], [], False, False
@@ -211,9 +212,6 @@ def listener_state(review, binding, *, scope="full", clean=False):
         expired.append(pid)
         if pid == holder and full_scope(mark):
             holder_expired = True
-        elif clean and holder is None:
-            with contextlib.suppress(OSError):
-                path.unlink()
     if fresh:
         return "alive", fresh
     if holder is not None:
@@ -223,23 +221,17 @@ def listener_state(review, binding, *, scope="full", clean=False):
     return ("exited" if dead else "missing"), []
 
 
-def limited_waiters(review, binding):
-    """Pids of the bound identity's live claiming waits with fresh marks that receive only some submissions.
-
-    They are not the listener but still claim batches, so the agent is told about them: one left behind by an old
-    host process would claim work into output that never reaches the session.
-    """
-    pids = []
+def active_waiters(review, binding):
+    """Fresh claiming waits for this binding, including partial and pre-upgrade waiters."""
     for _path, pid, mark, mine in _marks(review, binding):
         expires = mark.get("expiresAt")
-        if not mine or full_scope(mark) or not isinstance(expires, (int, float)) or time.time() >= expires:
+        if not mine or not isinstance(expires, (int, float)) or not time.time() < expires:
             continue
         try:
             if ledger.pid_alive(pid):
-                pids.append(pid)
+                yield mark
         except (OSError, OverflowError):
             continue
-    return pids
 
 
 def inspect(review, harness=None, session=None, *, clean=False, check_caller=True):
@@ -271,7 +263,15 @@ def inspect(review, harness=None, session=None, *, clean=False, check_caller=Tru
         except ValueError:
             return {**result, "state": "binding-mismatch"}
     listener, pids = listener_state(review, binding, clean=clean)
-    result.update(listener=listener, pids=pids, limited=limited_waiters(review, binding))
+    legacy = []
+    for mark in active_waiters(review, binding):
+        if mark.get("stage") == "any" and "events" not in mark:
+            legacy.append(mark["pid"])
+        elif not full_scope(mark):
+            result["limited"].append(mark["pid"])
+    if legacy and listener in RESTORABLE:
+        listener, pids = "legacy-waiter", legacy
+    result.update(listener=listener, pids=pids, legacy=legacy)
     try:
         if analysis_store.agent_busy(review):
             result["batch"] = "in-progress"
@@ -359,8 +359,8 @@ def ensure(review, harness=None, session=None):
 def reserve(review, binding):
     """For a full-scope claiming wait started directly: hold the listener lock unless another listener has it.
 
-    Runs under the same dispatch lock as `ensure` and first drops the marks that cannot belong to a working
-    listener, so a probe never pairs this holder with a stale mark. Yields whether this process holds the lock;
+    Runs under the same dispatch lock as `ensure` and first drops dead processes' marks.
+    Yields whether this process holds the lock;
     a lock that cannot be opened or locked, or that stays busy with no listener holding it, is raised.
     """
     with contextlib.ExitStack() as listener_lock:

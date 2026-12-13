@@ -3654,9 +3654,8 @@ def status(review_dir: Path, locale: str | None = None) -> int:
         if found.get("app") == APP
         else T("serve.status.portForeign")
     )
-    out["agent_waiting"] = read_wait(review_dir)
+    out["agentDelivery"], out["agent_waiting"] = _receiver_waits(review_dir, m)
     out["listener"] = listener.public_status(review_dir)
-    out["agentDelivery"] = wakeup.public_status(review_dir)
     log = review_dir / LOG_FILE
     if log.exists():
         lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -3675,6 +3674,8 @@ def status(review_dir: Path, locale: str | None = None) -> int:
 
 # 启动或续接时的监听报告：状态 -> 提示消息
 LISTENER_NOTICE = {
+    "alive": "serve.listener.alive",
+    "legacy-waiter": "serve.listener.legacy",
     "missing": "serve.listener.missing",
     "exited": "serve.listener.exited",
     "stale": "serve.listener.stale",
@@ -3706,10 +3707,12 @@ def _report_listener(review_dir: Path) -> None:
     if key:
         pids = result["limited"] if limited else result["pids"]
         print(T(key, command=command, pids=", ".join(str(p) for p in pids)), file=sys.stderr)
-        if result["batch"] == "pending" and result["state"] in listener.RESTORABLE:
+        if result["batch"] == "pending":
             print(T("serve.listener.backlog"), file=sys.stderr)
     if result["limited"] and not limited:  # 监听进程之外，这些等待仍会抢先领取批次
         print(T("serve.listener.limitedAlongside", pids=", ".join(str(p) for p in result["limited"])), file=sys.stderr)
+    if result["legacy"] and result["state"] != "legacy-waiter":
+        print(T("serve.listener.legacyAlongside", pids=", ".join(map(str, result["legacy"]))), file=sys.stderr)
 
 
 def _ensure_wait_cli(review_dir: Path, binding: dict[str, Any]) -> str:
@@ -3719,8 +3722,26 @@ def _ensure_wait_cli(review_dir: Path, binding: dict[str, Any]) -> str:
 
 
 # ---------- 审阅台账：list / forget ----------
+def _receiver_waits(review_dir: Path, manifest, handoff=None):
+    """绑定审阅只报告能接收该会话提交的等待。停止和保险箱仍用全量登记检查进程。"""
+    try:
+        binding = wakeup.load_binding(review_dir, manifest=manifest)
+    except (OSError, ValueError, KeyError) as exc:
+        binding = exc
+    delivery = wakeup.public_status(review_dir, binding=binding, manifest=manifest, handoff=handoff)
+    if binding is None:
+        return delivery, read_wait(review_dir)
+    if not isinstance(binding, dict) or binding["adapter"] != "wait":
+        return delivery, []
+    return delivery, [
+        mark["stage"]
+        for mark in listener.active_waiters(review_dir, binding)
+        if isinstance(mark.get("stage"), str) and mark["stage"] in store.CLAIM_STATUSES
+    ]
+
+
 def read_wait(review_dir: Path) -> list[str]:
-    """正在 notes.py wait 这份审阅的代理所等的阶段（draft / review / any）；标记过期（进程已退出）的不算。"""
+    """按存活进程列出全部等待阶段，含只读或暂停的进程，供保险箱和未绑定的旧审阅使用。"""
     stages: list[str] = []
     try:
         marks = list(Path(review_dir).glob(ledger.WAIT_PREFIX + "*.json"))
@@ -3785,6 +3806,7 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
         row["state"] = "运行中" if row["running"] == e.get("port") else f"运行中（临时端口 {row['running']}）"
     else:
         row["state"], row["state_id"] = "已停", "stopped"
+    stages = []
     try:
         try:
             handoff = store.handoff_load(d)
@@ -3797,7 +3819,8 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
         # latest 只取 status / seq 两个字段判断回执，与 handoff_state 的 userMessage 归一无关；
         # 将来给这里加字段（或改「最新一条」的取法）时，需重新核对取值口径与回执判定。
         latest = items[-1] if items else {}
-        delivery = row["agentDelivery"] = wakeup.public_status(d, handoff=handoff, manifest=m)
+        delivery, stages = _receiver_waits(d, m, handoff)
+        row["agentDelivery"] = delivery
         event = "review" if latest.get("status") in ("review", "reviewing") else "handoff"
         if (
             delivery.get("state") == "received"
@@ -3808,7 +3831,6 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
         # No receipt is unknown, never evidence that a claimed worker is offline.
     except (OSError, ValueError):
         pass
-    stages = read_wait(d)
     row["waiting"] = bool(stages)
     # 有提交在等接收，却既没有对应阶段的代理在 wait、也没有钩子：用户点了「交给 Agent」也没人接
     takes_draft = any(x in ("draft", "any") for x in stages)
@@ -3901,7 +3923,13 @@ def list_reviews(under: Path | None, as_json: bool, locale: str | None = None) -
         print(T("serve.msg.reviewLine", port=r["port"] or T("serve.msg.noPort"), state=state, sub=sub, who=who))
         print(T("serve.msg.reviewDir", dir=r["dir"]))
         if r["unattended"]:
-            print(T("serve.msg.unattended", command=_unattended_command(Path(r["dir"]))))
+            delivery = r["agentDelivery"] or {}
+            if delivery.get("state") == "error":
+                print(T("serve.listener.receiverError"))
+            elif delivery.get("adapter") == "codex-desktop":
+                print(T("serve.listener.eventPending"))
+            else:
+                print(T("serve.msg.unattended", command=_unattended_command(Path(r["dir"]))))
         print()
     stale = [r for r in rows if r["state_id"] in ("missing", "mismatch")]
     if stale:
