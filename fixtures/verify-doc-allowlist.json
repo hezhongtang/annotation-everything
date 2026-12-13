@@ -102,8 +102,8 @@
     {
       "path": "skill/annotation-everything/scripts/serve.py",
       "function": "read_wait",
-      "source_sha256": "657dd45ee873ef8b525a55756dec2726f1abce3c48225a72c90788d20dc0f3d3",
-      "basis": "仅按 WAIT_PREFIX 查审阅目录中的等待标记 JSON。"
+      "source_sha256": "ead5658d2dd93c9a1f76c250b05477cf705cd909d0ee40d878dd214a688d7bfe",
+      "basis": "仅按 WAIT_PREFIX 单层枚举当前审阅目录的等待标记 JSON，按文件名与存活进程号核对等待阶段，不读取仓库说明文档。"
     },
     {
       "path": "skill/annotation-everything/scripts/skill_sources.py",
