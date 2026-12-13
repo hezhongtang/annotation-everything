@@ -6,8 +6,8 @@
 
 ## 复现方法
 
-1. 用 [DOCX 合成工具](../fixtures/docx/make_sample.py) 的普通正文段落生成两份本地文档。第一段放唯一对照串，随后按下表顺序，每种属性各放两段 `AE225 <属性> accept example` 和 `AE225 <属性> reject example`。连续组共 25 段。间隔组在每个目标后再放一个不修改的 `AE225 separator`，共 49 段。每个目标初始为一个文本游程，字符和段落初值见表，行距为固定 15 磅。两组均无旧修订或批注。
-2. 按 [Mac 侧载说明](word-taskpane-prototype.md) 在本机 HTTPS 窗格中运行临时 Office.js 实验页。限定到两个合成文件，核对路径、对照串、全部段落文字、段数、修订跟踪 `TrackAll` 和空修订集合。Word 使用「所有标记」。在首段末尾用 `insertText(" CONTROL", "End")` 创建唯一的 `Added` 对照修订。当前本机文件未取得可用的 `coauthoring.me.name`，用 Word 同次生成的对照修订的非空作者逐项比对。只记录是否一致。
+1. 用 [DOCX 合成工具](../fixtures/docx/make_sample.py) 中的 `Doc.r`、`Doc.p` 和 `package` 自行构造两份本地文档。直接运行该脚本生成的默认样例含有旧修订和批注，不适合此实验。第一段放唯一对照串，随后按下表顺序，每种属性各放两段 `AE225 <属性> accept example` 和 `AE225 <属性> reject example`。连续组共 25 段。间隔组在每个目标后再放一个不修改的 `AE225 separator`，共 49 段。每个目标初始为一个文本游程，字符和段落初值见表，行距为固定 15 磅。两组均无旧修订或批注。
+2. 按 [Mac 侧载说明](word-taskpane-prototype.md) 准备本机 HTTPS 服务和侧载清单。按下述读写步骤另建临时 Office.js 实验页，仓库交付的窗格没有实验按钮。限定到两个合成文件，核对路径、对照串、全部段落文字、段数、修订跟踪 `TrackAll` 和空修订集合。Word 使用「所有标记」。在首段末尾用 `insertText(" CONTROL", "End")` 创建唯一的 `Added` 对照修订。当前本机文件未取得可用的 `coauthoring.me.name`，用 Word 同次生成的对照修订的非空作者逐项比对。只记录是否一致。
 3. 每段只改一个属性。字符属性写到 `paragraph.getRange("Content").font`，段落属性直接写到 `paragraph`。每次单独执行 `context.sync()`，再读属性、段落文字和 `paragraph.getRange("Whole").getTrackedChanges()` 的类型与作者。对照段不参与格式裁决。
 4. 保存、关闭、重开。先只读核对各段，并用 `document.body.getTrackedChanges()` 和每条修订的 `getRange().text` 核对总数与跨段范围。按文档顺序逐段重新取得修订，对署名相符的 `Formatted` 调用 Word 的 `accept()` 或 `reject()`。逐次同步并回读，再保存、关闭、重开间隔组。另取连续组待审副本，只用 Word 自带「审阅 → 更改」测试收件人操作。
 5. 用标准库 `zipfile` 和 `xml.etree.ElementTree` 读取各份保存件的 `word/document.xml`，核对正文、对照修订、`w:rPrChange`、`w:pPrChange` 和作者。实验页、证书、原始文件和实际署名均不入库。
