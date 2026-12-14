@@ -444,7 +444,7 @@ body.overview-mode>header,body.overview-mode>#archiveBanner,body.overview-mode>#
 .overview-top h1{font-size:var(--ae-dialog-title);line-height:1.5;margin:0;flex:1 1 220px;color:var(--ae-navy);overflow-wrap:anywhere}
 #overview button,#overview select,#overview .overview-open{font:inherit;font-size:var(--ae-text);border:1px solid var(--ae-line);border-radius:var(--ae-radius);padding:var(--ae-gap-7) var(--ae-gap-12);background:var(--ae-panel);color:var(--ae-ink);cursor:pointer}
 #overview button:disabled{opacity:.55;cursor:default}
-#overview #overviewStop,#overview #overviewStopAll{color:var(--ae-warning);border-color:var(--ae-danger-line)}
+#overview #overviewStop,#overview #overviewStopAccept,#overview #overviewStopAll{color:var(--ae-warning);border-color:var(--ae-danger-line)}
 .overview-top select{max-width:100%}
 .overview-archive-toggle{display:flex;align-items:center;gap:var(--ae-gap-6);font-size:var(--ae-text);white-space:nowrap}
 .overview-archive-toggle input{margin:0;accent-color:var(--ae-accent)}
@@ -3807,19 +3807,28 @@ function reviewStopReason(code,item){
   const chosen=!params&&code==="save-protection-unconfirmed"?key+".uncounted":key;
   return Object.hasOwn(CATALOGS[uiLocale]||{},chosen)?tMsg(chosen,params||undefined):tMsg("viewer.stop.reason.unknown",{code})
 }
+function latestSaveAcceptance(snapshot){
+  const items=Array.isArray(snapshot?.saveAcceptances)?snapshot.saveAcceptances:[];
+  const found=items.filter(item=>Number.isInteger(item?.accepted)&&item.accepted>0&&typeof item.at==="string");
+  return found.length?found[found.length-1]:null
+}
+function acceptedSaveNote(item){
+  return Number.isInteger(item?.accepted)&&item.accepted>0?" · "+escH(tMsg("viewer.stop.accepted",{count:item.accepted})):""
+}
 function renderReviewStop(){
   const btn=$("stopReviewBtn"),panel=$("stopPanel");
   const legacy=mode==="server"&&firstPolled&&!stopServiceSupported;
   const snapshot=legacy?null:stopSnapshot;
   const state=snapshot?.state||"active",retry=state==="incomplete"||(state==="stopping"&&stopProblem==="unconfirmed");
   const notice=stopPhase||stopProblem||(legacy?"legacy":"");
-  const key=JSON.stringify([uiLocale,mode,state,notice,snapshot?.components,snapshot?.incompleteReasons?.request]);
+  const acceptance=state==="active"?latestSaveAcceptance(snapshot):null;
+  const key=JSON.stringify([uiLocale,mode,state,notice,snapshot?.components,snapshot?.incompleteReasons?.request,acceptance]);
   if(key===stopRenderKey)return;
   stopRenderKey=key;
   btn.hidden=FILE;
   btn.disabled=!!stopPhase||state==="stopped"||(state==="stopping"&&!retry);
   btn.textContent=tMsg(retry?"viewer.stop.retry":"viewer.stop.action");
-  panel.hidden=FILE||(!notice&&state==="active");
+  panel.hidden=FILE||(!notice&&state==="active"&&!acceptance);
   panel.dataset.state=state;
   const stateKey=STOP_STATES[state]||(notice==="saving"?"viewer.stop.saving":
     notice==="requesting"?"viewer.stop.requesting":notice==="legacy"?"viewer.stop.upgrade":
@@ -3836,6 +3845,7 @@ function renderReviewStop(){
     info=tMsg("viewer.stop.checkStatus");command=STOP_STATUS_CMD
   }else if(state==="incomplete")info=snapshot.incompleteReasons?.request?
     reviewStopReason(snapshot.incompleteReasons.request):tMsg("viewer.stop.incompleteHint");
+  else if(acceptance)info=tMsg("viewer.stop.acceptedRecord",{count:acceptance.accepted,at:fmtIso(acceptance.at)});
   $("stopInfo").textContent=info;$("stopInfo").hidden=!info;
   $("stopCommand").textContent=command;$("stopRecovery").hidden=!command;
   const details=$("stopDetails");
@@ -3845,7 +3855,7 @@ function renderReviewStop(){
     const item=snapshot.components[name],reasons=[item.error,...(Array.isArray(item.causes)?item.causes:[])]
       .filter(code=>typeof code==="string").map(code=>reviewStopReason(code,item));
     return "<li>"+escH(tMsg("viewer.stop.component.line",{name:tMsg(label),state:tMsg(STOP_COMPONENT_STATES[item.state])}))
-      +(reasons.length?" · "+escH(reasons.join(" · ")):"")+"</li>"
+      +(reasons.length?" · "+escH(reasons.join(" · ")):"")+acceptedSaveNote(item)+"</li>"
   }).join("")
 }
 function stopPreflightProblem(problem){
@@ -5165,7 +5175,7 @@ function overviewStopFeedback(row,label){
     if(!component||!state)return "";
     const text=tMsg("viewer.stop.component.line",{name:tMsg(component),state:tMsg(state)});
     const reasons=[item.error,...(item.causes||[])].filter(Boolean).map(code=>overviewStopIssue(code,item));
-    return `<li>${escH([text,...reasons].join(" · "))}</li>`;
+    return `<li>${escH([text,...reasons].join(" · "))}${acceptedSaveNote(item)}</li>`;
   });
   const requestError=status.incompleteReasons?.request;
   return `<div id="overviewStopStatus" role="status" data-state="${status.state}">
@@ -5180,7 +5190,7 @@ function overviewStopFailure(rid,revision,code){
 function overviewStopUnconfirmed(status){
   return status?.state==="incomplete"&&Object.values(status.incompleteReasons||{}).includes("stop-status-unconfirmed");
 }
-async function stopOverviewReview(row,scope){
+async function stopOverviewReview(row,scope,acceptCount){
   if(!overviewStopEligible(row)||overviewStopping.has(row.reviewId)||!["workspace","all"].includes(scope))return null;
   const rid=row.reviewId,revision=row.stop?.revision;
   const failure=code=>overviewStopFailure(rid,revision,code);
@@ -5190,7 +5200,9 @@ async function stopOverviewReview(row,scope){
     if(row.current&&!await prepareCurrentReviewStop())
       result=["stopping","stopped"].includes(stopSnapshot?.state)?stopSnapshot:failure("stop-preflight-failed");
     else{
-      const reply=await api("POST","/api/overview/stop",{reviewId:rid,scope},13000);
+      const body={reviewId:rid,scope};
+      if(Number.isInteger(acceptCount)&&acceptCount>=1)body.acceptUnconfirmedSaves=acceptCount;
+      const reply=await api("POST","/api/overview/stop",body,13000);
       if(reply.reviewId!==rid||reply.stop?.reviewId!==rid||reply.state!==reply.stop.state||
           !["stopping","stopped","incomplete"].includes(reply.state)||
           (reply.state==="stopped"&&!validReviewStop(reply.stop,rid)))throw new Error("overview-stop-format");
@@ -5217,6 +5229,19 @@ function confirmOverviewStop(row){
     work:work||tMsg("viewer.overview.stopWork.none")});
   const warning=row.current?"\n\n"+tMsg("viewer.overview.stopCurrentConfirm"):"";
   if(confirm(message+warning))void stopOverviewReview(row,scope);
+}
+function overviewAcceptCount(row){
+  const save=overviewStopStatus(row)?.components?.save;
+  return save?.error==="save-protection-unconfirmed"&&Number.isInteger(save.unconfirmed)&&save.unconfirmed>=1
+    ?save.unconfirmed:0
+}
+function confirmOverviewAccept(row){
+  const count=overviewAcceptCount(row),scope=overviewData?.scope;
+  if(!count||overviewBatchOwnsStop(row)||!overviewStopEligible(row)||!hasFeature(overviewData,"overview-stop")||!scope)return;
+  const message=tMsg("viewer.overview.stopAcceptConfirm",{
+    name:row.name||row.reviewId,id:row.reviewId.slice(0,8),count
+  });
+  if(confirm(message))void stopOverviewReview(row,scope,count);
 }
 function restoreOverviewBatch(){
   const batch=SS.get(OVERVIEW_BATCH_KEY,null);
@@ -5689,16 +5714,20 @@ function renderOverview(){
   const metadata=`<section class="overview-metadata"><h3>${escH(tMsg("viewer.overview.summary"))}</h3><p class="overview-summary">${summary}</p>${problems?`<dl>${problems}</dl>`:""}</section>`;
   const archive=invalid?"":`<button id="overviewArchive"${archiveBusy?" disabled":""}>${escH(tMsg(archiveBusy?"viewer.overview.archiveUpdating":row.archived?"viewer.overview.unarchive":"viewer.overview.archive"))}</button>`;
   const canStop=overviewStopEligible(row),supported=hasFeature(overviewData,"overview-stop");
+  const acceptCount=canStop&&supported?overviewAcceptCount(row):0;
   const stopAction=canStop&&supported?`<button id="overviewStop"${stopState==="stopping"||overviewBatchOwnsStop(row)?" disabled":""}>${escH(tMsg(stopState==="stopping"?"viewer.overview.stopState.stopping":stopState==="incomplete"?"viewer.overview.stopRetry":"viewer.overview.stopAction"))}</button>`:"";
+  const acceptAction=acceptCount&&!overviewBatchOwnsStop(row)&&stopState!=="stopping"?`<button id="overviewStopAccept">${escH(tMsg("viewer.overview.stopAccept",{count:acceptCount}))}</button>`:"";
   const moveAction=overviewMoveAvailable()?`<button id="overviewMove">${escH(tMsg(row.private?"viewer.overview.move.out":"viewer.overview.move.in"))}</button>`:"";
   const label=overviewStateLabel(row),status=overviewStopFeedback(row,label)||escH(label);
+  const priorAcceptance=stopState==="active"||stopState==null?latestSaveAcceptance(row.stop):null;
+  const acceptanceNote=priorAcceptance?`<p class="overview-message">${escH(tMsg("viewer.stop.acceptedRecord",{count:priorAcceptance.accepted,at:fmtIso(priorAcceptance.at)}))}</p>`:"";
   const stopUpgrade=canStop&&!supported?`<p class="overview-message">${escH(tMsg("viewer.overview.stopIssue.upgrade"))}</p>`:"";
   const wsValue=row.private||row.workspaceKind==="vault"?escH(overviewRowWorkspaceLabel(row)):`<span lang="">${escH(overviewRowWorkspaceLabel(row))}</span>`;
   $("overviewDetail").innerHTML=`<h2><span>${escH(row.name||row.reviewId.slice(0,8))}</span>${row.private?`<span class="overview-private">${escH(tMsg("viewer.overview.privateBadge"))}</span>`:""}</h2><div class="overview-identity"><span>${escH(row.reviewId.slice(0,8))}</span><br><span>${escH(row.path||"")}</span></div>
     ${metadata}
     <dl><dt>${escH(tMsg("viewer.overview.status"))}</dt><dd>${status}</dd><dt>${escH(tMsg("viewer.overview.workspaceLabel"))}</dt><dd>${wsValue}</dd><dt>${escH(tMsg("viewer.overview.receiverLabel"))}</dt><dd>${escH(overviewReceiverText(row))}</dd><dt>${escH(tMsg("viewer.overview.submissions"))}</dt><dd>${escH(tMsg("viewer.overview.pending",{count:row.pending||0}))}<br>${escH(tMsg("viewer.overview.review",{count:row.review||0}))}</dd><dt>${escH(tMsg("viewer.overview.activity"))}</dt><dd>${escH(overviewTime(row.lastActivity))}</dd><dt>${escH(tMsg("viewer.overview.port"))}</dt><dd>${escH(row.port||"—")}${row.running&&row.running!==row.port?" · "+escH(tMsg("viewer.overview.actualPort",{port:row.running})):""}</dd></dl>
     ${typeof row.waitCommand==="string"&&row.waitCommand?`<div class="overview-wait"><code class="overview-command">${escH(row.waitCommand)}</code><button id="overviewWaitCopy">${escH(tMsg("viewer.overview.copyWait"))}</button><span class="overview-hint">${escH(tMsg("viewer.overview.waitHint"))}</span></div>`:""}
-    <div class="overview-actions">${invalid?forget+inspect:action+archive+stopAction+moveAction}</div>${stopUpgrade}${startFailure?`<p id="overviewStartError" class="overview-message" role="alert">${escH(tMsg(startFailure))}</p>`:""}${overviewStartNotes.get(row.reviewId)?`<p id="overviewStartNote" class="overview-message" role="status">${escH(tMsg(overviewStartNotes.get(row.reviewId)))}</p>`:""}`;
+    <div class="overview-actions">${invalid?forget+inspect:action+archive+stopAction+acceptAction+moveAction}</div>${acceptanceNote}${stopUpgrade}${startFailure?`<p id="overviewStartError" class="overview-message" role="alert">${escH(tMsg(startFailure))}</p>`:""}${overviewStartNotes.get(row.reviewId)?`<p id="overviewStartNote" class="overview-message" role="status">${escH(tMsg(overviewStartNotes.get(row.reviewId)))}</p>`:""}`;
   const copy=$("overviewForgetCopy");if(copy)copy.onclick=async()=>{await copyText(row.forgetCommand);toast(tMsg("viewer.overview.copied"))};
   const copyPath=$("overviewCopyPath");if(copyPath)copyPath.onclick=async()=>{await copyText(row.directory);toast(tMsg("viewer.overview.pathCopied"))};
   const reveal=$("overviewReveal");if(reveal)reveal.onclick=()=>revealOverviewDirectory(row);
@@ -5706,6 +5735,7 @@ function renderOverview(){
   const archiveButton=$("overviewArchive");if(archiveButton)archiveButton.onclick=()=>archiveReview(row.reviewId,!row.archived);
   const start=$("overviewStart");if(start)start.onclick=()=>startOverview(row);
   const stop=$("overviewStop");if(stop)stop.onclick=()=>confirmOverviewStop(row);
+  const accept=$("overviewStopAccept");if(accept)accept.onclick=()=>confirmOverviewAccept(row);
   const move=$("overviewMove");if(move)move.onclick=()=>openOverviewMove(row);
 }
 // 移进、移出保险箱：只有总览首页提供入口。移出先由服务端核对目标目录并发放确认凭据，第二次确认才执行。

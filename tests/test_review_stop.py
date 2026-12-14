@@ -917,6 +917,110 @@ class ReviewStopTests(unittest.TestCase):
             (offline["components"]["save"]["unconfirmed"], offline["components"]["save"]["unseen"]), (2, 2), offline
         )
 
+    def test_reviewer_accepts_on_a_retried_stop_the_storages_the_first_one_counted(self):
+        rid = "2b" * 8
+        target = self.review("target", rid)
+        info, _ = self.start_server(target)
+        stale = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        self.assertEqual(self.request(info, "POST", "/api/server/save-protection", stale, rid)[0], 200)
+        self.processes[0].kill()
+        self.processes[0].wait(timeout=5)
+        self.start_server(target)
+
+        # The first stop only counts: nothing can answer for the storage of the terminated run.
+        counted = self.assert_save_unconfirmed(self.cli("serve.py", "stop", str(target), "--timeout", ".5"))
+        self.assertEqual(counted["components"]["save"]["unconfirmed"], 1)
+
+        accepted = self.cli("serve.py", "stop", str(target), "--timeout", "3", "--accept-unconfirmed-saves")
+        result = json.loads(accepted.stdout)
+        self.assertEqual((accepted.returncode, result["state"]), (0, "stopped"), accepted.stdout + accepted.stderr)
+        save = result["components"]["save"]
+        self.assertEqual((save["state"], save["accepted"], save["acceptedBy"]), ("stopped", 1, "reviewer"), result)
+        self.assertNotIn("error", save)
+        self.assertEqual(
+            result["saveAcceptances"], [{"stopId": result["stopId"], "at": save["acceptedAt"], "accepted": 1}]
+        )
+        self.assertIsNotNone(self.processes[-1].wait(timeout=5))
+
+        # Saying it again changes nothing.
+        repeated = self.cli("serve.py", "stop", str(target), "--timeout", "3", "--accept-unconfirmed-saves")
+        self.assertEqual((repeated.returncode, json.loads(repeated.stdout)), (0, result), repeated.stdout)
+
+        # The record outlives the restart and carries counts only; the accepted registration does not.
+        again, _ = self.start_server(target)
+        code, _, status = self.request(again, "GET", "/api/server/stop", rid=rid)
+        public = status["stop"]
+        self.assertEqual((code, public["state"], public["components"]["save"]), (200, "active", {"state": "active"}))
+        self.assertEqual(public["saveAcceptances"], result["saveAcceptances"], public)
+        reported = json.dumps(public)
+        for identifier in (*stale.values(), f"http://127.0.0.1:{again['port']}"):
+            self.assertNotIn(identifier, reported)
+        final = self.cli("serve.py", "stop", str(target), "--timeout", "3")
+        self.assertEqual((final.returncode, json.loads(final.stdout)["state"]), (0, "stopped"), final.stdout)
+        self.assertEqual(json.loads(final.stdout)["saveAcceptances"], result["saveAcceptances"])
+
+    def test_accepting_unconfirmed_saves_needs_a_stop_that_counted_them(self):
+        rid = "2b" * 8
+        target = self.review("target", rid)
+        info, _ = self.start_server(target)
+
+        refused = self.cli("serve.py", "stop", str(target), "--timeout", "3", "--accept-unconfirmed-saves")
+
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn("尚未确认的浏览器存储数量", refused.stderr)
+        self.assertEqual(serve.probe(info["port"]).get("reviewId"), rid)
+        state = json.loads(self.cli("serve.py", "stop", rid, "--status").stdout)
+        self.assertEqual((state["state"], state["stopId"]), ("active", None), state)
+        self.assertEqual(self.cli("serve.py", "stop", str(target)).returncode, 0)
+
+    def test_overview_accepts_only_the_counted_unconfirmed_storages(self):
+        host_rid, target_rid = "1a" * 8, "2b" * 8
+        host, target = self.review("host", host_rid), self.review("target", target_rid)
+        host_info, _ = self.start_server(host)
+        info, _ = self.start_server(target)
+        stale = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        self.assertEqual(self.request(info, "POST", "/api/server/save-protection", stale, target_rid)[0], 200)
+        self.processes[-1].kill()
+        self.processes[-1].wait(timeout=5)
+        restarted, _ = self.start_server(target)
+        counted = self.assert_save_unconfirmed(self.cli("serve.py", "stop", str(target), "--timeout", ".5"))
+        self.assertEqual(counted["components"]["save"]["unconfirmed"], 1)
+
+        def overview_accept(count):
+            return self.request(
+                host_info,
+                "POST",
+                "/api/overview/stop",
+                {"reviewId": target_rid, "scope": "workspace", "acceptUnconfirmedSaves": count},
+                host_rid,
+                timeout=15,
+            )
+
+        # A different number is not an acceptance, and the service stays up for a retry.
+        code, _, mismatch = overview_accept(2)
+        save = mismatch["stop"]["components"]["save"]
+        self.assertEqual(
+            (code, mismatch["state"], save.get("error"), save.get("unconfirmed"), mismatch["stop"]["saveAcceptances"]),
+            (200, "incomplete", "save-protection-unconfirmed", 1, []),
+            mismatch,
+        )
+        self.assertEqual(serve.probe(restarted["port"]).get("reviewId"), target_rid)
+
+        code, _, accepted = overview_accept(1)
+        save = accepted["stop"]["components"]["save"]
+        self.assertEqual(
+            (code, accepted["state"], save["state"], save["accepted"]), (200, "stopped", "stopped", 1), accepted
+        )
+        self.assertEqual(
+            accepted["stop"]["saveAcceptances"],
+            [{"stopId": accepted["stop"]["stopId"], "at": save["acceptedAt"], "accepted": 1}],
+        )
+        reported = json.dumps(accepted)
+        for identifier in (*stale.values(), f"http://127.0.0.1:{restarted['port']}"):
+            self.assertNotIn(identifier, reported)
+        self.assertIsNone(serve.probe(restarted["port"]))
+        self.assertEqual(serve.probe(host_info["port"]).get("reviewId"), host_rid)
+
     def test_failed_page_save_stays_unconfirmed_after_the_service_is_terminated(self):
         rid = "2b" * 8
         target = self.review("target", rid)

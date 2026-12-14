@@ -20,6 +20,8 @@ OPERATION_LOCK = ".annotation-stop-operation.lock"
 SCHEMA = 1
 COMPONENTS = ("gate", "save", "waiters", "hooks", "agent", "http")
 STOP_INTERRUPTED = "stop-interrupted"
+# Storages the reviewer accepted as never confirming are remembered across restarts, most recent last.
+ACCEPTANCE_HISTORY = 20
 
 
 class OperationBusy(Exception):
@@ -155,6 +157,10 @@ def public_snapshot(value):
         component = value["components"][name]
         public = components[name] = {"state": component["state"]}
         if component["state"] == "stopped":
+            # Storages the reviewer accepted were never confirmed saving. The page must say so.
+            for field in ("accepted", "acceptedAt"):
+                if field in component:
+                    public[field] = component[field]
             continue
         error = component.get("error")
         if isinstance(error, str):
@@ -175,6 +181,7 @@ def public_snapshot(value):
     reasons = {name: item["error"] for name, item in components.items() if "error" in item}
     if value.get("incompleteReasons", {}).get("request") == STOP_INTERRUPTED:
         reasons["request"] = STOP_INTERRUPTED
+    history = value.get("saveAcceptances")
     return {
         "reviewId": value["reviewId"],
         "state": value["state"],
@@ -183,6 +190,10 @@ def public_snapshot(value):
         "revision": value.get("revision", 0),
         "components": components,
         "incompleteReasons": reasons,
+        # Counts and times only: which browser storages were accepted never becomes public.
+        "saveAcceptances": [dict(item) for item in history if isinstance(item, dict)]
+        if isinstance(history, list)
+        else [],
     }
 
 
@@ -259,6 +270,14 @@ def mark(review, name, state, error=None, *, stop_id=None, **details):
             component.pop("unconfirmed", None)
             component.pop("unseen", None)
             component["stoppedAt"] = component.get("stoppedAt") or _now()
+            accepted = component.get("accepted")
+            if name == "save" and type(accepted) is int and accepted > 0:
+                # The components are rebuilt by the next start; what the reviewer accepted is not.
+                history = value.setdefault("saveAcceptances", [])
+                entry = {"stopId": value["stopId"], "at": component["acceptedAt"], "accepted": accepted}
+                if entry not in history:
+                    history.append(entry)
+                value["saveAcceptances"] = history[-ACCEPTANCE_HISTORY:]
         value["components"][name] = component
         components = value["components"]
         if any(components[item]["state"] == "incomplete" for item in COMPONENTS):
@@ -357,7 +376,13 @@ def _live_waiters(review):
     return sorted(set(live))
 
 
-def _protect_save(review, deadline, server, browser_protocol_required):
+def _protect_save(review, deadline, server, browser_protocol_required, accept_unconfirmed=None):
+    """accept_unconfirmed is the number of unanswered browser storages the reviewer chose to accept.
+
+    It only ever settles storages that owe a receipt, and only when exactly that many still do. A
+    page that failed to save, an unreadable registry or a page without the save protocol is not
+    something a reviewer can accept.
+    """
     state = load(review)
     try:
         rid = state["reviewId"]
@@ -373,26 +398,36 @@ def _protect_save(review, deadline, server, browser_protocol_required):
         if state["components"]["save"]["state"] == "stopped" and not registered:
             return
         mark(review, "save", "stopping")
+        accepted = 0
         if server is None:
             if registered:
                 storages = len(set(review_save.registered_pages(review, rid).values()))
-                mark(
-                    review,
-                    "save",
-                    "incomplete",
-                    **review_save.unconfirmed("save-protection-unconfirmed", storages, storages),
-                )
-                return
+                if accept_unconfirmed != storages:
+                    mark(
+                        review,
+                        "save",
+                        "incomplete",
+                        **review_save.unconfirmed("save-protection-unconfirmed", storages, storages),
+                    )
+                    return
+                accepted = review_save.accept_registered(review, rid, state["stopId"])
         else:
-            failure = server.browser_saves.protect(rid, state["stopId"], remaining(deadline))
-            if failure is not None:
+            failure = server.browser_saves.protect(rid, state["stopId"], remaining(deadline), accept=accept_unconfirmed)
+            if failure is not None and "accepted" not in failure:
                 mark(review, "save", "incomplete", **failure)
                 return
+            accepted = failure["accepted"] if failure is not None else 0
             if not server.wait_for_writes(remaining(deadline)):
                 mark(review, "save", "incomplete", "save-protection-timeout")
                 return
         with fsutil.flocked(Path(review) / store.LOCK_FILE, exclusive=True, deadline=deadline):
-            mark(review, "save", "stopped", protectedAt=_now())
+            mark(
+                review,
+                "save",
+                "stopped",
+                protectedAt=_now(),
+                **({"accepted": accepted, "acceptedAt": _now(), "acceptedBy": "reviewer"} if accepted else {}),
+            )
     except BlockingIOError:
         mark(review, "save", "incomplete", "save-protection-timeout")
     except (OSError, ValueError) as error:
@@ -464,12 +499,12 @@ def _coordinate_agent(review, deadline):
     )
 
 
-def coordinate(review, *, deadline, server=None, browser_protocol_required=False):
+def coordinate(review, *, deadline, server=None, browser_protocol_required=False, accept_unconfirmed=None):
     """Drain admitted work while the caller holds the review's operation lock."""
     state = load(review)
     if state["state"] == "stopped":
         return state
-    _protect_save(review, deadline, server, browser_protocol_required)
+    _protect_save(review, deadline, server, browser_protocol_required, accept_unconfirmed)
     save_protected = load(review)["components"]["save"]["state"] == "stopped"
     if save_protected:
         _coordinate_waiters(review, deadline)

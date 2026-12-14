@@ -35,7 +35,10 @@ def _groups(value):
 
 
 def _read(directory: Path, review_id: str) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]], str | None]:
-    """The registered pages, the pages one stop's protection confirmed and that stop's id."""
+    """The registered pages, the pages one stop settled and that stop's id.
+
+    A page is settled when a stop confirmed its saving or the reviewer accepted that it never would.
+    """
     path = directory / REGISTRY
     try:
         fsutil.check_private_regular_file(
@@ -80,12 +83,26 @@ def unconfirmed(error: str, storages: int, never_reconnected: int) -> dict[str, 
     return failure
 
 
+def accept_registered(directory: Path, review_id: str, stop_id: str) -> int:
+    """Settle every registered page for this stop on the reviewer's say-so; returns the storages.
+
+    Without a running service nothing can answer, so a stop that got here has counted all of them.
+    """
+    pages = registered_pages(directory, review_id)
+    fsutil.atomic_write(
+        directory / REGISTRY,
+        json.dumps({"reviewId": review_id, "pages": pages, "confirmed": {"stopId": stop_id, "pages": pages}}) + "\n",
+        prefix=".annotation-save-pages-",
+    )
+    return len(set(pages.values()))
+
+
 def release_confirmed(directory: Path, review_id: str, stop_id: str) -> None:
-    """A finished stop no longer waits for the browser storages it confirmed before the service exited.
+    """A finished stop no longer waits for the browser storages it settled before the service exited.
 
     Their pages close after that exit and cannot deliver a closing notice, so the next start
     would otherwise keep asking them for a receipt. Only a registration that still matches its
-    confirmation is released: a page that registered again is not covered by it.
+    settlement is released: a page that registered again is not covered by it.
     """
     pages, confirmed, confirmed_stop = _read(directory, review_id)
     if confirmed_stop != stop_id:
@@ -184,12 +201,16 @@ class BrowserSaves:
             group = self._pages.get(page_id)
             return group is not None and group[0] == origin and group not in self._answers
 
-    def protect(self, review_id, stop_id, timeout):
-        """An unreachable registered browser keeps the save component incomplete.
+    def protect(self, review_id, stop_id, timeout, accept=None):
+        """An unreachable registered browser storage keeps the save component incomplete.
 
         Returns None once every registered browser storage confirmed. Otherwise it returns the
         error and, when storages did not answer, how many owe a receipt and how many of them no
         page reconnected to in this service run.
+
+        accept is the number of unanswered storages the reviewer saw and chose to accept. When
+        exactly that many still owe a receipt they are settled like confirmed ones for this stop,
+        and the result says how many were accepted instead of confirmed.
         """
         with self._condition:
             self._load(review_id)
@@ -200,22 +221,28 @@ class BrowserSaves:
                 return False in self._answers.values() or set(self._pages.values()).issubset(self._answers)
 
             try:
-                if not self._condition.wait_for(answered, timeout):
-                    missing = set(self._pages.values()) - set(self._answers)
+                if self._condition.wait_for(answered, timeout) and False in self._answers.values():
+                    return {"error": "save-protection-failed"}
+                missing = set(self._pages.values()) - set(self._answers)
+                if missing and accept != len(missing):
                     reconnected = {self._pages[key] for key in self._last_seen}
                     return unconfirmed("save-protection-unconfirmed", len(missing), len(missing - reconnected))
-                if False in self._answers.values():
-                    return {"error": "save-protection-failed"}
-                # A current page confirms the shared storage for its browser and
-                # origin. Older registrations in that storage can now be retired.
+                # A current page confirms the shared storage for its browser and origin. Older
+                # registrations in that storage can now be retired. Pages of a storage nobody
+                # answered for stay registered until the stop finishes.
                 recent = time.monotonic() - 5
-                current = {key: group for key, group in self._pages.items() if self._last_seen.get(key, 0) >= recent}
-                self._last_seen = {key: self._last_seen[key] for key in current}
-                # What remains confirmed saving for this stop. Its pages stay registered until
-                # the stop finishes, because more changes can still arrive while HTTP runs.
+                current = {
+                    key: group
+                    for key, group in self._pages.items()
+                    if self._last_seen.get(key, 0) >= recent or group in missing
+                }
+                self._last_seen = {key: self._last_seen[key] for key in current if key in self._last_seen}
+                # What this stop settled, by a receipt or by the reviewer's acceptance. Its pages stay
+                # registered until the stop finishes, because more changes can still arrive while HTTP
+                # runs.
                 self._confirmed_stop = stop_id
                 self._store(review_id, current, dict(current))
-                return None
+                return {"accepted": len(missing)} if missing else None
             finally:
                 self._request = None
                 self._answers.clear()
