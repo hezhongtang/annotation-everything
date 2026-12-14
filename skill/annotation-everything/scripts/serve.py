@@ -1682,6 +1682,7 @@ class Handler(BaseHTTPRequestHandler):
                     "handoff": self._handoff_state(full=False),
                     "merged": merged,
                     "seq": item["seq"],
+                    "openCount": item["openCount"],
                     **({"status": item["status"]} if submit_id is not None else {}),
                     "acceptedFullCheck": item["fullCheck"],
                 },

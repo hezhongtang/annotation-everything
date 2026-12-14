@@ -36,6 +36,7 @@ FULL_ORDER = (
     "console-layout",
     "update-notice",
     "focus-mode",
+    "inline-handoff",
     "receiver-binding",
     "generated-draft-loop",
     "report-verdict-loop",
