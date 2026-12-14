@@ -155,6 +155,12 @@ class BrowserSaves:
                     raise ValueError("too-many-save-pages")
                 # A registration made after a confirmation is not covered by it.
                 self._store(review_id, {**pages, page_id: group}, self._unconfirmed(page_id))
+            elif body.get("changed"):
+                # Changes queued after this storage's receipt: an open request asks the
+                # storage again, and a finished confirmation no longer covers the page.
+                self._answers.pop(group, None)
+                if page_id in self._confirmed:
+                    self._store(review_id, pages, self._unconfirmed(page_id))
             self._last_seen[page_id] = time.monotonic()
             return self._request if group not in self._answers else None
 

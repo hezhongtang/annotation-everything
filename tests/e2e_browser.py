@@ -2106,6 +2106,70 @@ def review_stop_after_restart_checks(browser, tmp: Path):
     finally:
         stop(third)
 
+    # Round 4: a change the page queues after its receipt is not covered by that receipt. The
+    # review write lock keeps the stop in its save stage until the page has reported the change.
+    def save_body(request):
+        """The JSON body of a save protection request; empty for any other request."""
+        if not request.url.endswith("/api/server/save-protection"):
+            return {}
+        return request.post_data_json or {}
+
+    queued = "合成批注：回执之后又排进的改动"
+    fourth = start_server(review, port)
+    storage_c = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        page_c = open_in(storage_c)
+        notices = []
+        page_c.on("request", lambda request: notices.append(request) if save_body(request).get("changed") else None)
+        with fsutil.flocked(review / ".notes.lock", exclusive=True):
+            page_c.once("dialog", lambda dialog: dialog.accept())
+            with page_c.expect_response(
+                lambda response: "saved" in save_body(response.request) and response.ok, timeout=15000
+            ):
+                page_c.locator("header #stopReviewBtn").click()
+            add_note(page_c, queued)
+            ok(wait_until(lambda: bool(notices), page_c, 8), "页面把回执之后排进的改动通知了服务")
+        ok(
+            stop_state(page_c, "已停止")
+            and wait_until(lambda: fourth.poll() is not None, page_c, 10, condition="服务在停止后退出"),
+            "页面回执后又排进新改动，这次停止仍正常完成并退出",
+        )
+        ok(queued not in [n["text"] for n in disk_notes(review)], "回执之后排进的改动留在浏览器，停止前没有写进审阅")
+        # The browser closes with the change still queued, so it sends no closing notice.
+        state = storage_c.storage_state()
+    finally:
+        storage_c.close()
+        stop(fourth)
+
+    # That page still owes a receipt after the restart; retrying without it cannot confirm.
+    fifth = start_server(review, port)
+    storage_c = browser.new_context(storage_state=state, viewport={"width": 1280, "height": 900})
+    try:
+        silent = subprocess.run(
+            [sys.executable, str(SCRIPTS / "serve.py"), "stop", str(review), "--timeout", "2"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        ok(
+            silent.returncode == 1
+            and json.loads(silent.stdout)["components"]["save"]["error"] == "save-protection-unconfirmed",
+            "回执之后另有新改动的页面在重启后仍须确认，登记没有被释放",
+        )
+
+        # The original browser storage reopens at the same address. Retrying the stop asks it
+        # for a receipt again, which saves the change it queued after the earlier one.
+        page = open_in(storage_c)
+        ok(
+            stop_from_page(page, fifth)
+            and stop_state(page, "已停止")
+            and queued in [n["text"] for n in disk_notes(review)],
+            "原浏览器存储重新打开后重试停止：补传了排队的改动并显示已停止",
+        )
+    finally:
+        storage_c.close()
+        stop(fifth)
+
 
 class DesktopStub:
     """合成 Codex 桌面 IPC 套接字：只回答 initialize 与 owner 探测，让 wakeup.py bind 走真实绑定路径。

@@ -1702,7 +1702,7 @@ async function mutate(op){
   if(res?.error){toast(res.error,6000);return res}
   if(FILE){mirror();refreshList();return res}
   refreshList();
-  pend.push(op);updateMode();
+  pend.push(op);updateMode();reportQueuedChange();
   if(mode==="server"&&(!stopServiceSupported||!stopSnapshot||stopSnapshot.state==="active"))flush();
   else if(op.kind==="handoff")toast(mode==="mismatch"?tMsg("viewer.hand.toast.queuedMismatch"):tMsg("viewer.hand.toast.queuedOffline"),4000);
   return res}
@@ -1800,6 +1800,7 @@ async function resync(){try{const d=await getNotes();rev=null;applyServer(d)}cat
 // 总览和命令行通过目标服务请求保存回执。浏览器只访问同源服务。
 const SAVE_PATH="/api/server/save-protection";
 const saveClientKey=`ae.${RID}.saveClient`;
+const saveAnsweredKey=`ae.${RID}.saveAnswered`;   // 本浏览器存储最近一次回执所对应的停止，同一存储的标签页共用
 const browserSaveId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("");
 const validSaveId=id=>typeof id==="string"&&/^[0-9a-f]{32}$/.test(id);
 let savePage=null,savePagePolling=false,savePageSupported=true,savePageRegistered=false,savePageReceipt=false;
@@ -1835,11 +1836,17 @@ async function registerSavePage(){
   savePageRegistered=true;
   return data.request;
 }
+// 回执之后页面又排进新改动：这次确认不再覆盖它。服务在线时通知服务；服务已退出时改动留在浏览器里，显式重新启动后补传。
+function reportQueuedChange(){
+  if(mode!=="server"||!savePage||!LS.get(saveAnsweredKey,null))return;
+  api("POST",SAVE_PATH,{...savePage,changed:true},2000).catch(()=>{});
+}
 async function pollSavePage(){
   if(!savePage||savePagePolling||!savePageSupported)return;
   savePagePolling=true;
   try{
     const request=await registerSavePage();
+    if(stopSnapshot?.state==="active"&&LS.get(saveAnsweredKey,null))LS.del(saveAnsweredKey);   // 审阅已重新启动
     if(!request||typeof request.stopId!=="string"||!validSaveId(request.token))return;
     savePageReceipt=true;
     watchReviewStop(request.stopId);
@@ -1850,6 +1857,7 @@ async function pollSavePage(){
       const saved=flushed&&mode==="server"&&savePageQueueEmpty()&&rejected===LS.get(K.rejected,null)&&localFailures===saveFailures;
       const receipt=await api("POST",SAVE_PATH,{...savePage,...request,saved},2000);
       if(receipt.reviewId!==RID)throw new Error("save-protection-identity");
+      if(saved)LS.set(saveAnsweredKey,request.stopId);
     };
     if(navigator.locks)await navigator.locks.request(`ae-flush-${RID}`,protect);
     else{await flushing;await protect()}

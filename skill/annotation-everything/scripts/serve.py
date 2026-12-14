@@ -2468,12 +2468,14 @@ class Handler(BaseHTTPRequestHandler):
     def _save_protection(self, rid: str) -> None:
         body = self._body()
         identity = {"pageId", "clientId"}
+        notice = identity | {"changed"}
         receipt = identity | {"stopId", "token", "saved"}
         if (
             not isinstance(body, dict)
-            or set(body) not in (identity, identity | {"closing"}, receipt)
+            or set(body) not in (identity, identity | {"closing"}, notice, receipt)
             or any(not isinstance(body[key], str) or not review_save.PAGE_ID.fullmatch(body[key]) for key in identity)
             or ("closing" in body and body["closing"] is not True)
+            or ("changed" in body and body["changed"] is not True)
             or (
                 set(body) == receipt
                 and (
