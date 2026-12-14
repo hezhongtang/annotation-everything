@@ -529,7 +529,7 @@ class ReviewStopTests(unittest.TestCase):
         )
         self.assertEqual(serve.probe(restarted["port"]).get("reviewId"), rid)
 
-    def stop_with_page_receipt(self, info, page, rid, stop):
+    def stop_with_page_receipt(self, info, page, rid, stop, *, saved=True, after_receipt=None):
         """Run a stop entry while the registered page answers its save request like an open tab."""
         save_path = "/api/server/save-protection"
         requests = []
@@ -546,9 +546,21 @@ class ReviewStopTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as executor:
             stopping = executor.submit(stop)
             self.assertTrue(self.wait_until(challenged), "the registered page did not receive a save request")
-            receipt = self.request(info, "POST", save_path, {**page, **requests[0], "saved": True}, rid)
+            receipt = self.request(info, "POST", save_path, {**page, **requests[0], "saved": saved}, rid)
             self.assertEqual(receipt[0], 200, receipt[2])
+            if after_receipt is not None:
+                after_receipt()
             return stopping.result(timeout=15)
+
+    def assert_save_unconfirmed(self, stopped):
+        """The stop could not confirm a registered browser storage and left the service running."""
+        result = json.loads(stopped.stdout)
+        self.assertEqual(
+            (stopped.returncode, result["state"], result["components"]["save"]["error"]),
+            (1, "incomplete", "save-protection-unconfirmed"),
+            stopped.stdout + stopped.stderr,
+        )
+        return result
 
     def test_restart_releases_the_pages_a_completed_stop_confirmed(self):
         rid = "2b" * 8
@@ -617,6 +629,150 @@ class ReviewStopTests(unittest.TestCase):
         )
         self.assertIsNone(serve.probe(restarted["port"]))
         self.assertEqual(serve.probe(host_info["port"]).get("reviewId"), host_rid)
+
+    def test_page_still_open_after_the_restart_is_asked_to_save_again(self):
+        rid = "2b" * 8
+        target = self.review("target", rid)
+        info, _ = self.start_server(target)
+        page = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        save_path = "/api/server/save-protection"
+        self.assertEqual(self.request(info, "POST", save_path, page, rid)[0], 200)
+        first = self.stop_with_page_receipt(info, page, rid, lambda: self.cli("serve.py", "stop", str(target)))
+        self.assertEqual((first.returncode, json.loads(first.stdout)["state"]), (0, "stopped"), first.stdout)
+        self.processes[0].wait(timeout=5)
+
+        restarted, _ = self.start_server(target)
+        # The tab stayed open across the restart: its periodic registration reaches the new service.
+        code, _, reply = self.request(restarted, "POST", save_path, page, rid)
+        self.assertEqual((code, reply.get("request")), (200, None), reply)
+        self.assert_save_unconfirmed(self.cli("serve.py", "stop", str(target), "--timeout", ".5"))
+        self.assertEqual(self.request(restarted, "GET", "/api/health")[0], 200)
+        final = self.stop_with_page_receipt(
+            restarted, page, rid, lambda: self.cli("serve.py", "stop", str(target), "--timeout", "3")
+        )
+        self.assertEqual((final.returncode, json.loads(final.stdout)["state"]), (0, "stopped"), final.stdout)
+
+    def test_page_registered_after_the_save_protection_still_owes_its_receipt(self):
+        rid = "b0" * 8
+        directory = self.review("late-page", rid)
+        pid_file, release = self.root / "hook.pid", self.root / "release-hook"
+        hook = self.root / "hook.py"
+        hook.write_text(
+            "import os,time\nfrom pathlib import Path\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            "deadline=time.monotonic()+8\n"
+            f"while not Path({str(release)!r}).exists() and time.monotonic()<deadline: time.sleep(.02)\n",
+            encoding="utf-8",
+        )
+        info, _ = self.start_server(directory, fsutil.join_cli([sys.executable, str(hook)]))
+        self.assertEqual(self.request(info, "POST", "/api/handoff", {"message": "hold the stop"}, rid)[0], 200)
+        self.assertTrue(self.wait_until(pid_file.exists), "hook did not start")
+        page = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        late = {"pageId": "5e" * 16, "clientId": "6f" * 16}
+        save_path = "/api/server/save-protection"
+        self.assertEqual(self.request(info, "POST", save_path, page, rid)[0], 200)
+
+        def register_late_page():
+            # The hook keeps HTTP serving after save protection passed, so another page can register.
+            self.assertTrue(
+                self.wait_until(
+                    lambda: (
+                        self.request(info, "GET", "/api/server/stop", rid=rid)[2]["stop"]["components"]["save"]["state"]
+                        == "stopped"
+                    )
+                ),
+                "save protection did not finish",
+            )
+            code, _, reply = self.request(info, "POST", save_path, late, rid)
+            self.assertEqual((code, reply.get("request")), (200, None), reply)
+            release.write_text("release", encoding="utf-8")
+
+        first = self.stop_with_page_receipt(
+            info,
+            page,
+            rid,
+            lambda: self.cli("serve.py", "stop", str(directory), "--timeout", "5"),
+            after_receipt=register_late_page,
+        )
+        self.assertEqual((first.returncode, json.loads(first.stdout)["state"]), (0, "stopped"), first.stdout)
+        self.processes[-1].wait(timeout=5)
+
+        restarted, _ = self.start_server(directory)
+        self.assert_save_unconfirmed(self.cli("serve.py", "stop", str(directory), "--timeout", ".5"))
+        # Only the late page answers: the page the finished stop confirmed is no longer waited for.
+        final = self.stop_with_page_receipt(
+            restarted, late, rid, lambda: self.cli("serve.py", "stop", str(directory), "--timeout", "3")
+        )
+        self.assertEqual((final.returncode, json.loads(final.stdout)["state"]), (0, "stopped"), final.stdout)
+
+    def test_failed_page_save_stays_unconfirmed_after_the_service_is_terminated(self):
+        rid = "2b" * 8
+        target = self.review("target", rid)
+        info, _ = self.start_server(target)
+        page = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        self.assertEqual(self.request(info, "POST", "/api/server/save-protection", page, rid)[0], 200)
+
+        # The page cannot flush its queue: the stop stays incomplete and keeps HTTP running.
+        first = self.stop_with_page_receipt(
+            info, page, rid, lambda: self.cli("serve.py", "stop", str(target), "--timeout", "3"), saved=False
+        )
+        first_result = json.loads(first.stdout)
+        self.assertEqual(
+            (first.returncode, first_result["state"], first_result["components"]["save"]["error"]),
+            (1, "incomplete", "save-protection-failed"),
+            first.stdout + first.stderr,
+        )
+        self.processes[0].terminate()
+        self.processes[0].wait(timeout=5)
+
+        restarted, _ = self.start_server(target)
+        self.assert_save_unconfirmed(self.cli("serve.py", "stop", str(target), "--timeout", ".5"))
+        final = self.stop_with_page_receipt(
+            restarted, page, rid, lambda: self.cli("serve.py", "stop", str(target), "--timeout", "3")
+        )
+        self.assertEqual((final.returncode, json.loads(final.stdout)["state"]), (0, "stopped"), final.stdout)
+
+    def test_stop_interrupted_after_the_page_receipt_keeps_waiting_for_it(self):
+        rid = "a0" * 8
+        directory = self.review("interrupted-save", rid)
+        closing = self.root / "closing"
+        program = (
+            "import sys,time;from pathlib import Path;sys.path.insert(0,sys.argv[1]);"
+            "import serve\n"
+            "class SlowClose(serve.ReviewServer):\n"
+            "    def server_close(self):\n"
+            "        Path(sys.argv[3]).write_text('closing')\n"
+            "        deadline=time.monotonic()+5\n"
+            "        while time.monotonic()<deadline: time.sleep(.02)\n"
+            "        super().server_close()\n"
+            "serve.ReviewServer=SlowClose\n"
+            "sys.exit(serve.serve(Path(sys.argv[2]),None,False,False))\n"
+        )
+        info, _ = self.start_server(directory, program=program, args=(closing,))
+        page = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        self.assertEqual(self.request(info, "POST", "/api/server/save-protection", page, rid)[0], 200)
+
+        def crash_before_the_listener_is_recorded_closed():
+            self.assertTrue(self.wait_until(closing.exists), "the stop did not reach the service exit")
+            self.processes[-1].kill()
+            self.processes[-1].wait(timeout=5)
+
+        interrupted = self.stop_with_page_receipt(
+            info,
+            page,
+            rid,
+            lambda: self.cli("serve.py", "stop", str(directory), "--timeout", "3"),
+            after_receipt=crash_before_the_listener_is_recorded_closed,
+        )
+        self.assertEqual(json.loads(interrupted.stdout)["state"], "stopping", interrupted.stdout)
+
+        # The restart cannot tell that page ever finished: the stop never reached stopped.
+        restarted, _ = self.start_server(directory)
+        self.assert_save_unconfirmed(self.cli("serve.py", "stop", str(directory), "--timeout", ".5"))
+        final = self.stop_with_page_receipt(
+            restarted, page, rid, lambda: self.cli("serve.py", "stop", str(directory), "--timeout", "3")
+        )
+        self.assertEqual((final.returncode, json.loads(final.stdout)["state"]), (0, "stopped"), final.stdout)
 
     def test_interrupted_stop_can_be_observed_and_retried_while_service_is_running(self):
         host_rid, target_rid = "1a" * 8, "2b" * 8
