@@ -6218,7 +6218,8 @@ const Presenter=(()=>{
     onGestureStart({point}){begin(point);paint()},
     // 仍按着的拖动在重新布局后已作废：从下一点重新起笔，继续跟随。
     onGestureMove({point}){if(!current)begin(point);addPoint(current.points,point);paint()},
-    onGestureEnd({point}){if(!current)return;addPoint(current.points,point);release(current);current=null},
+    // 松手点比最后一次移动更远时，停留期也要画出来；只写入不重画，线会停在松手点之前。
+    onGestureEnd({point}){if(!current)return;addPoint(current.points,point);release(current);current=null;paint()},
     onGestureCancel({reason}){
       if(reason==="page-change"||reason==="focus-exit"){reset();return}
       if(!current)return;

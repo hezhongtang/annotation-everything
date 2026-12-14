@@ -46,7 +46,7 @@ function advance(ms){
   for(const fn of pending)fn();
 }
 // 画布 2D 上下文替身。content 是自上次清空以来画上的图形，等于「这块画布上现在看得见什么」；
-// 每个图形记下位置 pts、颜色 style、透明度 alpha、线宽 width、线帽 cap 与接合 join。
+// 每个图形记下位置 pts、颜色 style、透明度 alpha、线宽 width、线帽 cap、接合 join、画法 op 与圆点半径 radius。
 Element.prototype.getContext=function(){
   if(this._2d)return this._2d;
   let path=null;
@@ -57,9 +57,9 @@ Element.prototype.getContext=function(){
     beginPath(){path={style:"",alpha:1,width:1,cap:"butt",join:"miter",pts:[]}},
     moveTo(x,y){path.pts.push([x,y])},
     lineTo(x,y){path.pts.push([x,y])},
-    arc(x,y){path.pts.push([x,y])},
-    stroke(){path.style=ctx.strokeStyle;finish()},
-    fill(){path.style=ctx.fillStyle;finish()},
+    arc(x,y,r){path.pts.push([x,y]);path.radius=r},
+    stroke(){path.style=ctx.strokeStyle;path.op="stroke";finish()},
+    fill(){path.style=ctx.fillStyle;path.op="fill";finish()},
   };
   const finish=()=>{
     Object.assign(path,{alpha:ctx.globalAlpha,width:ctx.lineWidth,cap:ctx.lineCap,join:ctx.lineJoin});
@@ -97,12 +97,18 @@ class PresenterTrailDrawingTests(unittest.TestCase):
             const [dot]=trail().content;
             assert.deepEqual(dot.pts,[[200,225]]);
             assert.deepEqual([dot.style,dot.alpha,dot.width,dot.cap],["#ff354b",1,5,"round"]);
+            assert.deepEqual([dot.op,dot.radius],["fill",2.5],"只有一个点时是实心圆点，半径为线宽的一半");
             // 拖动时连续跟随。
             for(const [x,y] of [[500,275],[700,387.5],[700,162.5]])
               layer.dispatch("pointermove",{clientX:x,clientY:y});
             const [line]=trail().content;
             assert.deepEqual(line.pts,[[200,225],[400,225],[600,337.5],[600,112.5]]);
-            assert.deepEqual([line.style,line.alpha,line.width,line.cap,line.join],["#ff354b",1,5,"round","round"]);
+            assert.deepEqual([line.op,line.style,line.alpha,line.width,line.cap,line.join],
+              ["stroke","#ff354b",1,5,"round","round"]);
+            // 松手位置要补进轨迹：快速甩动时它比最后一次移动远，否则线停在松手点之前。
+            // 稿件框 left 100、top 50、800×450；client (800, 300) 即 CSS 像素 (700, 250)。
+            layer.dispatch("pointerup",{clientX:800,clientY:300});
+            assert.deepEqual(trail().content[0].pts,[[200,225],[400,225],[600,337.5],[600,112.5],[700,250]]);
             """
         )
 
@@ -235,6 +241,30 @@ class PresenterTrailInterruptionTests(unittest.TestCase):
             assert.deepEqual([timers.size,frames.size],[0,0]);
             focusMode=true; Presenter.syncFocus(); fit(); Presenter.setTool("pointer");
             assert.deepEqual(trail().content,[]);
+            advance(5000);
+            assert.deepEqual([trail().content.length,timers.size,frames.size],[0,0,0]);
+            """
+        )
+
+    def test_page_turn_or_focus_exit_clears_strokes_that_nobody_is_drawing(self):
+        # 最常见的路径：画完松手，再去翻页或退出。这时没有手势在进行，取消手势的处理函数帮不上忙。
+        _check_trail(
+            _FOCUS_WITH_POINTER
+            + """
+            const stroke=()=>{layer.dispatch("pointerdown",{clientX:300,clientY:275});
+              layer.dispatch("pointermove",{clientX:700,clientY:275});
+              layer.dispatch("pointerup",{clientX:700,clientY:275})};
+            stroke();
+            advance(700);                                   // 第一笔已进入淡出，第二笔在停留期
+            stroke();
+            assert.ok(Math.abs(view()[0][1]-8/9)<1e-9&&view()[1][1]===1,"第一笔在淡出，第二笔在停留");
+            go(1);                                          // 翻页：没有手势在进行，两笔也都立即清掉
+            assert.deepEqual([trail().content.length,timers.size,frames.size],[0,0,0]);
+            advance(5000);
+            assert.deepEqual([trail().content.length,timers.size,frames.size],[0,0,0]);
+            stroke();
+            focusMode=false; Presenter.syncFocus();         // 退出全屏：同样立即清掉
+            assert.deepEqual([trail().content.length,timers.size,frames.size],[0,0,0]);
             advance(5000);
             assert.deepEqual([trail().content.length,timers.size,frames.size],[0,0,0]);
             """
