@@ -179,6 +179,51 @@ body.focus-mode.focus-composer #focusHint{display:none}
 #focusHandStatus:hover{background:rgba(255,255,255,.2)}
 #focusHandStatus[hidden]{display:none}
 #focusExit{font:inherit;background:transparent;color:inherit;border:1px solid var(--ae-mut);border-radius:var(--ae-radius);padding:var(--ae-gap-4) var(--ae-gap-10)}
+/* ---------- Presenter tools CSS (#246) ---------- */
+#presenterBar[hidden],#presenterStyleMenu[hidden],#presenterCursor[hidden],#presenterToolSlot[hidden],#presenterActionSlot[hidden]{display:none!important}
+#presenterBar{display:none;position:fixed;left:50%;bottom:14px;transform:translateX(-50%);z-index:7;align-items:center;gap:6px;padding:6px 10px;border-radius:14px;background:rgba(24,28,36,.92);border:1px solid rgba(255,255,255,.16);box-shadow:0 8px 28px rgba(0,0,0,.38);color:var(--ae-on-dark);font-size:var(--ae-small);backdrop-filter:blur(10px);user-select:none;width:max-content;max-width:calc(100vw - 24px)}
+body.focus-mode.presenter-eligible #focusHint{display:none}
+body.focus-mode.presenter-eligible #slide{padding:32px var(--ae-gap-24) 72px}
+body.focus-mode.presenter-eligible #presenterBar:not([hidden]){display:flex}
+body.focus-mode.focus-composer #presenterBar{display:none!important}
+#presenterBar .presenter-group{display:flex;align-items:center;gap:4px}
+#presenterBar .presenter-group+.presenter-group:not([hidden]){padding-left:8px;border-left:1px solid rgba(255,255,255,.14)}
+#presenterBar :where(.presenter-group) button{font:inherit;color:inherit;background:transparent;border:1px solid transparent;border-radius:8px;height:32px;min-width:32px;padding:0 8px;display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap;transition:background .12s ease,border-color .12s ease,color .12s ease}
+#presenterBar button:hover:not(:disabled){background:rgba(255,255,255,.12)}
+#presenterBar button:focus-visible{outline:2px solid #93c5fd;outline-offset:2px}
+#presenterBar button.presenter-btn.on,#presenterBar button[aria-pressed="true"]{background:#dcfce7;border-color:#86efac;color:#166534;font-weight:600}
+#presenterBar button.presenter-btn svg{width:20px;height:20px;display:block;flex:none}
+#presenterPage{min-width:44px;text-align:center;font-variant-numeric:tabular-nums;color:var(--ae-on-dark);padding:0 4px}
+.presenter-style-wrap{position:relative;display:inline-flex;align-items:center}
+#presenterStyleBtn{border-color:rgba(255,255,255,.16);background:rgba(255,255,255,.06);padding:0 8px}
+#presenterStyleBtn[aria-expanded="true"]{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.32)}
+.presenter-style-preview{width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.presenter-style-preview svg{width:20px;height:20px;display:block;overflow:visible}
+.presenter-style-code{font:600 11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;opacity:.92}
+.presenter-style-caret{font-size:10px;opacity:.75;line-height:1}
+#presenterStyleMenu{position:absolute;bottom:calc(100% + 10px);left:50%;transform:translateX(-50%);min-width:176px;padding:6px;border-radius:12px;background:rgba(24,28,36,.96);border:1px solid rgba(255,255,255,.18);box-shadow:0 12px 32px rgba(0,0,0,.45);display:flex;flex-direction:column;gap:4px;z-index:1}
+#presenterStyleMenu .presenter-style-item{width:100%;height:34px;justify-content:flex-start;padding:0 10px;border-radius:8px;color:var(--ae-on-dark);text-align:left}
+#presenterStyleMenu .presenter-style-item:hover{background:rgba(255,255,255,.14)}
+#presenterStyleMenu .presenter-style-name{flex:1;min-width:0}
+#presenterStyleMenu kbd{border-color:rgba(255,255,255,.28);background:rgba(255,255,255,.1);color:var(--ae-on-dark);margin-left:auto}
+#presenterExit{border-color:rgba(255,255,255,.22);padding:0 10px}
+#presenterCursor{position:fixed;left:0;top:0;pointer-events:none;z-index:6;will-change:transform}
+#presenterCursor svg{width:100%;height:100%;display:block;overflow:visible;filter:drop-shadow(0 1.5px 3px rgba(0,0,0,.32))}
+body.focus-mode.presenter-eligible #toast{bottom:76px;pointer-events:none}
+@media(max-width:680px){
+  #presenterBar{flex-wrap:wrap;justify-content:center}
+  #presenterBar #focusHandStatus{order:1;flex-basis:100%;max-width:100%}
+  body.focus-mode.presenter-eligible:has(#focusHandStatus:not([hidden])) #slide{padding-bottom:106px}
+  body.focus-mode.presenter-eligible:has(#focusHandStatus:not([hidden])) #toast{bottom:110px}
+}
+@media(max-width:540px){
+  #presenterBar button{padding:0 4px}
+  #presenterBar .presenter-group{gap:1px}
+  #presenterBar .presenter-group+.presenter-group:not([hidden]){padding-left:4px}
+  #presenterPage{min-width:0;padding:0}
+  #presenterStyleMenu{left:auto;right:-20px;transform:none}
+}
+/* ---------- Presenter annotations CSS (#248) ---------- */
 @media(max-width:1200px){
   #modeSwitch{position:static;transform:none}
   header:has(#modeSwitch:not([hidden])) h1{max-width:none}
@@ -190,7 +235,7 @@ body.focus-mode.focus-composer #focusHint{display:none}
   body.script-off #scriptHandle{writing-mode:horizontal-tb;flex:none;border-top:1px solid var(--ae-line);padding:var(--ae-gap-6)}body.script-off #reportPane{flex:1}
   #statusbar #stat{margin-left:0}#statusbar #localeLabelText{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
   #nform .row{gap:var(--ae-gap-4)}.form .sk{flex:1 1 120px;min-width:100px}.form select,.form button{padding:var(--ae-gap-4) var(--ae-gap-6)}
-  body.focus-mode #slide{padding:var(--ae-gap-28) var(--ae-space) 50px}body.focus-mode #reportPane{min-height:0}#focusHint{flex-wrap:wrap;gap:var(--ae-gap-6)}
+  body.focus-mode #slide{padding:var(--ae-gap-28) var(--ae-space) 50px}body.focus-mode.presenter-eligible #slide{padding:var(--ae-gap-28) var(--ae-space) 68px}body.focus-mode #reportPane{min-height:0}#focusHint{flex-wrap:wrap;gap:var(--ae-gap-6)}#presenterBar{padding:5px 8px;gap:4px}
 }
 @media(max-width:600px){
   header{height:auto;min-height:48px;flex-wrap:wrap;padding:var(--ae-gap-6)}
@@ -737,14 +782,36 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
 <div id="alwaysRows"></div><p><button id="alwaysAdd" data-title="viewer.always.addTitle"><span data-msg="viewer.always.add">添加一个</span><kbd>↵</kbd></button></p></div></div></div>
 <div class="modal" id="batches"><div class="dlg"><div class="bar"><h2 data-msg="viewer.batch.title">处理记录</h2><span class="hint" id="batchSum"></span><label id="currentTaskToggleRow" hidden><input type="checkbox" role="switch" id="currentTaskToggle" aria-controls="batchCurrentDetail"><span data-msg="viewer.batch.currentToggle">当前任务详情</span></label><button data-close><span data-msg="viewer.batch.close">关闭</span><kbd>Esc</kbd></button></div>
 <div class="pad" id="batchList"></div></div></div>
+<div id="presenterBar" role="toolbar" data-aria="viewer.presenter.bar" hidden>
+  <div class="presenter-group" data-presenter-group="nav">
+    <button id="presenterPrev" type="button" data-title="viewer.prevTitle" data-p-key="←" data-aria="viewer.prev"><span aria-hidden="true">←</span></button>
+    <span id="presenterPage" aria-live="polite"></span>
+    <button id="presenterNext" type="button" data-title="viewer.nextTitle" data-p-key="→" data-aria="viewer.next"><span aria-hidden="true">→</span></button>
+  </div>
+  <div class="presenter-group" data-presenter-group="pointer">
+    <button id="presenterPointerBtn" class="presenter-btn" type="button" aria-pressed="false" data-title="viewer.presenter.pointerTitle" data-p-key="M" data-aria="viewer.presenter.pointer"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3l11 7.2-4.6.8 2.2 4.3-2.1 1.1-2.2-4.3-2.9 3.1z"/></svg></button>
+    <div class="presenter-style-wrap">
+      <button id="presenterStyleBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="presenterStyleMenu" data-aria="viewer.presenter.style"></button>
+      <div id="presenterStyleMenu" role="menu" data-aria="viewer.presenter.styleMenu" hidden></div>
+    </div>
+  </div>
+  <div class="presenter-group" id="presenterToolSlot" data-presenter-slot="tools" hidden></div>
+  <div class="presenter-group" id="presenterActionSlot" data-presenter-slot="actions" hidden></div>
+  <div id="presenterExitGroup" class="presenter-group" data-presenter-group="exit">
+    <button id="presenterExit" type="button" data-msg="viewer.layout.exit"></button>
+  </div>
+</div>
+<div id="presenterCursor" aria-hidden="true" hidden></div>
 <div id="toast"></div>
 <div class="modal" id="help"><div class="dlg"><div class="pad">__INTRO__<div class="keys" data-ae-lang="zh-CN">快捷键：← → 翻页，Home / End 首末页；L 跳到上次批注的页；H 说明，N 全部批注，A 交给 Agent，J 处理记录（每次交给 Agent 算一批：解决了几条、处理摘要；先改后审的批次分初改、复核两段，可在这里请求复核或直接定稿），P 在报告上标注，C 写批注，K 填技能，G 常驻技能（每条批注按范围都让 Agent 先调用）；Esc 关闭或取消。<br>通过顶部按钮停止审阅，按 Esc 取消确认。<br>布局：[ 切换侧栏，] 切换讲稿，\ 切换底部面板；F 全屏专注。全屏里 C 打开浮动输入框，⌘/Ctrl + ↵ 添加，或点「添加并交给 Agent 改稿」直接交出本次审阅内所有可提交批注；P 标注，S 风格优化，← → 翻页，选中文字后 D / R / C 照常可用；Esc 先关闭浮层，再退出全屏。输入框聚焦时不触发布局快捷键。<br>
+全屏演示工具：逐页稿件全屏下显示底部居中悬浮工具栏；M 开关演示指针，1 / 4 / 6 直切三款指针（01 经典朱红、04 珊瑚折纸、06 蓝色飞翼），点击当前款向上展开其余款式；演示操作不写入批注。<br>
 在报告上标注（P）：进入标注后，在报告上<b>单击</b>放一个点，或<b>按住拖动</b>框选一块区域（像截图那样），再写意见。点和框都可以直接拖动，框拖右下角可调大小；点一下弹出这条批注的编辑、标为已处理、去掉标注、删除；鼠标移到批注列表上，对应标注会高亮。已有的批注在「编辑」里可以补标注或重新标注。<br>
 风格优化（S）：选范围——1 整页、2 标注处（用刚放的点或框；还没有就进入标注）；可写想要的方向（不写也行），再添加批注。<br>
 「技能」：某条批注需要特定技能（skill）才能改好时填上，多个用逗号分隔；Agent 处理这条前会先调用它们。候选来自技能目录和用过的技能，会参考当前审阅和批注给出建议；可查看全部，或按名称、说明搜索，用上下方向键和回车选择；搜不到时会说明没有匹配的技能。技能名称和说明始终用目录里的原文，不随界面语言改写。<br>
 选中报告或讲稿里的文字后：D 删除这段（再按一次 D 或 ↵ 确认，防止打字时误触），R 改为…（在弹出的框里改好按 ↵），C 以它为引用写批注；另一侧同一页有相同或相近的句子时会提示「同时改」（默认勾选，B 切换）。写批注时 ⌘/Ctrl + ↵ 添加。<br>
 批注保存：用本地服务打开（地址是 http://127.0.0.1:端口）时，每次改动自动写入审阅目录的 notes.json，Agent 可直接读取；直接双击打开 HTML 时批注只存在本浏览器，用「复制全部」或「下载」交给 Agent。</div>
 <div class="keys" data-ae-lang="en" hidden>Shortcuts: ← → change page, Home / End for the first and last page; L jumps to the page of the last annotation; H help, N all annotations, A hand to the agent, J processing history (each hand-off counts as one batch: how many it solved and its summary; a draft-then-review batch splits into a draft stage and a review stage, and you can ask for the review or finalize it here), P annotate on the report, C write an annotation, K fill in skills, G standing skills (every annotation asks the agent to call them first, by scope); Esc closes or cancels.<br>Use the top button to stop the review. Press Esc to cancel the confirmation.<br>Layout: [ toggles the sidebar, ] toggles speaker notes, and \ toggles the bottom panel; F enters focus mode. In focus mode, C opens the floating composer and ⌘/Ctrl + ↵ adds an annotation, or click "Add and hand to agent" to submit all ready annotations in this review without leaving focus mode; P marks the report, S opens Style, ← → changes page, and D / R / C work on selected text. Esc closes the current overlay before leaving focus mode. Layout shortcuts do not run while typing.<br>
+Full-screen presentation tools: paged reviews show a bottom-center floating toolbar in focus mode; M toggles the presentation pointer, 1 / 4 / 6 switch directly among the three styles (01 Classic Vermilion, 04 Coral Origami, 06 Blue Wing), and clicking the current style opens the others upward; presentation actions never create or edit annotations.<br>
 Annotate on the report (P): once you are in marking mode, <b>click</b> on the report to drop a pin, or <b>hold and drag</b> to select an area (like a screenshot), then write your request. Pins and areas can both be dragged, and an area is resized from its bottom-right corner; click one to edit that annotation, mark it resolved, remove the mark or delete it; hover an annotation in the panel and its mark lights up. An existing annotation can be given a mark, or re-annotated, from Edit.<br>
 Style (S): choose a scope — 1 whole page, 2 at the mark (the pin or area you just placed; if there is none, marking mode starts); you can write the direction you want (or leave it empty), then add the annotation.<br>
 "Skills": when an annotation needs a particular skill to be done well, fill it in and separate several with commas; the agent calls them before handling this annotation. Candidates come from the skill catalog and the skills already used, with suggestions based on the current review and its annotations; you can see them all, or search by name or description, and choose with the arrow keys and Enter; when nothing matches it says so. Skill names and descriptions always stay as the catalog has them and are not rewritten for the interface language.<br>
@@ -940,6 +1007,7 @@ function applyLocale(){
   renderArchiveBanners();
   renderOverview();
   applyLayout();
+  Presenter.syncToolbar();
   analysisRenderKey="";analysisRoute();
 }
 $("localePick").addEventListener("change",()=>{
@@ -1033,14 +1101,14 @@ function applyLayout(){
 function setDrawer(name,on){drawerPrefs[name]=on;LS.set(K.layout,drawerPrefs);applyLayout()}
 document.querySelectorAll("[data-layout-toggle]").forEach(b=>b.addEventListener("click",()=>setDrawer(b.dataset.layoutToggle,!drawerOpen(b.dataset.layoutToggle))));
 function openComposer(input="ntext"){
-  if(focusMode){focusComposer=true;document.body.classList.add("focus-composer")}
+  if(focusMode){Presenter.closeMenu();focusComposer=true;document.body.classList.add("focus-composer")}
   else if(!drawerOpen("panel"))setDrawer("panel",true);
   $(input).focus();autoGrow();
 }
 function closeComposer(){saveDraft();focusComposer=false;document.body.classList.remove("focus-composer");if($("nform").contains(document.activeElement))document.activeElement.blur()}
 function applyFocus(on){
   focusMode=on;document.body.classList.toggle("focus-mode",on);$("focusBtn").setAttribute("aria-pressed",String(on));
-  closeComposer();fit();if(typeof renderAddHand==="function")renderAddHand();
+  closeComposer();Presenter.syncFocus();fit();if(typeof renderAddHand==="function")renderAddHand();
 }
 async function toggleFocus(on=!focusMode){
   if(on){
@@ -1062,7 +1130,7 @@ document.addEventListener("fullscreenchange",()=>{
   if(keepFocusOnExit||focusLayerOpen()){keepFocusOnExit=false;if(focusLayerOpen())closeFocusLayer();return}
   applyFocus(false);
 });
-function focusLayerOpen(){return !!document.querySelector(".modal.on,#skillList.on,#selbar.on,#repbox.on,#pinpop.on,#stylemenu.on")||markMode||focusComposer}
+function focusLayerOpen(){return !!document.querySelector(".modal.on,#skillList.on,#selbar.on,#repbox.on,#pinpop.on,#stylemenu.on")||Presenter.isMenuOpen()||markMode||focusComposer}
 function closeFocusLayer(){
   if($("skillList").classList.contains("on")){hideSkillList();return}
   const modal=[...document.querySelectorAll(".modal.on")].pop();
@@ -1070,6 +1138,7 @@ function closeFocusLayer(){
   if($("selbar").classList.contains("on")||$("repbox").classList.contains("on")){hideSelbar();sel=null;clearSelection();if(document.activeElement)document.activeElement.blur();return}
   if($("pinpop").classList.contains("on")){closePinPop();return}
   if($("stylemenu").classList.contains("on")){closeStyleMenu();return}
+  if(Presenter.isMenuOpen()){Presenter.closeMenu();return}
   if(markMode){setMarkMode(false);return}
   if(focusComposer)closeComposer();
 }
@@ -1090,6 +1159,9 @@ ${RCSS}
 /* 报告的 html / body 规则被改写到 :host / #ae-stage 上：只保留文字、颜色、背景这类效果，布局属性一律复位，免得幻灯片被挤偏、裁掉 */
 :host{margin:0!important;padding:0!important;border:0!important;width:auto!important;height:auto!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;position:static!important;inset:auto!important;transform:none!important;zoom:1!important;overflow:visible!important}
 #ae-stage{margin:0!important;padding:0!important;border:0!important;display:block!important;position:relative!important;inset:auto!important;width:1280px!important;height:720px!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;overflow:visible!important;float:none!important;columns:auto!important;zoom:1!important;box-sizing:content-box!important;transform-origin:0 0!important}
+#ae-presenter-layer,#ae-presenter-layer canvas{all:initial!important;position:absolute!important;inset:0!important;display:block!important;width:100%!important;height:100%!important;pointer-events:none!important;user-select:none!important;touch-action:none!important}
+#ae-presenter-layer{z-index:10!important}
+#ae-presenter-layer[hidden]{display:none!important}
 .ae-frame{position:relative;overflow:hidden;box-shadow:0 2px 14px rgba(0,0,0,.35);background:#fff}
 #ae-stage.markmode,#ae-stage.markmode *{cursor:crosshair}
 #ae-stage a{cursor:pointer}
@@ -1214,7 +1286,7 @@ function fit(){const slide=$("slide"),style=getComputedStyle(slide),b=slide.getB
   const k=DOCX?Math.max(.05,Math.min(1.6,(w-24)/sz.w)):Math.max(.01,Math.min((w-24)/sz.w,(h-24)/sz.h));
   stage.style.setProperty("width",sz.w+"px","important");stage.style.setProperty("height",H+"px","important");
   frame.style.width=sz.w*k+"px";frame.style.height=H*k+"px";frame.style.margin=DOCX?"12px 0":"";stage.style.transform=`scale(${k})`;
-  stage.style.setProperty("--ae-pin",(24/k).toFixed(1)+"px");if(VIDEO)videoLayout()}   // 标点在屏幕上始终约 24px，缩小了也好点、好拖；视频覆盖层跟着布局变
+  stage.style.setProperty("--ae-pin",(24/k).toFixed(1)+"px");if(VIDEO)videoLayout();Presenter.syncLayout()}   // 标点在屏幕上始终约 24px，缩小了也好点、好拖；视频覆盖层跟着布局变
 
 // ---------- DOCX：分页可信度、限制清单、本页结构、只读段落 ----------
 function docxKinds(codes){return String(codes).split(",").filter(Boolean).map(c=>tMsg("docx.kind."+c)).join(uiLocale==="en"?", ":"、")}
@@ -2940,6 +3012,7 @@ function markBtnLabel(){const b=$("pinBtn"),rn=markMode&&remarkId?notes.find(n=>
   if(label)label.textContent=markMode?(rn?tMsg("viewer.markRehint",{title:clip(noteSummary(rn),12)}):tMsg("viewer.markHint")):tMsg("viewer.markPin")}
 function setMarkMode(on){if(on&&(docxBlocked()||pptxBlocked()||videoBlocked())){docxBlocked()?docxBlockToast():pptxBlocked()?pptxBlockToast():videoBlockToast();return}
   if(on&&typeof videoCompareClose==="function")videoCompareClose();
+  if(on)Presenter.setTool("off");
   markMode=on;stage.classList.toggle("markmode",on);const b=$("pinBtn");b.classList.toggle("on",on);
   markBtnLabel();
   if(on)toast(remarkId?tMsg("viewer.markRemarkToast"):tMsg("viewer.markToast"),3000);
@@ -2971,11 +3044,13 @@ function armDelete(on){delArmed=on;const b=$("selbar").querySelector('[data-sel=
   label.textContent=on?tMsg("viewer.sel.confirmDelete",{key:"D"}):tMsg("viewer.sel.delete");
   b.style.background=on?"var(--ae-danger-bg)":""}
 function clearSelection(){try{getSelection().removeAllRanges();if(sr.getSelection)sr.getSelection().removeAllRanges()}catch(e){}}
-document.addEventListener("mousedown",e=>{if(!$("selbar").contains(e.target)&&!$("repbox").contains(e.target))hideSelbar();
+// 演示层会阻止兼容的 mousedown，外点关闭需要直接监听 pointerdown。
+document.addEventListener("pointerdown",e=>{if(!$("selbar").contains(e.target)&&!$("repbox").contains(e.target))hideSelbar();
   if(!$("pinpop").contains(e.target))closePinPop();
   if(!$("stylemenu").contains(e.target)&&e.target.id!=="styleBtn"&&!e.target.closest("#styleBtn"))closeStyleMenu()});
 document.addEventListener("mousedown",e=>{pptxDown=e.button===0?{x:e.clientX,y:e.clientY}:null});   // PPT 元素点击：区分单击与拖动/拖选
 document.addEventListener("mouseup",e=>{
+  if(Presenter.getTool()!=="off"&&$("slide").contains(e.target))return;
   if($("selbar").contains(e.target)||$("repbox").contains(e.target)||markMode)return;
   const got=selectedText(e);
   if(!got){if(PPTX)pptxClickSelect(e);return}
@@ -3206,7 +3281,7 @@ $("nlist").addEventListener("click",e=>{if(e.target.closest("button,textarea,inp
   flash(pinEl(c.dataset.note))});
 
 // ---------- 风格优化：范围菜单、框选模式、位置线索 ----------
-function openStyleMenu(){const m=$("stylemenu"),b=$("styleBtn").getBoundingClientRect();m.classList.add("on");
+function openStyleMenu(){Presenter.closeMenu();const m=$("stylemenu"),b=$("styleBtn").getBoundingClientRect();m.classList.add("on");
   const x=focusMode&&!focusComposer?innerWidth/2:b.left+b.width/2,y=focusMode&&!focusComposer?innerHeight-90:b.top;
   place(m,x,y-m.getBoundingClientRect().height-30)}
 function closeStyleMenu(){$("stylemenu").classList.remove("on")}
@@ -4484,7 +4559,7 @@ function render(){
     ${p.next?`<div class="lab" data-msg="viewer.scriptNext">${tMsg("viewer.scriptNext")}</div><div class="next" lang="">${p.next}</div>`:""}${qa}`;
   stashEdit();
   editingId=null;if(markMode)setMarkMode(false);closeStyleMenu();hideSelbar();closePinPop();sel=null;loadDraft();refreshList(true);$("script").scrollTop=0;
-  LS.set(K.page,i+1);updateNavBack()}
+  LS.set(K.page,i+1);updateNavBack();Presenter.syncPage()}
 const navHistory=[];let skipNavHistory=false;
 function updateNavBack(){const b=$("prevBack");if(b)b.disabled=!navHistory.length}
 function go(k){k=Math.max(0,Math.min(N-1,k));if(k===i)return;if(!skipNavHistory&&P[i]){if(navHistory[navHistory.length-1]!==i)navHistory.push(i);if(navHistory.length>40)navHistory.shift()}if(focusMode)closeComposer();else saveDraft();i=k;render()}
@@ -4519,6 +4594,7 @@ document.addEventListener("keydown",e=>{
     if(k==="b"&&sel&&sel.pair){e.preventDefault();$("pairOn").checked=!$("pairOn").checked;syncPair();return}
     if(e.key==="Escape"){hideSelbar();sel=null;return}}
   if(document.querySelector(".modal.on")&&e.key!=="Escape")return;
+  if(typeof Presenter!=="undefined"&&Presenter.keydown(e,k))return;
   if(k==="["||k==="]"||k==="\\"){e.preventDefault();const name=k==="["?"side":k==="]"?"script":"panel";setDrawer(name,!drawerOpen(name));return}
   if(k==="f"){e.preventDefault();toggleFocus();return}
   if(k==="a"){e.preventDefault();openHand();return}   // 交给 Agent（有待复核的批次时，弹窗顶部可请求复核或定稿）
@@ -4859,7 +4935,8 @@ function analysisRoute(){
   $("analysisQueue").hidden=FILE||!analysisSupported;$("analysisQueue").textContent=tMsg("viewer.analysis.queue",{waiting:analysisQueue.submitted||0,processing:analysisQueue.claimed||0});
   if(location.hash==="#analysis"&&!shown&&(FILE||analysisChecked)&&!analysisUpgradeShown)showAnalysisUpgrade(FILE?"viewer.analysis.fileUnavailable":"viewer.analysis.upgrade");
   if(shown){if(markMode)setMarkMode(false);hideSelbar();closeStyleMenu();renderAnalysis();if(!analysisBusy)loadAnalyses()}
-  else requestAnimationFrame(fit)
+  else requestAnimationFrame(fit);
+  Presenter.syncFocus();
 }
 let analysisUpgradePoll=null;
 function showAnalysisUpgrade(key){
@@ -5792,6 +5869,7 @@ function overviewRoute(event){
   if(shown&&event){saveDraft();document.querySelectorAll(".modal.on").forEach(el=>el.classList.remove("on"))}
   document.body.classList.toggle("overview-mode",shown);$("overview").hidden=!shown;
   if(shown){renderOverview();loadOverview()}else requestAnimationFrame(fit);
+  Presenter.syncFocus();
 }
 $("overviewBack").onclick=()=>{location.hash=""};
 $("overviewRefresh").onclick=loadOverview;
@@ -5862,6 +5940,223 @@ if(PRIVATE&&!FILE){
     if(hasPrivateUnsaved()){e.preventDefault();e.returnValue=""}
   });
 }
+
+// ---------- Presenter core (#246) ----------
+const Presenter=(()=>{
+  const bar=$("presenterBar"),menu=$("presenterStyleMenu"),picker=$("presenterStyleBtn"),cursor=$("presenterCursor");
+  const styles=new Map(),tools=new Map(),actions=new Map(),listeners=new Map();
+  let active=false,tool="off",styleId="01",pageKey=null,gesture=null,mouse=null;
+  function on(type,fn){
+    if(!listeners.has(type))listeners.set(type,[]);
+    listeners.get(type).push(fn);
+  }
+  function emit(type,data){for(const fn of listeners.get(type)||[])fn(data)}
+  function isEligible(){return !VIDEO&&P.length>0&&!overviewShown()&&!analysisShown()}
+  function currentKey(){const p=P[i];return p.stable&&p.key?"k:"+p.key:"n:"+p.n}
+
+  // 仅注册模板内可信图形。预览和实际指针复用图形，热点以显示尺寸的 CSS 像素计。
+  function pointer(id,key,fill,fold){
+    const points=fold?"0,0 53,35 25,39 6,58":"0,0 48,32 29,34 40,53 30,59 19,39 6,53";
+    const viewBox="-7 -7 68 68",tip=60*7/68;
+    styles.set(id,{id,key,nameKey:"viewer.presenter.style."+id,width:60,height:60,viewBox,hotspot:{x:tip,y:tip},
+      svg:`<svg viewBox="${viewBox}" aria-hidden="true"><polygon points="${points}" fill="${fill}"/>
+        ${fold?`<polygon points="0,0 25,39 6,58" fill="${fold}"/>`:""}
+        <polygon points="${points}" fill="none" stroke="#ffffff" stroke-width="5" stroke-linejoin="round"/></svg>`});
+  }
+  pointer("01","1","#fa384d");
+  pointer("04","4","#ff7054","#d62244");
+  pointer("06","6","#3065fc","#17379c");
+  const getPointerStyle=()=>styles.get(styleId);
+  const label=s=>s.id+" "+(s.nameKey?tMsg(s.nameKey):s.name);
+  const preview=s=>`<span class="presenter-style-preview">${s.svg}</span><span class="presenter-style-code">${escH(s.id)}</span>`;
+  function closeMenu(){
+    if(menu.contains(document.activeElement))picker.focus();
+    menu.hidden=true;picker.setAttribute("aria-expanded","false");
+  }
+  function openMenu(){
+    if(!active)return;
+    menu.replaceChildren();
+    for(const s of styles.values()){
+      if(s.id===styleId)continue;
+      const b=document.createElement("button");
+      b.type="button";b.className="presenter-style-item";b.dataset.styleId=s.id;
+      b.setAttribute("role","menuitem");b.setAttribute("aria-label",label(s));
+      b.innerHTML=preview(s)+`<span class="presenter-style-name">${escH(s.nameKey?tMsg(s.nameKey):s.name)}</span>`+
+        (s.key?`<kbd>${escH(s.key)}</kbd>`:"");
+      b.onclick=()=>selectPointerStyle(s.id);
+      menu.append(b);
+    }
+    menu.hidden=false;picker.setAttribute("aria-expanded","true");
+    menu.firstElementChild?.focus();
+  }
+  function selectPointerStyle(id){
+    if(!active||!styles.has(id))return;
+    styleId=id;setTool("pointer");
+  }
+  function syncToolbar(){
+    if(!active)return;
+    const s=getPointerStyle();
+    picker.innerHTML=preview(s)+'<span class="presenter-style-caret" aria-hidden="true">▴</span>';
+    picker.title=tMsg("viewer.presenter.styleTitle",{name:label(s)});
+    picker.setAttribute("aria-label",tMsg("viewer.presenter.style")+" "+label(s));
+    $("presenterPage").textContent=tMsg("viewer.presenter.pageStat",{page:i+1,total:N});
+    $("presenterPrev").disabled=i===0;$("presenterNext").disabled=i===N-1;
+    for(const item of [...tools.values(),...actions.values()]){
+      const b=item.button;
+      if(item.labelKey)b.setAttribute("aria-label",tMsg(item.labelKey));
+      if(item.titleKey)b.title=tMsg(item.titleKey,{key:item.key?.toUpperCase()});
+      if(tools.has(item.id))b.setAttribute("aria-pressed",String(item.id===tool));
+      if(item.isDisabled)b.disabled=item.isDisabled();
+    }
+  }
+  function register(item,action){
+    const slot=$(action?"presenterActionSlot":"presenterToolSlot"),button=document.createElement("button");
+    button.type="button";button.className="presenter-btn";button.innerHTML=item.iconSvg;
+    button.setAttribute(action?"data-presenter-action":"data-presenter-tool",item.id);
+    button.onclick=()=>{closeMenu();if(action)item.onClick();else toggleTool(item.id);syncToolbar()};
+    (action?actions:tools).set(item.id,{...item,button});
+    slot.append(button);slot.hidden=false;syncToolbar();
+  }
+  tools.set("pointer",{id:"pointer",key:"m",button:$("presenterPointerBtn")});
+  $("presenterPointerBtn").onclick=()=>toggleTool("pointer");
+  $("presenterPrev").onclick=()=>go(i-1);
+  $("presenterNext").onclick=()=>go(i+1);
+  $("presenterExit").onclick=()=>toggleFocus(false);
+  picker.onclick=()=>menu.hidden?openMenu():closeMenu();
+  document.addEventListener("pointerdown",e=>{
+    if(!menu.hidden&&!picker.contains(e.target)&&!menu.contains(e.target))closeMenu();
+  },true);
+  function keydown(e,k){
+    if(!active||focusComposer||e.shiftKey||e.defaultPrevented||
+      document.querySelector(".modal.on,#skillList.on,#selbar.on,#repbox.on,#pinpop.on,#stylemenu.on"))return false;
+    if(!menu.hidden&&(k==="arrowup"||k==="arrowdown")){
+      const items=[...menu.children],j=items.indexOf(document.activeElement);
+      items[(j+items.length+(k==="arrowup"?-1:1))%items.length]?.focus();e.preventDefault();return true;
+    }
+    const style=[...styles.values()].find(s=>s.key===k),target=[...tools.values()].find(t=>t.key===k);
+    if(!style&&!target)return false;
+    e.preventDefault();
+    if(!e.repeat){if(style)selectPointerStyle(style.id);else toggleTool(target.id)}
+    return true;
+  }
+
+  // 图层与缩放舞台并列。手势给出归一化稿件坐标，画布上下文使用 CSS 像素。
+  const layer=document.createElement("div"),canvases=new Map();
+  layer.id="ae-presenter-layer";layer.hidden=true;layer.setAttribute("aria-hidden","true");
+  frame.append(layer);
+  for(const name of ["marks","trail"]){
+    const canvas=document.createElement("canvas");
+    canvases.set(name,canvas);layer.append(canvas);
+  }
+  function clientToNorm(x,y){
+    const r=frame.getBoundingClientRect(),u=(x-r.left)/r.width,v=(y-r.top)/r.height;
+    return {x:Math.min(1,Math.max(0,u)),y:Math.min(1,Math.max(0,v)),inside:u>=0&&u<=1&&v>=0&&v<=1};
+  }
+  function normToCanvas(point,canvas){return {x:point.x*canvas.width/ratio,y:point.y*canvas.height/ratio}}
+  let ratio=1;
+  function syncLayout(){
+    if(!active)return;
+    const r=frame.getBoundingClientRect();
+    ratio=window.devicePixelRatio||1;
+    for(const canvas of canvases.values()){
+      const w=Math.round(r.width*ratio),h=Math.round(r.height*ratio);
+      if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+      canvas.getContext("2d").setTransform(ratio,0,0,ratio,0,0);
+    }
+    emit("layout",{pageKey});positionCursor();
+  }
+  function positionCursor(){
+    const visible=active&&tool==="pointer"&&mouse&&document.elementFromPoint(mouse.x,mouse.y)===$("host")&&clientToNorm(mouse.x,mouse.y).inside;
+    // 键盘启用时鼠标可能尚未移动。仅在箭尖已定位、演示指针可见时隐藏系统光标。
+    if(tool==="pointer")layer.style.setProperty("cursor",visible?"none":"auto","important");
+    cursor.hidden=!visible;
+    if(!visible)return;
+    const s=getPointerStyle();
+    cursor.style.transform=`translate(${mouse.x-s.hotspot.x}px,${mouse.y-s.hotspot.y}px)`;
+  }
+  function trackPointer(e){
+    if(!active||e.isPrimary===false)return;
+    mouse={x:e.clientX,y:e.clientY};positionCursor();
+  }
+  function forgetPointer(){mouse=null;positionCursor()}
+  document.addEventListener("pointermove",trackPointer,true);
+  layer.addEventListener("pointerenter",trackPointer);
+  layer.addEventListener("pointerleave",forgetPointer);
+  function cancel(reason){
+    if(!gesture)return;
+    const g=gesture;gesture=null;
+    if(layer.hasPointerCapture?.(g.id))layer.releasePointerCapture(g.id);
+    g.handler.onGestureCancel?.({pageKey:g.pageKey,point:g.point,reason});
+  }
+  layer.addEventListener("pointerdown",e=>{
+    if(!active||tool==="off"||gesture||e.button!==0||e.isPrimary===false)return;
+    const point=clientToNorm(e.clientX,e.clientY);
+    if(!point.inside)return;
+    trackPointer(e);e.preventDefault();layer.setPointerCapture(e.pointerId);
+    gesture={id:e.pointerId,handler:tools.get(tool),pageKey,point};
+    gesture.handler.onGestureStart?.({pageKey,point});
+  });
+  layer.addEventListener("pointermove",e=>{
+    if(!gesture||gesture.id!==e.pointerId)return;
+    if(e.buttons!==undefined&&!(e.buttons&1)){cancel("buttons");return}
+    gesture.point=clientToNorm(e.clientX,e.clientY);
+    gesture.handler.onGestureMove?.({pageKey,point:gesture.point});
+  });
+  layer.addEventListener("pointerup",e=>{
+    if(!gesture||gesture.id!==e.pointerId)return;
+    const g=gesture;gesture=null;
+    g.handler.onGestureEnd?.({pageKey,point:clientToNorm(e.clientX,e.clientY)});
+  });
+  for(const type of ["pointercancel","lostpointercapture"])layer.addEventListener(type,e=>{
+    if(gesture?.id===e.pointerId)cancel(type);
+  });
+  addEventListener("blur",()=>{cancel("blur");forgetPointer()});
+  function setTool(id){
+    if(id!=="off"&&(!active||!tools.has(id)||drag))return;
+    closeMenu();
+    if(id!=="off"&&markMode)setMarkMode(false);
+    const from=tool;
+    if(from!==id)cancel("tool-change");
+    tool=id;
+    layer.style.setProperty("pointer-events",id==="off"?"none":"auto","important");
+    layer.style.setProperty("cursor",tools.get(id)?.cursor||"auto","important");
+    if(id==="pointer"){
+      const s=getPointerStyle();
+      cursor.innerHTML=s.svg;cursor.style.width=s.width+"px";cursor.style.height=s.height+"px";
+    }
+    positionCursor();syncToolbar();
+    if(from!==id)emit("tool-change",{from,to:id,pageKey});
+  }
+  function toggleTool(id){setTool(id===tool?"off":id)}
+  function syncFocus(){
+    const enabled=focusMode&&isEligible();
+    if(enabled===active)return;
+    if(!enabled){cancel("focus-exit");setTool("off");mouse=null}
+    active=enabled;
+    document.body.classList.toggle("presenter-eligible",active);
+    bar.hidden=layer.hidden=!active;
+    // 演示工具栏会隐藏原全屏提示条，复用同一个批次状态按钮及其点击行为。
+    $(active?"presenterExitGroup":"focusExit").before($("focusHandStatus"));
+    if(active){pageKey=currentKey();syncToolbar()}
+    emit(active?"focus-enter":"focus-exit",{pageKey});
+  }
+  function syncPage(){
+    if(!active||currentKey()===pageKey)return;
+    closeMenu();cancel("page-change");
+    const fromKey=pageKey;pageKey=currentKey();
+    emit("page-change",{fromKey,toKey:pageKey});syncToolbar();
+  }
+  return {syncFocus,syncPage,syncLayout,syncToolbar,isEligible,keydown,openMenu,closeMenu,isMenuOpen:()=>!menu.hidden,
+    getPointerStyle,listPointerStyles:()=>[...styles.values()],registerPointerStyle:s=>styles.set(s.id,s),selectPointerStyle,
+    registerTool:item=>register(item,false),registerAction:item=>register(item,true),
+    setPointerGestureHandler:handler=>Object.assign(tools.get("pointer"),handler),
+    setTool,toggleTool,getTool:()=>tool,getPageKey:()=>pageKey,getCanvas:name=>canvases.get(name),on,clientToNorm,normToCanvas};
+})();
+// ---------- Presenter core end ----------
+// ---------- Presenter pointer trail (#247) ----------
+// ---------- Presenter pointer trail end ----------
+// ---------- Presenter page marks (#248) ----------
+// ---------- Presenter page marks end ----------
 
 (async function init(){
   if(PRIVATE&&FILE){renderPrivateFileBlocked();return}

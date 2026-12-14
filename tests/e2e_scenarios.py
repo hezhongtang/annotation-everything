@@ -57,7 +57,7 @@ SCENARIOS: list[Scenario] = [
     Scenario(
         parallel_safe=True,
         id="focus-mode",
-        title="全屏专注：复用输入框添加批注、标注与风格、选区操作、翻页、Esc 分层退出及 CSS 退路",
+        title="全屏专注：演示指针与款式、复用输入框添加批注、标注与风格、选区操作、翻页、Esc 分层退出及 CSS 退路",
         fixture="fixtures/sample 合成审阅；原生全屏与强制不可用的 Fullscreen API",
         isolation="独立临时审阅目录与浏览器上下文",
     ),

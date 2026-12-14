@@ -35,7 +35,7 @@ uv run --no-project --with playwright python tests/e2e_browser.py --skills-only 
 | 改造前的段落（tests/e2e_browser.py） | 新场景 ID | 旧局部参数 |
 | --- | --- | --- |
 | `console_layout_checks`（#118 抽屉开合与刷新记忆、双语标题栏、窄屏） | `console-layout` | — |
-| `focus_mode_checks`（#118 全屏批注、快捷键、分层 Esc 与 CSS 退路） | `focus-mode` | — |
+| `focus_mode_checks`（#118 全屏批注、#246 演示指针、快捷键、分层 Esc 与 CSS 退路） | `focus-mode` | — |
 | `inline_handoff_checks`（#244 批注栏「添加并交给 Agent 改稿」：单条直交、跨页合并、只添加、全屏内反馈与失败重试） | `inline-handoff` | — |
 | `installed_delivery_checks`（#36 三种语言组合的安装副本流程） | `installed-delivery` | `--delivery-only` |
 | `locale_live_controls_checks`（同页切语言只改系统标签） | `locale-live-controls` | — |
