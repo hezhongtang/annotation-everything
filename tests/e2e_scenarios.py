@@ -257,6 +257,14 @@ SCENARIOS: list[Scenario] = [
     ),
     Scenario(
         parallel_safe=True,
+        id="review-stop-after-restart",
+        title="换浏览器停止：浏览器 A 正常停止并退出后，同一地址重启，独立浏览器存储 B 停止时两次均显示已停止；"
+        "重启后未打开页面时命令行可停止",
+        fixture="fixtures/sample 构建的一份合成审阅；真实回环服务在同一端口重启；两个独立浏览器存储，页面只登记不编辑",
+        isolation="独立审阅目录、端口与浏览器存储，每轮服务在结束后回收",
+    ),
+    Scenario(
+        parallel_safe=True,
         id="css-fidelity",
         title="报告样式保真：报告 :root 变量在 Shadow DOM 里生效、外壳同名变量不渗入、body 布局不把幻灯片挤偏、rem 按报告根字号",
         fixture="自带样式的合成报告页（内联 :root、body flex 与 rem 用例）",

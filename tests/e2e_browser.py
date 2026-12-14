@@ -2021,6 +2021,92 @@ def review_overview_stop_scope_checks(browser, tmp: Path):
             stop(process)
 
 
+def review_stop_after_restart_checks(browser, tmp: Path):
+    review = tmp / "restart-review"
+    build(review, name="Synthetic restart review")
+    port = free_port()
+    base = f"http://127.0.0.1:{port}/"
+
+    def registration(response):
+        return (
+            response.url.endswith("/api/server/save-protection")
+            and response.ok
+            and set(response.request.post_data_json or {}) == {"pageId", "clientId"}
+        )
+
+    def open_in(context):
+        page = context.new_page()
+        with page.expect_response(registration):
+            page.goto(base)
+        wait_mode(page, "server")
+        return page
+
+    def stop_state(page, text):
+        return wait_dom(
+            page,
+            "text => document.getElementById('stopState').textContent===text",
+            20,
+            arg=text,
+            condition="停止状态为 %r" % text,
+        )
+
+    def stop_from_page(page, process):
+        """Stop from the review page and wait until the page shows a final state and the service exits."""
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.locator("header #stopReviewBtn").click()
+        return wait_dom(
+            page,
+            "() => ['stopped', 'incomplete'].includes(document.getElementById('stopPanel').dataset.state)",
+            20,
+            condition="页面停止显示终态",
+        ) and wait_until(lambda: process.poll() is not None, page, 10, condition="停止后服务自行退出")
+
+    # Round 1: browser A opens the page, registers without editing and stops. It closes after the
+    # service exited, so its closing notice cannot be delivered.
+    first = start_server(review, port)
+    storage_a = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        page_a = open_in(storage_a)
+        ok(stop_from_page(page_a, first) and stop_state(page_a, "已停止"), "浏览器 A 停止后页面显示已停止，服务退出")
+    finally:
+        storage_a.close()
+        stop(first)
+
+    # Round 2: the same review restarts at the same address. Another browser storage opens it
+    # without editing and stops.
+    second = start_server(review, port)
+    storage_b = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        page_b = open_in(storage_b)
+        finished = stop_from_page(page_b, second)
+        ok(
+            finished
+            and stop_state(page_b, "已停止")
+            and "未完全停止" not in page_b.inner_text("#stopPanel")
+            and "没有确认保存" not in page_b.inner_text("#stopPanel"),
+            "换一个浏览器存储后停止同样显示已停止，不再等待上一轮的浏览器",
+        )
+    finally:
+        storage_b.close()
+        stop(second)
+
+    # Round 3: restart again and stop from the command line before any page is opened.
+    third = start_server(review, port)
+    try:
+        stopped = subprocess.run(
+            [sys.executable, str(SCRIPTS / "serve.py"), "stop", str(review), "--timeout", "3"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        ok(
+            stopped.returncode == 0 and json.loads(stopped.stdout)["state"] == "stopped",
+            "重启后未打开任何页面时命令行可停止",
+        )
+    finally:
+        stop(third)
+
+
 class DesktopStub:
     """合成 Codex 桌面 IPC 套接字：只回答 initialize 与 owner 探测，让 wakeup.py bind 走真实绑定路径。
 
@@ -12263,6 +12349,7 @@ SCENARIO_RUNNERS = {
     "review-overview": review_overview_checks,
     "review-overview-stop": review_overview_stop_checks,
     "review-overview-stop-scope": review_overview_stop_scope_checks,
+    "review-stop-after-restart": review_stop_after_restart_checks,
     "css-fidelity": css_fidelity_checks,
     "pptx-review": pptx_review_checks,
     "word-pane-launch": word_pane_launch_checks,

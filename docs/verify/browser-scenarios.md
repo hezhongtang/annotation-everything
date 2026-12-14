@@ -54,6 +54,7 @@ uv run --no-project --with playwright python tests/e2e_browser.py --skills-only 
 | `review_overview_checks`（#100 审阅总览：分组、详情、返回与双语） | `review-overview` | — |
 | `review_overview_stop_checks`（#144 总览单项停止、保存保护和实际退出确认） | `review-overview-stop` | — |
 | `review_overview_stop_scope_checks`（#145 总览按范围批量停止、固定目标、部分完成和失败重试） | `review-overview-stop-scope` | — |
+| `review_stop_after_restart_checks`（#252 换浏览器停止：A 正常停止并退出后同一地址重启，独立浏览器存储 B 停止；重启后未打开页面时命令行停止） | `review-stop-after-restart` | — |
 | `overview_home_checks`（#160 总览首页：零运行审阅直接打开、默认与 `--under` 范围、按组排序、无返回与顶栏停止、视图内双语、失效清理命令、新标签页打开对照页、接收提示与可复制等待命令、桌面事件绑定展示、过滤后的批量停止与全部回收） | `overview-home` | — |
 | `vault_overview_checks`（#236 总览保险箱：上锁与解锁、错误口令冷却、隐私徽章与工作区筛选、未能上锁的逐份原因、对照页不提供控件） | `vault-overview` | — |
 | `vault_private_review_checks`（#235 隐私审阅对照页：浏览器存储为空、固定标题、关页提醒、断线批注只在内存排队、`file://` 只显示提示） | `vault-private-review` | — |
