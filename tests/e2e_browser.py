@@ -634,6 +634,8 @@ def focus_mode_checks(browser, tmp: Path):
 
 
 # #248 演示标记画在缩放舞台旁的画布上。像素是页面渲染出的可见结果，从这里读，不读内部变量。
+# 探针取图层里的第一个画布：演示核心按 marks、trail 的顺序往图层里放画布。顺序一改，
+# 第一条正向断言（拖出红色标注框）就会失败，不会悄悄读成另一张画布。
 MARKS_LAYER = "document.getElementById('host').shadowRoot.getElementById('ae-presenter-layer')"
 
 

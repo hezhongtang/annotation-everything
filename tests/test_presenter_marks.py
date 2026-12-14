@@ -39,7 +39,7 @@ Element.prototype.getContext=function(){
     return["line",path.map(p=>p.slice(1).map(px)),ctx.strokeStyle,ctx.lineWidth,ctx.lineCap,ctx.lineJoin]};
   const put=record=>marksPaint.push({canvas:this,record});
   return this._fake=Object.assign(ctx,{
-    setTransform(){},clearRect(){put(["clear"])},beginPath(){path=[]},
+    setTransform(){},clearRect(x,y,w,h){put(["clear",x,y,w,h])},beginPath(){path=[]},
     moveTo(x,y){path.push(["moveTo",x,y])},lineTo(x,y){path.push(["lineTo",x,y])},arc(x,y,r){path.push(["arc",x,y,r])},
     strokeRect(x,y,w,h){path=[["rect",x,y,w,h]];marksJoins.push(ctx.lineJoin);put(shape())},
     stroke(){put(shape())},fill(){put(shape())}});
@@ -49,11 +49,20 @@ const marksJoins=[];   // 每次画矩形时上下文里的 lineJoin
 for(const dim of ["width","height"])Object.defineProperty(Element.prototype,dim,{configurable:true,
   get(){return this["_"+dim]||0},
   set(v){if(this["_"+dim]!==v&&this._fake)marksPaint.push({canvas:this,record:["clear"]});this["_"+dim]=v}});
+const boxOf=record=>{
+  if(record[0]==="rect")return[record[1],record[2],record[1]+record[3],record[2]+record[4]];
+  if(record[0]==="dot"){const r=record[3];return[record[1]-r,record[2]-r,record[1]+r,record[2]+r]}
+  const xs=record[1].map(p=>p[0]),ys=record[1].map(p=>p[1]);
+  return[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)]};
+// 清空的参数是 CSS 像素：方框没有被完全盖住的图形留在画布上。改宽高带来的清空没有参数，等于整张清空。
+const erase=(visible,[x,y,w,h])=>w===undefined?[]:visible.filter(record=>{
+  const b=boxOf(record);return b[0]<x-1e-6||b[1]<y-1e-6||b[2]>x+w+1e-6||b[3]>y+h+1e-6});
 const marksVisible=()=>{
   const visible=[];
   for(const item of marksPaint){
     if(item.canvas!==Presenter.getCanvas("marks"))continue;
-    if(item.record[0]==="clear")visible.length=0;else visible.push(item.record);
+    if(item.record[0]==="clear")visible.splice(0,visible.length,...erase(visible,item.record.slice(1)));
+    else visible.push(item.record);
   }
   return visible;
 };
@@ -138,10 +147,14 @@ class PresenterMarksGestureTests(unittest.TestCase):
             assert.deepEqual(marksVisible(),[],"3 × 2.5 CSS px 的拖动不画框");
             drag(500,300,503,303);
             assert.deepEqual(marksVisible(),[],"右上角的小拖动同样不画框");
+            // 下限本身要留：从稿件框左上角起拖，4 CSS px 的宽高都没有舍入误差。
+            const LIMIT=["rect",0,0,4,4,"#ff354b",3];
+            drag(100,50,104,54);
+            assert.deepEqual(marksVisible(),[LIMIT],"恰好 4 × 4 CSS px 是下限本身，照画");
             drag(300,162.5,500,164.5);
-            assert.deepEqual(marksVisible(),[["rect",200,112.5,200,2,"#ff354b",3]],"只有高不到 4 px 的细长框照画");
+            assert.deepEqual(marksVisible(),[LIMIT,["rect",200,112.5,200,2,"#ff354b",3]],"只有高不到 4 px 的细长框照画");
             drag(500,300,506,306);
-            assert.deepEqual(marksVisible(),[["rect",200,112.5,200,2,"#ff354b",3],["rect",400,250,6,6,"#ff354b",3]],"6 × 6 CSS px 照画");
+            assert.deepEqual(marksVisible(),[LIMIT,["rect",200,112.5,200,2,"#ff354b",3],["rect",400,250,6,6,"#ff354b",3]],"6 × 6 CSS px 照画");
             """,
         )
 
@@ -352,6 +365,37 @@ class PresenterMarksClearPageTests(unittest.TestCase):
             BOX=self.BOX,
         )
 
+    def test_page_flip_and_clear_page_empty_the_canvas_at_every_device_pixel_ratio(self):
+        """浏览器缩放低于 100% 时 devicePixelRatio 小于 1。核心把上下文缩放成这个比值，清屏若按设备像素数来清，
+        只盖住画布的左上一部分：右侧和下侧的标记翻页后串到新页，清除本页后还在。"""
+        _marks(
+            """
+            const layer=sr.getElementById("ae-presenter-layer");
+            const box=(x0,y0,x1,y1)=>{layer.dispatch("pointerdown",{clientX:x0,clientY:y0});
+              layer.dispatch("pointerup",{clientX:x1,clientY:y1})};
+            const clear=$("presenterActionSlot").querySelector('[data-presenter-action="clear-page"]');
+            for(const ratio of [0.9,0.75,1,2]){
+              go(0);   // 上一轮结束时停在第二页：每一轮都从第一页开始，翻页才是真的翻页
+              marksPaint.length=0;window.devicePixelRatio=ratio;
+              focusMode=true;Presenter.syncFocus();fit();Presenter.setTool("rect");
+              box(100,50,900,500);
+              box(700,350,890,485);
+              // 比值 0.75 时画布高取整为 338，反算出的 CSS 高是 450.67：期望值跟着画布的实际尺寸走。
+              const full=Presenter.normToCanvas({x:1,y:1},Presenter.getCanvas("marks"));
+              const near=(a,b)=>Math.abs(a-b)<1e-3;
+              const drawn=marksVisible();
+              assert.ok(drawn.some(r=>r[0]==="rect"&&near(r[1]+r[3],full.x)&&near(r[2]+r[4],full.y))
+                &&drawn.some(r=>r[0]==="rect"&&r[1]+r[3]>full.x*0.9&&r[2]+r[4]>full.y*0.9&&r[3]<full.x*0.5),
+                "比值 "+ratio+"：整页的框和右下角的框都画上了");
+              clear.click();
+              assert.deepEqual(marksVisible(),[],"比值 "+ratio+"：清除本页后画布上什么都不剩");
+              box(100,50,900,500);
+              go(1);
+              assert.deepEqual(marksVisible(),[],"比值 "+ratio+"：翻页后上一页的框不留在新页");
+            }
+            """
+        )
+
 
 # hasPrivateUnsaved() 读到的宿主状态，全部换成可控的替身；函数本身取自模板。
 UNSAVED_SETUP = (
@@ -441,6 +485,11 @@ class PresenterMarksIsolationTests(unittest.TestCase):
             const cursor=layer.style.getPropertyValue("cursor");
             assert.ok(/^url\("data:image\/svg\+xml,.+"\) 10 10, crosshair$/.test(cursor),"画笔用圆点光标，读不出图片时退回十字");
             assert.ok(decodeURIComponent(cursor).includes('fill="#ff354b"'),"圆点用标注红");
+            // 图片残缺时浏览器不报错，只是悄悄退回十字：这里核对它是一份完整的 SVG。
+            const svg=decodeURIComponent(/^url\("data:image\/svg\+xml,(.+)"\) 10 10, crosshair$/.exec(cursor)[1]);
+            assert.ok(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">')&&svg.endsWith("</svg>")
+              &&(svg.match(/<circle [^>]*\/>/g)||[]).length===3,
+              "圆点光标是一份完整的 SVG 文档");
             assert.ok(rect.innerHTML.includes('<rect x="4.5" y="5.5" width="11" height="9"/>')
               &&(rect.innerHTML.match(/<circle cx="/g)||[]).length===4,"标注框图标：细线矩形加四角控制点");
             for(const b of [rect,pen,clear]){
