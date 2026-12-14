@@ -1685,10 +1685,10 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
         if(!videoOk){const d=await getNotes();srvNoVideo=!hasFeature(d,"video");   // 视频定位同样先确认能力：旧服务不补传、不静默丢 video 字段
           if(srvNoVideo){mode="server";successful=false;problem=()=>toast(tMsg("viewer.video.oldService"),9000);return false}videoOk=true}
         const hasFullCheck=op.kind==="handoff"&&"fullCheck" in op;let fullCheckSupported=true;
-        if(hasFullCheck||VIDEO&&op.kind==="handoff"){const d=await getNotes();
-          if(op.inline&&!hasFeature(d,"selective-handoff")){
-            pend.remove(op.opId);handQueued=pend.get().some(o=>o.kind==="handoff");srvNoSelective=true;
-            addHand={kind:"unavailable",problem:"legacy",op};renderAddHand();continue}
+        if(hasFullCheck||(op.inline||VIDEO)&&op.kind==="handoff"){const d=await getNotes();
+          if(op.inline&&!supportsInlineHandoff(d)){
+            pend.remove(op.opId);srvNoInline=true;
+            finishAddHand(op,{kind:"unavailable",problem:"legacy"});continue}
           if(VIDEO&&(!supportsVideoHandoff(d)||!op.noteIds?.length||!op.submitId)){
             problem=()=>toast(tMsg("viewer.hand.oldSelect"),9000);return false}
           fullCheckSupported=hasFeature(d,"full-check");srvNoFullCheck=!fullCheckSupported;
@@ -1699,7 +1699,9 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
         if((saveRequest||r?.doc)&&!sameReview(r?.doc))throw Object.assign(new Error(tMsg("viewer.error.mismatch")),{status:0,mismatch:true});
         if(hasFullCheck){const latest=r&&r.handoff&&r.handoff.latest,requested=op.fullCheck===true;
           const legacyOff=!requested&&r&&!("acceptedFullCheck" in r)&&latest&&latest.seq===r.seq&&latest.fullCheck!==true;
-          if(!r||(r.acceptedFullCheck!==requested&&!legacyOff)){
+          // 直交追加或重放时，批次的实际选项可能不同于本机偏好。只接受服务明确确认的同一次操作。
+          const confirmedMerge=op.inline&&op.submitId&&r?.merged===true&&r.acceptedSubmitId===op.submitId&&typeof r.acceptedFullCheck==="boolean";
+          if(!r||(r.acceptedFullCheck!==requested&&!legacyOff&&!confirmedMerge)){
             srvNoFullCheck=true;problem=()=>toast(tMsg("viewer.hand.toast.fullCheckUnconfirmed"),9000);return false}}
         pend.remove(op.opId);delete fails[op.opId];onSent(op,r||{})}
       catch(e){
@@ -1792,6 +1794,7 @@ function handPollKeyOf(d){const h=d&&d.handoff||null;
     h&&h.finalizable||null,d&&d.agentDelivery||null])}
 function supportsVideoHandoff(d){return hasFeature(d,"selective-handoff")&&hasFeature(d,"video-handoff-snapshot")
   &&hasFeature(d,"video-source")&&hasFeature(d,"video-receipt")&&hasFeature(d,"video-decisions")&&hasFeature(d,"video-evidence-revision")}
+function supportsInlineHandoff(d){return hasFeature(d,"selective-handoff")&&hasFeature(d,"inline-handoff")}
 function applyServer(d,quietHand){
   agentDelivery=d.agentDelivery||null;
   receiver=d.receiver||null;
@@ -1808,7 +1811,7 @@ function applyServer(d,quietHand){
     else if(["legacy","offline","mismatch"].includes(stopProblem))stopProblem=""
   }
   finalizeAllSupported=hasFeature(d,"finalize-all")&&(!VIDEO||hasFeature(d,"video-evidence-revision"));srvNoDocx=!!DOCX&&!hasFeature(d,"docx");srvNoPptx=!!PPTX&&!hasFeature(d,"pptx");srvNoVideo=!!VIDEO&&!hasFeature(d,"video");updateMode();renderDocxBlock();renderPptxBlock();renderVideoBlock();
-  srvNoSelect=!supportsVideoHandoff(d);srvNoVideoSource=!!VIDEO&&!hasFeature(d,"video-source");srvNoSelective=!hasFeature(d,"selective-handoff");   // 选择性提交与源工程关联都按服务声明的能力走，旧服务不误发
+  srvNoSelect=!supportsVideoHandoff(d);srvNoVideoSource=!!VIDEO&&!hasFeature(d,"video-source");srvNoInline=!supportsInlineHandoff(d);
   if(typeof renderVideoRecovery==="function")renderVideoRecovery(d);
   if(typeof setVideoServerFeatures==="function")setVideoServerFeatures(d);
   if(VIDEO&&mode==="server"&&!videoSourceLoaded){videoSourceLoaded=true;loadVideoSource()}
@@ -1901,7 +1904,7 @@ async function copyText(t){try{await navigator.clipboard.writeText(t)}catch(e){c
 $("srvCopy").onclick=async()=>{await copyText(SERVE_CMD);toast(tMsg("viewer.mode.barCopied"),3000)};
 $("srvClose").onclick=()=>{barClosedFor=mode;$("srvBar").classList.remove("on")};
 let srvOld=false, srvNoStages=false, srvNoFullCheck=false;   // 服务不支持的字段不能静默丢掉
-let srvNoSelect=false, srvNoVideoSource=false, videoSourceLoaded=false, srvNoSelective=false;   // 选择性提交 / 源工程关联 / 批注栏直交：旧服务的能力探测与首拉状态
+let srvNoSelect=false, srvNoVideoSource=false, videoSourceLoaded=false, srvNoInline=false;   // 选择性提交 / 源工程关联 / 批注栏直交：旧服务的能力探测与首拉状态
 function oldGuard(){if(mode==="server"&&srvOld){toast(tMsg("viewer.mode.oldTitle"),8000);return true}return false}
 function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().length,extra=(q?tMsg("viewer.mode.queued",{n:q}):"")+(f?tMsg("viewer.mode.failed",{n:f}):"");m.className=mode;
   if(mode==="server"&&srvOld){m.classList.add("old");m.textContent=tMsg("viewer.mode.old",{extra});m.title=tMsg("viewer.mode.oldTitle")}
@@ -1913,12 +1916,13 @@ function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().lengt
   syncSrvBar();renderReviewStop();renderReceiver();analysisRouteLabels();renderFinalizeAll()}
 addEventListener("storage",e=>{
   if(PRIVATE)return;
+  if(e.key===K.pending+".inlineResult"){if(e.newValue)receiveAddHandResult(e.newValue);return}
   invalidateExternal();   // 别的标签页改了这些键：外部审阅暂存的解析结果作废
   if(FILE&&e.key===K.notes){const v=LS.get(K.notes,[]);notes=Array.isArray(v)?v:[];refreshList()}   // 别的标签页改了：跟上
   else if(!FILE&&e.key===REVIEW_STOP_KEY){
     if(rememberReviewStop(LS.get(REVIEW_STOP_KEY,null)))updateMode()
   }
-  else if(e.key===K.pending||e.key===K.failed)updateMode();
+  else if(e.key===K.pending||e.key===K.failed){queueSnap=null;updateMode();if(addHand)renderAddHand()}
   else if(e.key&&/^ae\.[0-9a-f]{16}\.(queue|pending|failed)$/.test(e.key))updateStray()});
 
 // ---------- 同一浏览器来源下的其他版本 / 别的审阅留下的改动 ----------
@@ -3402,7 +3406,8 @@ function setHand(h,quiet){if(!h||h.error)return;const L=h.latest,prev=hand&&hand
   const fl=Array.isArray(h.inFlightIds)?h.inFlightIds:[],fsig=fl.join(",")+(h.videoRelocationBatches?JSON.stringify(h.videoRelocationBatches):"");
   if(!quiet){renderHand();renderResume()}   // 轮询数据没变：跳过这两次重画，其余照旧
   if(fsig!==flightSig){flightSig=fsig;flight=new Set(fl);refreshList()}   // 在途范围或可补定位的条目变化时更新卡片
-  if($("batches").classList.contains("on")&&sig!==handSig)loadBatches();handSig=sig;if(typeof renderAddHand==="function")renderAddHand()}
+  if($("batches").classList.contains("on")&&sig!==handSig)loadBatches();handSig=sig;
+  if(typeof syncAddHand==="function")syncAddHand(L)}
 let handSig="", flightSig="", batchOpen=null;   // 处理记录弹窗：上次的状态签名、用户展开的批次
 let currentTaskSeq=null, currentTaskOpen=false;
 const BATCH_STATUS={pending:"viewer.batch.status.pending",claimed:"viewer.batch.status.claimed",drafted:"viewer.batch.status.drafted",review:"viewer.batch.status.review",reviewing:"viewer.batch.status.reviewing",done:"viewer.batch.status.done"};
@@ -3931,7 +3936,7 @@ const addHandComposing=()=>!!$("ntext").value.trim()||styleOn;   // 输入框里
 function addHandProblem(){   // 现在排不了提交的原因；空串表示可以排进队列（离线时随批注一起暂存，连上后自动补交）
   if(FILE)return "file";
   if(stopSnapshot&&stopSnapshot.state!=="active")return "stopped";
-  if(mode==="server"&&srvNoSelective)return "legacy";
+  if(mode==="server"&&srvNoInline)return "legacy";
   if(receiver&&["error","restart-required"].includes(receiver.state))return "receiver";
   if(mode==="server"&&srvNoFullCheck&&(LS.get(HOPT,{})||{}).fullCheck)return "fullCheckOld";
   return ""}
@@ -3945,9 +3950,15 @@ function addHandText(st){   // 状态行的文字：批号、条数与实际交�
     if(mode==="offline")return tMsg("viewer.addHand.queuedOffline",{count:st.op.noteIds.length});
     if(mode==="mismatch")return tMsg("viewer.addHand.queuedMismatch",{count:st.op.noteIds.length});
     return tMsg("viewer.addHand.working")}
-  const L=hand&&hand.latest;   // 交给 Agent 之后随轮询更新：这一批还是最新一批时显示它的实际状态
-  if(L&&L.seq===st.seq){if("openCount" in L)st.count=+L.openCount;st.status=L.status}
   return tMsg("viewer.addHand.result",{seq:st.seq,count:st.count,status:batchStatus(st.status)})}
+function syncAddHand(latest){   // 只在收到新快照时刷新条数，避免离线页的旧快照覆盖其他标签页发来的回执
+  if(latest&&addHand?.kind==="queued"){
+    const op=addHand.op;
+    if((latest.submitId===op.submitId||latest.mergedSubmitIds?.includes(op.submitId))&&!pend.get().some(o=>o.opId===op.opId))
+      addHand={kind:"saved",seq:latest.seq,count:op.noteIds.length,status:latest.status}}
+  if(latest&&addHand?.kind==="saved"&&latest.seq===addHand.seq){
+    addHand.count=latest.openCount??addHand.count;addHand.status=latest.status}
+  renderAddHand()}
 function renderAddHand(){
   const group=$("addHandGroup");if(!group)return;
   group.hidden=!!VIDEO;   // 视频审阅要先勾选范围并核对源工程，仍走提交弹窗
@@ -3983,18 +3994,44 @@ function retryAddHand(){
   const ready=new Set(readyNotesForHandoff().map(x=>x.id)),noteIds=st.op.noteIds.filter(id=>ready.has(id));
   if(!noteIds.length){toast(tMsg("viewer.hand.infoNone"),6000);return}
   queueAddHand({...st.op,noteIds,receiverBindingId:receiver&&receiver.bindingId||null},true)}   // 失败后的重试沿用同一个幂等键：服务端按同一次提交处理
+function applyAddHandResult(op,result){
+  handQueued=pend.get().some(o=>o.kind==="handoff");renderHand();
+  if(addHand?.op&&addHand.op.opId!==op.opId)return;   // 不覆盖本页其他排队中或可重试的操作
+  addHand=["failed","unavailable"].includes(result.kind)?{...result,op}:result;
+  renderAddHand()}
+function finishAddHand(op,result){
+  // 补传锁可能被别的标签页拿到。只传回执，重试仍用发起页保留的原范围和幂等键。
+  if(!PRIVATE&&!FILE&&op.opId){
+    const key=K.pending+".inlineResult";
+    if(LS.set(key,{submitId:op.submitId,opId:op.opId,result}))LS.del(key)}   // storage 事件自带 newValue，不留历史记录
+  applyAddHandResult(op,result)}
+function receiveAddHandResult(value){
+  if(addHand?.kind!=="queued")return;
+  let receipt;try{receipt=JSON.parse(value)}catch{return}
+  const op=addHand.op,result=receipt?.result;
+  if(receipt?.submitId!==op.submitId||receipt.opId!==op.opId||!["saved","failed","unavailable","saveFailed"].includes(result?.kind))return;
+  queueSnap=null;
+  if(result.kind==="saveFailed"){
+    const note=notes.find(n=>n.id===op.dependsOn);
+    if(note&&restoreComposer({kind:"add",note})&&focusMode&&!focusComposer)openComposer();
+    // 发起页可能仍离线。立即移除被拒的临时批注，避免下次提交夹带不存在的 ID。
+    if(note){notes=notes.filter(n=>n.id!==note.id);refreshList()}}
+  applyAddHandResult(op,result)}
 function addHandSent(op,r){   // 已交出：记住这一批，之后随轮询显示它的实际状态
   const batch=r.handoff&&r.handoff.latest;
-  addHand={kind:"saved",seq:r.seq,count:r.openCount??(batch&&batch.seq===r.seq?batch.openCount:op.noteIds.length),status:batch&&batch.seq===r.seq?batch.status:r.status||"pending"};
-  toast(tMsg(r.merged?"viewer.addHand.resultMerged":"viewer.addHand.result",{seq:r.seq,count:addHand.count,status:batchStatus(addHand.status)}),5000);renderAddHand()}
+  const result={kind:"saved",seq:r.seq,count:r.openCount??(batch&&batch.seq===r.seq?batch.openCount:op.noteIds.length),status:batch&&batch.seq===r.seq?batch.status:r.status||"pending"};
+  finishAddHand(op,result);
+  toast(tMsg(r.merged?"viewer.addHand.resultMerged":"viewer.addHand.result",{seq:r.seq,count:result.count,status:batchStatus(result.status)}),5000)}
 function addHandRejected(op,e){   // 交接没成但批注已保存：说明原因，状态行里重试
-  addHand={kind:"failed",op,reason:e.message||tMsg("viewer.addHand.networkError")};renderAddHand();
-  return ()=>toast(tMsg("viewer.addHand.savedNotSubmitted",{message:addHand.reason}),7000)}
+  const reason=e.message||tMsg("viewer.addHand.networkError");
+  finishAddHand(op,{kind:"failed",reason});
+  return ()=>toast(tMsg("viewer.addHand.savedNotSubmitted",{message:reason}),7000)}
 function addHandAddFailed(op,e){   // 保存没被服务接受：撤掉排在后面的直交提交，之前攒的批注不会因此交出
-  const q=pend.get(),rest=q.filter(o=>!(o.kind==="handoff"&&o.inline&&o.dependsOn===op.note.id));
-  if(rest.length===q.length&&!(addHand?.kind==="unavailable"&&addHand.op?.dependsOn===op.note.id))return false;
-  pend.set(rest);handQueued=rest.some(o=>o.kind==="handoff");
-  addHand={kind:"saveFailed",reason:e.message||tMsg("viewer.addHand.networkError")};renderAddHand();return true}
+  const q=pend.get(),dependent=o=>o.kind==="handoff"&&o.inline&&o.dependsOn===op.note.id;
+  const submission=q.find(dependent)||(addHand?.kind==="unavailable"&&addHand.op?.dependsOn===op.note.id&&addHand.op);
+  if(!submission)return false;
+  pend.set(q.filter(o=>!dependent(o)));
+  finishAddHand(submission,{kind:"saveFailed",reason:e.message||tMsg("viewer.addHand.networkError")});return true}
 $("focusHandStatus").onclick=()=>{if(!addHand)return;if(addHand.kind==="saved")openBatches();else openComposer()};   // 已交出：看处理记录；没交出：打开输入框里的状态行
 // ---------- 批注栏直接提交结束 ----------
 

@@ -203,7 +203,7 @@
     "viewer.addHand.queuedMismatch.one": "The service at this address belongs to another review: annotation and submission are stashed ({count} annotation) and handed off once this review's service is back",
     "viewer.addHand.queuedMismatch.other": "The service at this address belongs to another review: annotation and submission are stashed ({count} annotations) and handed off once this review's service is back",
     "viewer.addHand.unavailable.stopped": "This review is stopped: the annotation is stashed; restart the review, then click Retry",
-    "viewer.addHand.unavailable.legacy": "This local service is an old version without range-based submission: the annotation is saved; upgrade the service, then click Retry",
+    "viewer.addHand.unavailable.legacy": "This older local service can’t add annotations to a batch from the composer. Your annotation is saved. Upgrade the service, then click Retry.",
     "viewer.addHand.unavailable.receiver": "The receiver is unavailable ({state}): the annotation is saved; click Retry once it recovers",
     "viewer.addHand.unavailable.fullCheckOld": "The last submission asked for a full check, which this old local service does not support: the annotation is saved; upgrade the service, then click Retry",
     "viewer.addHand.focusStatusTitle": "Result of the last Add and hand to agent; click to open the processing history (J)",

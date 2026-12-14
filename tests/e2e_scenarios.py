@@ -65,7 +65,7 @@ SCENARIOS: list[Scenario] = [
         parallel_safe=True,
         id="inline-handoff",
         title="批注栏直交：单条直交、跨页合并成 1 批 3 条、只添加不提交、搁住与已处理及已交出不计入、"
-        "全屏内反馈、连点与交接被拒后的重试、保存被拒保留内容、本地文件模式说明原因",
+        "全屏内反馈、连点与交接被拒后的重试、保存被拒保留内容、跨标签页补传回执、本地文件模式说明原因",
         fixture="fixtures/sample 合成审阅；notes.py claim / resolve / done 真实子进程；路由模拟服务拒绝",
         isolation="独立临时审阅目录、端口与浏览器上下文；服务用后回收，沿用 host-state 锁",
     ),

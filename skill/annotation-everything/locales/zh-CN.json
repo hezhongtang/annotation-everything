@@ -159,7 +159,7 @@
     "viewer.addHand.queuedOffline": "批注和提交已暂存（共 {count} 条），连上本地服务后自动交给 Agent",
     "viewer.addHand.queuedMismatch": "这个地址上的服务不是这份审阅的：批注和提交已暂存（共 {count} 条），换回本审阅的服务后自动交给 Agent",
     "viewer.addHand.unavailable.stopped": "审阅已停止接收工作：这条批注已暂存，重新启动审阅后点「重试交给 Agent 改稿」",
-    "viewer.addHand.unavailable.legacy": "本地服务是旧版本，不支持按批注范围提交：这条批注已保存，升级服务后点「重试交给 Agent 改稿」",
+    "viewer.addHand.unavailable.legacy": "当前使用的是旧版本服务，无法从批注栏直接提交。这条批注已保存，升级服务后点「重试交给 Agent 改稿」。",
     "viewer.addHand.unavailable.receiver": "接收会话状态异常（{state}）：这条批注已保存，恢复后点「重试交给 Agent 改稿」",
     "viewer.addHand.unavailable.fullCheckOld": "上次提交选了全量勾稽，本地服务是旧版本、不支持：这条批注已保存，升级服务后点「重试交给 Agent 改稿」",
     "viewer.addHand.focusStatusTitle": "最近一次「添加并交给 Agent 改稿」的结果，点击查看处理记录（J）",

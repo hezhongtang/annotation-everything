@@ -854,6 +854,36 @@ def inline_handoff_checks(browser, tmp: Path):
         page.fill("#ntext", "")
         cli("claim", str(d))
         finish(4, batches()[-1].get("openIds") or [])
+
+        # 只有发起页断网。另一标签页拿到补传锁，先被拒，再补传同一次交接。
+        page.route("**/api/notes", lambda route: route.abort())
+        ok(wait_mode(page, "offline"), "发起页断线，另一标签页可继续补传")
+        page.fill("#ntext", "另一标签页补传的合成意见")
+        page.click("#addHandBtn")
+        submit_id = page.evaluate("addHand.op.submitId")
+        peer = ctx.new_page()
+        peer.on("pageerror", lambda error: errors.append(str(error)))
+        peer.route("**/api/handoff", reject_handoff)
+        peer.goto(page.url)
+        ok(
+            wait_dom(page, "() => !document.getElementById('addHandRetryBtn').hidden", 10, condition="跨页收到拒绝")
+            and "接收会话已变更" in feedback(page)
+            and len(batches()) == 4,
+            "别页补传被拒，发起页显示拒绝原因和重试入口",
+        )
+        peer.unroute("**/api/handoff", reject_handoff)
+        page.click("#addHandRetryBtn")
+        ok(
+            wait_dom(page, JS_FEEDBACK + ".includes('第 5 批')", 10, condition="跨页收到成功回执")
+            and "共 1 条" in feedback(page)
+            and page.is_hidden("#addHandRetryBtn")
+            and len(batches()) == 5
+            and batches()[-1]["submitId"] == submit_id
+            and len([n for n in disk_notes(d) if n["text"] == "另一标签页补传的合成意见"]) == 1,
+            "别页重试成功，仍离线的发起页收到原提交的批号和条数，批注只保存一次",
+        )
+        peer.close()
+        page.unroute("**/api/notes")
         ok(not errors, "全程无页面异常")
 
         # ── 本地文件模式连不到 Agent：批注照常保存，并说明原因 ──

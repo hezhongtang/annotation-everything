@@ -27,6 +27,13 @@ SCRIPTS = ROOT / "skill" / "annotation-everything" / "scripts"
 TEMPLATE = SCRIPTS / "viewer_template.html"
 FIXTURE = ROOT / "fixtures" / "sample"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(ROOT))
+
+import host_isolation  # noqa: E402
+
+host_isolation.require_for_module(__name__)
+_IMPORT_HOME = tempfile.TemporaryDirectory(prefix="ae-inline-import-")
+os.environ["AE_HOME"] = _IMPORT_HOME.name
 
 import build_viewer  # noqa: E402
 import i18n  # noqa: E402
@@ -65,7 +72,7 @@ let mode="server",rev=1,busy=0,saveFailures=0,stopServiceSupported=true,stopSnap
 let P=[{n:1,key:"p1",title:"封面",stable:true},{n:2,key:"p2",title:"指标",stable:true},{n:3,key:"p3",title:"结论",stable:true}],i=0;
 let notes=[],flight=new Set(),hand=null,handQueued=false,handPickSel=null;
 let receiver={harness:"codex",sessionId:"synthetic-session",bindingId:"bind-1",state:"waiting",adapter:"wait"};
-let srvNoDocx=false,srvNoPptx=false,srvNoVideo=false,srvNoFullCheck=false,srvNoSelective=false;
+let srvNoDocx=false,srvNoPptx=false,srvNoVideo=false,srvNoFullCheck=false,srvNoInline=false;
 let quote="",quoteFrom="",quotePair=null,quoteDocx=null,quotePptx=null,pendingPin=null,pendingRegion=null,styleOn=false;
 let pptxSel=[],pptxPageOn=false,videoDraft=null,videoPendingMark=null,videoRangeStart=null,drafts={};
 let focusMode=false,focusComposer=false,batchesOpened=0;
@@ -102,13 +109,14 @@ const refreshList=()=>{updateCounts();};
 const updateMode=()=>{},renderHand=()=>{if(typeof renderAddHand==="function")renderAddHand();};
 const renderDocxBlock=()=>{},renderPptxBlock=()=>{},renderVideoBlock=()=>{},saveHandSelection=()=>{},supportsVideoHandoff=()=>false;
 const receiverText=r=>(r&&r.state)||"";
-const setHand=h=>{if(!h)return;hand=h;flight=new Set(Array.isArray(h.inFlightIds)?h.inFlightIds:[]);renderHand();};
+const setHand=h=>{if(!h)return;hand=h;flight=new Set(Array.isArray(h.inFlightIds)?h.inFlightIds:[]);syncAddHand(h.latest);};
 const openComposer=()=>{if(focusMode)focusComposer=true;};
 const closeComposer=()=>{focusComposer=false;};
 const openBatches=()=>{batchesOpened++;};
 
 // 合成的本地服务：按页面发送的顺序记录请求，可按接口注入失败
-const server={notes:[],items:[],seq:0,rev:1,fail:{notes:null,handoff:null},calls:[]};
+const server={notes:[],items:[],seq:0,rev:1,fail:{notes:null,handoff:null},calls:[],
+  features:["notes","handoff","marks","stages","full-check","selective-handoff","inline-handoff"]};
 const seedNote=n=>{notes.push({...n});server.notes.push({...n});};   // 页面和服务里都已存在的批注
 const doc=()=>({app:APP,reviewId:RID,rev:server.rev,notes:server.notes});
 const handoffState=()=>{const latest=server.items[server.items.length-1]||null;
@@ -118,7 +126,7 @@ function failWith(f){if(f.times!==undefined&&--f.times<=0)server.fail[f.target]=
   throw Object.assign(new Error(f.message),{status:f.status,code:f.code||"bad-request"});}
 const api=async(method,path,body)=>{
   server.calls.push({method,path,body:body===undefined?null:JSON.parse(JSON.stringify(body))});
-  if(method==="GET"&&path==="/api/notes")return {...doc(),features:["notes","handoff","marks","stages","full-check","selective-handoff"],
+  if(method==="GET"&&path==="/api/notes")return {...doc(),features:server.features,
     handoff:handoffState(),receiver};
   if(method==="POST"&&path==="/api/notes"){
     if(server.fail.notes)failWith(server.fail.notes);
@@ -126,6 +134,7 @@ const api=async(method,path,body)=>{
     server.rev++;return {doc:doc(),note:body};}
   if(method==="POST"&&path==="/api/handoff"){
     if(server.fail.handoff)failWith(server.fail.handoff);
+    if(server.receipt)return {doc:doc(),handoff:handoffState(),seq:1,status:"pending",openCount:2,...server.receipt};
     const latest=server.items[server.items.length-1];let item,merged=false;
     if(latest&&latest.status==="pending"){item=latest;merged=true;}
     else{item={seq:++server.seq,status:"pending"};server.items.push(item);}
@@ -185,6 +194,7 @@ def _run_inline_js(setup: str, expression: str) -> object:
         line(r"^const escH=.*$"),
         line(r"^const parseSkills=.*$"),
         line(r"^const hasFeature=.*$"),
+        line(r"^function supportsInlineHandoff\(d\).*$"),
         line(r"^const BATCH_STATUS=.*$"),
         line(r"^const batchStatus=.*$"),
         line(r"^const nowIso=.*$"),
@@ -260,7 +270,7 @@ class InlineHandoffBackendTests(unittest.TestCase):
         os.environ["AE_HOME"] = str(Path(self._tmp.name) / "home")
         self.addCleanup(self._restore_home)
         self.review = Path(self._tmp.name) / "review"
-        build_viewer.build(FIXTURE / "report.html", FIXTURE / "script.md", self.review)
+        build_viewer.build(FIXTURE / "report.html", FIXTURE / "script.md", self.review, no_scan_skills=True)
 
     def _restore_home(self):
         if self.old_home is None:
@@ -358,16 +368,71 @@ class InlineHandoffBackendTests(unittest.TestCase):
         batch = json.loads(cli("claim"))
         self.assertEqual((batch["seq"], batch["noteIds"]), (2, ids))
 
+    def start_service(self):
+        httpd = serve.ReviewServer(self.review, 0, log_to_file=False, locale="zh-CN")
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close(), thread.join(timeout=5)))
+        return httpd.port
+
+    def test_inline_append_preserves_pending_instructions_and_permissions_in_both_directions(self):
+        port = self.start_service()
+        for check in (True, False):
+            with self.subTest(full_check=check):
+                _, first = store.add(self.review, {"page": 1, "text": "已有意见"})
+                original = {
+                    "message": "请先核对图注",
+                    "target": "review" if check else "final",
+                    "fullCheck": check,
+                    "allowSubagents": not check,
+                }
+                status, pending = _http_json(port, "POST", "/api/handoff", original)
+                self.assertEqual(status, 200)
+                _, added = store.add(self.review, {"page": 2, "text": "另一浏览器追加"})
+                append = {
+                    "noteIds": [added["id"]],
+                    "submitId": f"append-{check}",
+                    "message": "",
+                    "target": "final" if check else "review",
+                    "fullCheck": not check,
+                    "allowSubagents": check,
+                }
+                status, result = _http_json(port, "POST", "/api/handoff", append)
+                self.assertEqual((status, result["merged"], result["seq"]), (200, True, pending["seq"]))
+                self.assertEqual(result["acceptedFullCheck"], check)
+                self.assertEqual(result["acceptedSubmitId"], append["submitId"])
+                claimed = store.handoff_claim(self.review, seq=result["seq"], by="synthetic-agent")
+                self.assertIn(first["id"], claimed["openIds"])
+                self.assertIn(added["id"], claimed["openIds"])
+                self.assertEqual(claimed["userMessage"], original["message"])
+                self.assertEqual(claimed["message"], pending["handoff"]["latest"]["message"])
+                for key in ("target", "allowSubagents", "fullCheck"):
+                    self.assertEqual(claimed[key], original[key])
+
+    def test_http_replay_confirms_original_id_after_other_operations_change_the_batch(self):
+        port = self.start_service()
+        _, first = store.add(self.review, {"page": 1, "text": "第一条"})
+        body = {"noteIds": [first["id"]], "submitId": "lost-response", "fullCheck": False}
+        status, sent = _http_json(port, "POST", "/api/handoff", body)
+        self.assertEqual(status, 200)
+        self.assertIn("inline-handoff", sent["doc"]["features"])
+        _, second = store.add(self.review, {"page": 2, "text": "另一条"})
+        store.handoff_submit(self.review, note_ids=[second["id"]], submit_id="later")
+        store.handoff_submit(self.review, "弹窗明确更改要求", full_check=True)
+        before = store.handoff_load(self.review)
+        status, replay = _http_json(port, "POST", "/api/handoff", body)
+        self.assertEqual((status, replay["seq"], replay["merged"], replay["openCount"]), (200, sent["seq"], True, 2))
+        self.assertEqual(replay["acceptedSubmitId"], "lost-response")
+        self.assertTrue(replay["acceptedFullCheck"])
+        self.assertEqual(replay["handoff"]["latest"]["submitId"], "later")
+        self.assertEqual(store.handoff_load(self.review), before)
+
     def test_http_handoff_returns_open_count_and_retry_response_names_the_same_batch(self):
         ids = [
             store.add(self.review, {"page": page, "target": "报告", "text": f"第 {page} 页意见"})[1]["id"]
             for page in (1, 2)
         ]
-        httpd = serve.ReviewServer(self.review, 0, log_to_file=False, locale="zh-CN")
-        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-        thread.start()
-        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close(), thread.join(timeout=5)))
-        port = httpd.port
+        port = self.start_service()
 
         body = {"message": "", "target": "final", "allowSubagents": False, "submitId": "http-sub-1", "noteIds": ids}
         status, first = _http_json(port, "POST", "/api/handoff", body)
@@ -696,13 +761,81 @@ class InlineHandoffFrontendTests(unittest.TestCase):
         self.assertEqual(result["batches"], [["p1", result["batches"][0][1]]])
         self.assertEqual(result["notes"], 2)
 
+    def test_selective_video_support_alone_cannot_flush_a_document_handoff(self):
+        result = _run_inline_js(
+            'mode="offline";server.features=server.features.filter(f=>f!=="inline-handoff");',
+            """
+            $("ntext").value="离线追加";addAndHand();
+            const id=addHand.op.submitId;
+            mode="server";await flush();
+            const old={paths:writes().map(c=>c.path),kind:addHand.kind,queued:pend.get().length};
+            server.features.push("inline-handoff");srvNoInline=false;retryAddHand();await flush();
+            return {old,paths:writes().map(c=>c.path),kind:addHand.kind,id,sent:writes().at(-1).body.submitId};
+            """,
+        )
+        self.assertEqual(result["old"], {"paths": ["/api/notes"], "kind": "unavailable", "queued": 0})
+        self.assertEqual(result["paths"], ["/api/notes", "/api/handoff"])
+        self.assertEqual((result["kind"], result["sent"]), ("saved", result["id"]))
+
+    def test_only_matching_merged_receipt_allows_changed_full_check_and_unblocks_later_saves(self):
+        result = _run_inline_js(
+            'mode="offline";$("ntext").value="重试交接";addAndHand();$("ntext").value="之后的保存";addNote();',
+            """
+            const id=addHand.op.submitId;mode="server";
+            server.receipt={acceptedFullCheck:true,merged:true,acceptedSubmitId:"unrelated"};
+            await flush();const unrelated=pend.get().length;
+            server.receipt={acceptedFullCheck:true,merged:false,acceptedSubmitId:id};
+            await flush();const fresh=pend.get().length;
+            server.receipt={acceptedFullCheck:true,merged:true,acceptedSubmitId:id};
+            await flush();
+            return {unrelated,fresh,queued:pend.get().length,kind:addHand.kind,saved:server.notes.map(n=>n.text)};
+            """,
+        )
+        self.assertEqual((result["unrelated"], result["fresh"]), (2, 2))
+        self.assertEqual((result["queued"], result["kind"]), (0, "saved"))
+        self.assertEqual(result["saved"], ["重试交接", "之后的保存"])
+
+    def test_cross_tab_receipts_ignore_stale_attempts_and_poll_can_recover_a_missed_merge(self):
+        result = _run_inline_js(
+            'mode="offline";$("ntext").value="跨页补传";addAndHand();',
+            """
+            const {submitId,opId}=addHand.op,result={kind:"saved",seq:1,count:2,status:"pending"};
+            receiveAddHandResult(JSON.stringify({submitId:"unrelated",opId,result}));
+            receiveAddHandResult(JSON.stringify({submitId,opId:"earlier-attempt",result}));
+            const before=addHand.kind;
+            pend.set([]);
+            setHand({latest:{seq:2,status:"claimed",openCount:3,submitId:"newer",mergedSubmitIds:[submitId]}});
+            return {before,addHand};
+            """,
+        )
+        self.assertEqual(result["before"], "queued")
+        self.assertEqual(result["addHand"], {"kind": "saved", "seq": 2, "count": 3, "status": "claimed"})
+
+    def test_cross_tab_save_rejection_restores_input_without_queuing_a_missing_id(self):
+        result = _run_inline_js(
+            'mode="offline";seedNote({id:"old",page:1,status:"open",text:"已有意见"});$("ntext").value="未保存的意见";',
+            """
+            addAndHand();
+            const {submitId,opId,dependsOn}=addHand.op;
+            pend.set([]);
+            receiveAddHandResult(JSON.stringify({submitId,opId,result:{kind:"saveFailed",reason:"保存被拒"}}));
+            const restored=$("ntext").value;
+            addAndHand();
+            return {restored,dependsOn,ids:addHand.op.noteIds};
+            """,
+        )
+        self.assertEqual(result["restored"], "未保存的意见")
+        self.assertEqual(len(result["ids"]), 2)
+        self.assertIn("old", result["ids"])
+        self.assertNotIn(result["dependsOn"], result["ids"])
+
     def test_old_service_adds_without_handoff_until_upgraded(self):
         result = _run_inline_js(
-            'srvNoSelective=true;$("ntext").value="旧服务期间的意见";',
+            'server.features=server.features.filter(f=>f!=="inline-handoff");srvNoInline=!supportsInlineHandoff(await getNotes());$("ntext").value="旧服务期间的意见";',
             """
             addAndHand();await flush();
             const old={calls:writes().map(c=>c.path),addHand,feedback:$("addHandFeedbackText").textContent,retryHidden:$("addHandRetryBtn").hidden};
-            srvNoSelective=false;retryAddHand();await flush();
+            server.features.push("inline-handoff");srvNoInline=!supportsInlineHandoff(await getNotes());retryAddHand();await flush();
             return {old,calls:writes().map(c=>c.path),addHand,batches:server.items.map(b=>b.openIds),notes:notes.length};
             """,
         )
