@@ -621,6 +621,7 @@ def focus_mode_checks(browser, tmp: Path):
                         page.evaluate("notes.some(n => n.text === '全屏选区引用批注' && n.quote)"),
                         "全屏 C 引用选中文字添加批注",
                     )
+            presenter_marks_checks(page, review)
             page.keyboard.press("ArrowRight")
             ok(page.evaluate("i") == 1, "全屏方向键翻页")
             page.keyboard.press("Escape")
@@ -630,6 +631,378 @@ def focus_mode_checks(browser, tmp: Path):
             ctx.close()
             if server:
                 stop(server)
+
+
+# #248 演示标记画在缩放舞台旁的画布上。像素是页面渲染出的可见结果，从这里读，不读内部变量。
+MARKS_LAYER = "document.getElementById('host').shadowRoot.getElementById('ae-presenter-layer')"
+
+
+def marks_ink(page):
+    """演示标记画布上的颜色：覆盖面积（alpha 加权，CSS 像素）、外接框（CSS 像素，相对画布）和一个不透明像素的颜色。
+
+    比较的是面积和外接框，不是逐像素个数：这里反复 getImageData 之后，Chrome 会把这块画布改成软件栅格化，
+    同一组图形的边缘抗锯齿会跟着变（实测面积差 0.2% 以内、外接框不变），按像素个数比会把渲染方式的变化当成标记变了。
+    """
+    return page.evaluate(
+        """() => {
+            const canvas = ("""
+        + MARKS_LAYER
+        + """).querySelector('canvas');
+            const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+            const k = devicePixelRatio || 1;
+            let ink = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, color = null;
+            for (let p = 0; p * 4 < data.length; p++) {
+                const alpha = data[p * 4 + 3];
+                if (!alpha) continue;
+                const x = p % canvas.width, y = Math.floor(p / canvas.width);
+                ink += alpha;
+                x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + 1); y1 = Math.max(y1, y + 1);
+                if (!color && alpha === 255) color = [data[p * 4], data[p * 4 + 1], data[p * 4 + 2]];
+            }
+            return {ink: +(ink / 255 / (k * k)).toFixed(1), box: ink ? [x0 / k, y0 / k, x1 / k, y1 / k] : null, color};
+        }"""
+    )
+
+
+def same_marks(actual, expected, tolerance=1.5):
+    """两份画布读数是不是同一组标记：外接框各边对得上，覆盖面积相差不到 1%。"""
+    if actual["box"] is None or expected["box"] is None:
+        return actual["box"] == expected["box"]
+    return all(abs(a - b) <= tolerance for a, b in zip(actual["box"], expected["box"])) and abs(
+        actual["ink"] - expected["ink"]
+    ) <= max(1.0, expected["ink"] * 0.01)
+
+
+def marks_row_ink(page, fy):
+    """横扫演示标记画布的一行，返回每段颜色的 [中点横坐标, 覆盖宽度]（CSS 像素）。
+
+    覆盖宽度按 alpha 加权，与线条落在像素的哪个位置无关：3 px 的线读出 3，5 px 读出 5。
+    """
+    return page.evaluate(
+        """fy => {
+            const canvas = ("""
+        + MARKS_LAYER
+        + """).querySelector('canvas'), k = devicePixelRatio || 1;
+            const data = canvas.getContext('2d').getImageData(0, Math.round(fy * canvas.height), canvas.width, 1).data;
+            const runs = [];
+            let ink = 0;
+            for (let x = 0; x < canvas.width; x++) {
+                const alpha = data[x * 4 + 3];
+                ink += alpha / 255;
+                if (ink && (!alpha || x === canvas.width - 1)) {
+                    runs.push([+((x - ink / 2 + (alpha ? 1 : 0)) / k).toFixed(2), +(ink / k).toFixed(2)]);
+                    ink = 0;
+                }
+            }
+            return runs;
+        }""",
+        fy,
+    )
+
+
+def marks_ink_near(page, fx, fy, radius):
+    """以稿件相对坐标 (fx, fy) 为中心、边长 2 × radius + 1 CSS 像素的方格里，颜色的覆盖面积（CSS 像素）。"""
+    return page.evaluate(
+        """([fx, fy, radius]) => {
+            const canvas = ("""
+        + MARKS_LAYER
+        + """).querySelector('canvas'), k = devicePixelRatio || 1;
+            const w = Math.round(radius * k), cx = Math.round(fx * canvas.width), cy = Math.round(fy * canvas.height);
+            const data = canvas.getContext('2d').getImageData(cx - w, cy - w, 2 * w + 1, 2 * w + 1).data;
+            let ink = 0;
+            for (let p = 3; p < data.length; p += 4) ink += data[p] / 255;
+            return +(ink / (k * k)).toFixed(2);
+        }""",
+        [fx, fy, radius],
+    )
+
+
+def presenter_marks_checks(page, review):
+    """#248 标注框、画笔与清除本页：真实按键、点击、拖动，结果从演示标记画布的像素读出。
+
+    第一页依次留下：框 A（0.25, 0.30 到 0.70, 0.70）、框 B（标点处 0.40, 0.50 到 0.52, 0.65）、
+    折线笔迹（0.15, 0.78 起，含一段竖线）和圆点（0.85, 0.15）。坐标都是稿件框内的相对位置，各行扫描只穿过要量的线。
+    结束时停在第一页、全屏内、没有绘制工具也没有浮层，交回给后续检查。
+    """
+    if not page.evaluate("FILE"):
+        # 前面的步骤刚添加过批注：等它们都落盘再取基线，免得把在途写入算到演示标记头上。
+        ok(
+            wait_until(
+                lambda: (
+                    sorted(n["id"] for n in disk_notes(review)) == page.evaluate("() => notes.map(n => n.id).sort()")
+                ),
+                page,
+                5,
+                condition="已有批注全部落盘",
+            ),
+            "演示标记检查开始前，已有批注都已落盘",
+        )
+        disk_before = disk_notes(review)
+    bar = page.get_by_role("toolbar", name="演示工具栏")
+    pointer = bar.get_by_role("button", name="演示指针", exact=True)
+    rect = bar.get_by_role("button", name="标注框", exact=True)
+    pen = bar.get_by_role("button", name="画笔", exact=True)
+    clear = bar.get_by_role("button", name="清除本页", exact=True)
+    off = ["false", "false", "false"]
+
+    def pressed():
+        return [b.get_attribute("aria-pressed") for b in (pointer, rect, pen)]
+
+    def settled(button, prop):
+        # 按钮有 120 ms 的颜色过渡：等它自己的动画结束，再读计算样式。
+        return button.evaluate(
+            "(el, prop) => Promise.all(el.getAnimations().map(a => a.finished)).then(() => getComputedStyle(el)[prop])",
+            prop,
+        )
+
+    def at(fx, fy):
+        box = page.locator("#host #ae-stage").bounding_box()
+        return box["x"] + box["width"] * fx, box["y"] + box["height"] * fy
+
+    def drag(points):
+        x, y = at(*points[0])
+        page.mouse.move(x, y)
+        page.mouse.down()
+        for point in points[1:]:
+            x, y = at(*point)
+            page.mouse.move(x, y, steps=6)
+        page.mouse.up()
+
+    def cursor():
+        x, y = at(0.5, 0.5)
+        return page.evaluate(
+            """([x, y]) => {
+                let target = document.elementFromPoint(x, y);
+                if (target.shadowRoot) target = target.shadowRoot.elementFromPoint(x, y);
+                return getComputedStyle(target).cursor;
+            }""",
+            [x, y],
+        )
+
+    def formal():
+        pins = page.locator("#host .ae-pin, #host .ae-region").evaluate_all(
+            "els => els.map(el => [el.dataset.id, el.style.left, el.style.top, el.style.width, el.style.height])"
+        )
+        return page.evaluate("() => notes.map(n => [n.id, n.text, n.pin || null, n.edit || null])"), pins
+
+    console = []
+
+    def on_console(message):
+        console.append(message.text)
+
+    page.on("console", on_console)
+    unsaved = page.evaluate("hasPrivateUnsaved()")
+    formal_before = formal()
+    ok(rect.count() == 1 and pen.count() == 1 and clear.count() == 1, "全屏工具栏提供标注框、画笔和清除本页")
+    ok(
+        pressed() == off and clear.is_disabled() and marks_ink(page)["ink"] == 0,
+        "默认不选绘制工具；本页没有演示标记，清除本页不可用",
+    )
+    ok(
+        settled(rect, "color") == settled(pointer, "color") and float(settled(clear, "opacity")) < 0.7,
+        "标注框图标与演示指针同为默认白色；不可用的清除本页明显变暗",
+    )
+
+    page.keyboard.press("r")
+    ok(pressed() == ["false", "true", "false"] and cursor() == "crosshair", "R 选中标注框，稿件上变成十字光标")
+    ok(settled(rect, "color") == "rgb(22, 101, 52)", "选中的标注框图标是深绿色")
+    rect.click()
+    ok(pressed() == off, "再点一次标注框按钮取消选择")
+    rect.click()
+    pen.click()
+    rect.click()
+    ok(marks_ink(page)["ink"] == 0 and pressed() == ["false", "true", "false"], "点击工具栏按钮不绘图")
+
+    box = page.locator("#host #ae-stage").bounding_box()
+    drag([(0.7, 0.7), (0.25, 0.3)])
+    ink = marks_ink(page)
+    want = [0.25 * box["width"] - 1.5, 0.3 * box["height"] - 1.5, 0.7 * box["width"] + 1.5, 0.7 * box["height"] + 1.5]
+    ok(
+        ink["box"] is not None
+        and all(abs(a - b) <= 1.5 for a, b in zip(ink["box"], want))
+        and ink["color"] == [255, 53, 75]
+        and page.is_hidden("#selbar"),
+        "从右下往左上拖出红色 #FF354B 标注框，不产生文字选区",
+    )
+    runs = marks_row_ink(page, 0.4)
+    ok(len(runs) == 2 and all(abs(run[1] - 3) <= 0.35 for run in runs), "框线宽 3 px")
+
+    # 起笔点落在已有批注的标点上：演示层接住这次拖动，标点的预览和拖动都不发生。
+    mark = page.locator("#host .ae-pin:not(.pending)").first
+    pin_box = mark.bounding_box()
+    pin_at = mark.evaluate("el => [el.style.left, el.style.top]")
+    page.mouse.move(pin_box["x"] + pin_box["width"] / 2, pin_box["y"] + pin_box["height"] / 2)
+    page.mouse.down()
+    x, y = at(0.52, 0.65)
+    page.mouse.move(x, y, steps=6)
+    page.mouse.up()
+    runs = marks_row_ink(page, 0.575)
+    ok(
+        page.is_hidden("#pinpop")
+        and mark.evaluate("el => [el.style.left, el.style.top]") == pin_at
+        and len(runs) == 4
+        and all(
+            abs(run[0] - edge) <= 1
+            for run, edge in zip(
+                runs, (0.25 * box["width"], 0.4 * box["width"], 0.52 * box["width"], 0.7 * box["width"])
+            )
+        )
+        and all(abs(run[1] - 3) <= 0.35 for run in runs),
+        "从已有批注的标点上起笔照样画框，不弹出批注预览，也不拖动标点",
+    )
+
+    page.keyboard.press("b")
+    pen_cursor = cursor()
+    ok(
+        pressed() == ["false", "false", "true"]
+        and pen_cursor.startswith('url("data:image/svg+xml,')
+        and pen_cursor.endswith('") 10 10, crosshair'),
+        "B 选中画笔，稿件上换成圆点光标",
+    )
+    drag([(0.15, 0.78), (0.15, 0.92), (0.35, 0.8), (0.5, 0.92), (0.65, 0.8)])
+    x, y = at(0.85, 0.15)
+    page.mouse.click(x, y)
+    ok(
+        all(marks_ink_near(page, fx, fy, 3) > 5 for fx, fy in ((0.15, 0.78), (0.35, 0.8), (0.5, 0.92), (0.65, 0.8)))
+        and abs(marks_ink_near(page, 0.85, 0.15, 6) - 19.6) <= 1.5,
+        "画笔沿拖动轨迹留下红色笔迹；单击不拖动留下一个直径 5 px 的圆点",
+    )
+    runs = marks_row_ink(page, 0.85)
+    ok(
+        any(abs(run[0] - 0.15 * box["width"]) <= 1 and abs(run[1] - 5) <= 0.35 for run in runs),
+        "笔迹宽 5 px",
+    )
+    ok(not clear.is_disabled(), "画下标记后清除本页可用")
+
+    first = marks_ink(page)
+    page.keyboard.press("m")
+    ok(pressed() == ["true", "false", "false"] and same_marks(marks_ink(page), first), "M 从画笔回到演示指针，标记不丢")
+    page.keyboard.press("m")
+    ok(pressed() == off and same_marks(marks_ink(page), first), "关闭演示工具后标记仍在")
+    page.keyboard.press("b")
+    page.keyboard.press("ArrowRight")
+    ok(page.evaluate("i") == 1 and pressed() == ["false", "false", "true"], "翻页保留画笔")
+    ok(marks_ink(page)["ink"] == 0 and clear.is_disabled(), "新一页不带上一页的演示标记")
+    page.keyboard.press("r")
+    drag([(0.2, 0.2), (0.5, 0.5)])
+    ok(marks_ink(page)["ink"] > 0 and not clear.is_disabled(), "第二页画自己的标注框")
+    page.keyboard.press("ArrowLeft")
+    ok(
+        page.evaluate("i") == 0 and same_marks(marks_ink(page), first),
+        "回到第一页，框、笔迹和圆点原样恢复，第二页的框没有跟来",
+    )
+
+    wide = page.evaluate("() => (%s).getBoundingClientRect().width" % STAGE)
+    page.set_viewport_size({"width": 1200, "height": 760})
+    wait_dom(
+        page,
+        "w => Math.abs((%s).getBoundingClientRect().width - w) > 20" % STAGE,
+        3,
+        arg=wide,
+        condition="窗口变化后稿件重新排版",
+    )
+    box = page.locator("#host #ae-stage").bounding_box()
+    ink = marks_ink(page)
+    want = [
+        0.15 * box["width"] - 2.5,
+        0.15 * box["height"] - 2.5,
+        0.85 * box["width"] + 2.5,
+        0.92 * box["height"] + 2.5,
+    ]
+    ok(
+        box["width"] < wide - 20
+        and ink["box"] is not None
+        and all(abs(a - b) <= 1.5 for a, b in zip(ink["box"], want)),
+        "窗口尺寸变化后，框、笔迹和圆点仍对准稿件上的原位置",
+    )
+    page.set_viewport_size({"width": 1440, "height": 900})
+    wait_dom(
+        page,
+        "w => Math.abs((%s).getBoundingClientRect().width - w) < 1" % STAGE,
+        3,
+        arg=wide,
+        condition="恢复窗口后稿件排回原尺寸",
+    )
+    ok(same_marks(marks_ink(page), first), "恢复窗口尺寸后，标记与原先一致")
+
+    page.keyboard.press("Escape")
+    ok(wait_dom(page, "() => !document.body.classList.contains('focus-mode')", 3), "没有浮层时 Esc 退出全屏")
+    ok(
+        not page.evaluate("() => (%s).checkVisibility()" % MARKS_LAYER) and marks_ink(page)["ink"] == 0,
+        "退出全屏后演示标记隐藏",
+    )
+    # 退出原生全屏是异步的：等它真的退出再重新进入，否则退出完成的那一刻会把刚进入的全屏关掉。
+    wait_dom(page, "() => !document.fullscreenElement", 3, condition="原生全屏退出完成")
+    page.keyboard.press("f")
+    bar.wait_for(state="visible", timeout=3000)
+    ok(pressed() == off and same_marks(marks_ink(page), first), "重新进入全屏，恢复本页演示标记，绘制工具关闭")
+
+    clear.click()
+    ok(marks_ink(page)["ink"] == 0 and clear.is_disabled(), "清除本页移除本页的演示标记")
+    ok(formal() == formal_before, "清除本页后，正式批注和标点不变")
+    page.keyboard.press("ArrowRight")
+    ok(marks_ink(page)["ink"] > 0 and not clear.is_disabled(), "其他页的演示标记保留")
+    page.keyboard.press("ArrowLeft")
+    ok(marks_ink(page)["ink"] == 0 and clear.is_disabled(), "清除过的页保持空白")
+
+    heading = page.locator("#host h1").first
+    drag_select(page, heading)
+    page.keyboard.press("r")
+    ok(page.is_visible("#repbox") and pressed() == off, "选区上的 R 仍是「改为」，不会切到标注框")
+    page.keyboard.press("Escape")
+    # 第 3 页的标题与讲稿有对应句：选中后 B 切换「同时改」，不切到画笔。
+    page.keyboard.press("ArrowRight")
+    page.keyboard.press("ArrowRight")
+    drag_select(page, page.locator("#host h2").first)
+    pair_before = page.is_checked("#pairOn")
+    page.keyboard.press("b")
+    ok(
+        page.is_visible("#selbar") and page.is_checked("#pairOn") != pair_before and pressed() == off,
+        "选区上的 B 仍切换「同时改」，不会切到画笔",
+    )
+    page.keyboard.press("Escape")
+    page.keyboard.press("Home")
+    page.keyboard.press("c")
+    typed = page.input_value("#ntext")
+    page.fill("#ntext", "")
+    page.keyboard.type("rb")
+    typed_rb = page.input_value("#ntext") == "rb"
+    page.fill("#ntext", typed)
+    page.keyboard.press("Escape")
+    # 浮动输入框打开期间工具栏是隐藏的，关掉它再读按钮状态。
+    ok(typed_rb and pressed() == off, "浮动输入框里的 R、B 是文字，不切换工具")
+    page.keyboard.press("h")
+    page.keyboard.press("r")
+    page.keyboard.press("b")
+    ok(page.is_visible("#help") and pressed() == off, "说明浮层打开时不误触")
+    page.keyboard.press("Escape")
+    ok(page.is_hidden("#help") and page.evaluate("focusMode"), "Esc 关闭说明浮层，仍留在全屏")
+    ok(formal() == formal_before, "画框、书写和切换工具都没有改动正式批注")
+
+    page.keyboard.press("ArrowRight")
+    ok(marks_ink(page)["ink"] > 0, "刷新前第二页仍有演示标记")
+    page.reload()
+    if not page.evaluate("FILE"):
+        ok(wait_mode(page, "server"), "刷新后重新连上本地服务")
+    page.click("#focusBtn")
+    ok(wait_dom(page, "() => document.body.classList.contains('focus-mode')", 3), "刷新后重新进入全屏")
+    bar.wait_for(state="visible", timeout=3000)
+    ok(pressed() == off, "刷新后重新进入全屏：绘制工具关闭")
+    page.keyboard.press("Home")
+    page.keyboard.press("ArrowRight")
+    ok(page.evaluate("i") == 1 and marks_ink(page)["ink"] == 0 and clear.is_disabled(), "刷新后第二页的演示标记清空")
+    page.keyboard.press("Home")
+    ok(marks_ink(page)["ink"] == 0 and clear.is_disabled(), "刷新后第一页的演示标记清空")
+
+    mark.click()
+    ok(page.is_visible("#pinpop") and pressed() == off, "关闭绘制工具后，点击标点仍打开批注预览")
+    page.keyboard.press("Escape")
+    ok(page.is_hidden("#pinpop"), "Esc 关闭批注预览")
+    ok(page.evaluate("hasPrivateUnsaved()") == unsaved, "演示标记不改变未保存状态")
+    ok(not any("Content Security Policy" in text for text in console), "圆点光标的图片没有被内容安全策略拦下")
+    page.remove_listener("console", on_console)
+    if not page.evaluate("FILE"):
+        ok(disk_notes(review) == disk_before, "画框、书写和清除本页都没有改动落盘批注")
 
 
 def inline_handoff_checks(browser, tmp: Path):

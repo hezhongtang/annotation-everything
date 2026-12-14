@@ -804,14 +804,14 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
 <div id="presenterCursor" aria-hidden="true" hidden></div>
 <div id="toast"></div>
 <div class="modal" id="help"><div class="dlg"><div class="pad">__INTRO__<div class="keys" data-ae-lang="zh-CN">快捷键：← → 翻页，Home / End 首末页；L 跳到上次批注的页；H 说明，N 全部批注，A 交给 Agent，J 处理记录（每次交给 Agent 算一批：解决了几条、处理摘要；先改后审的批次分初改、复核两段，可在这里请求复核或直接定稿），P 在报告上标注，C 写批注，K 填技能，G 常驻技能（每条批注按范围都让 Agent 先调用）；Esc 关闭或取消。<br>通过顶部按钮停止审阅，按 Esc 取消确认。<br>布局：[ 切换侧栏，] 切换讲稿，\ 切换底部面板；F 全屏专注。全屏里 C 打开浮动输入框，⌘/Ctrl + ↵ 添加，或点「添加并交给 Agent 改稿」直接交出本次审阅内所有可提交批注；P 标注，S 风格优化，← → 翻页，选中文字后 D / R / C 照常可用；Esc 先关闭浮层，再退出全屏。输入框聚焦时不触发布局快捷键。<br>
-全屏演示工具：逐页稿件全屏下显示底部居中悬浮工具栏；M 开关演示指针，1 / 4 / 6 直切三款指针（01 经典朱红、04 珊瑚折纸、06 蓝色飞翼），点击当前款向上展开其余款式；演示操作不写入批注。<br>
+全屏演示工具：逐页稿件全屏下显示底部居中悬浮工具栏；M 开关演示指针，1 / 4 / 6 直切三款指针（01 经典朱红、04 珊瑚折纸、06 蓝色飞翼），点击当前款向上展开其余款式；R 拖出红色标注框，B 用画笔自由画线，绘制中按 M 回到演示指针；标注框和笔迹按页保留，翻页不丢，退出全屏时隐藏、重新进入后恢复，刷新后清空，「清除本页」只移除本页的演示标记；演示操作不写入批注。<br>
 在报告上标注（P）：进入标注后，在报告上<b>单击</b>放一个点，或<b>按住拖动</b>框选一块区域（像截图那样），再写意见。点和框都可以直接拖动，框拖右下角可调大小；点一下弹出这条批注的编辑、标为已处理、去掉标注、删除；鼠标移到批注列表上，对应标注会高亮。已有的批注在「编辑」里可以补标注或重新标注。<br>
 风格优化（S）：选范围——1 整页、2 标注处（用刚放的点或框；还没有就进入标注）；可写想要的方向（不写也行），再添加批注。<br>
 「技能」：某条批注需要特定技能（skill）才能改好时填上，多个用逗号分隔；Agent 处理这条前会先调用它们。候选来自技能目录和用过的技能，会参考当前审阅和批注给出建议；可查看全部，或按名称、说明搜索，用上下方向键和回车选择；搜不到时会说明没有匹配的技能。技能名称和说明始终用目录里的原文，不随界面语言改写。<br>
 选中报告或讲稿里的文字后：D 删除这段（再按一次 D 或 ↵ 确认，防止打字时误触），R 改为…（在弹出的框里改好按 ↵），C 以它为引用写批注；另一侧同一页有相同或相近的句子时会提示「同时改」（默认勾选，B 切换）。写批注时 ⌘/Ctrl + ↵ 添加。<br>
 批注保存：用本地服务打开（地址是 http://127.0.0.1:端口）时，每次改动自动写入审阅目录的 notes.json，Agent 可直接读取；直接双击打开 HTML 时批注只存在本浏览器，用「复制全部」或「下载」交给 Agent。</div>
 <div class="keys" data-ae-lang="en" hidden>Shortcuts: ← → change page, Home / End for the first and last page; L jumps to the page of the last annotation; H help, N all annotations, A hand to the agent, J processing history (each hand-off counts as one batch: how many it solved and its summary; a draft-then-review batch splits into a draft stage and a review stage, and you can ask for the review or finalize it here), P annotate on the report, C write an annotation, K fill in skills, G standing skills (every annotation asks the agent to call them first, by scope); Esc closes or cancels.<br>Use the top button to stop the review. Press Esc to cancel the confirmation.<br>Layout: [ toggles the sidebar, ] toggles speaker notes, and \ toggles the bottom panel; F enters focus mode. In focus mode, C opens the floating composer and ⌘/Ctrl + ↵ adds an annotation, or click "Add and hand to agent" to submit all ready annotations in this review without leaving focus mode; P marks the report, S opens Style, ← → changes page, and D / R / C work on selected text. Esc closes the current overlay before leaving focus mode. Layout shortcuts do not run while typing.<br>
-Full-screen presentation tools: paged reviews show a bottom-center floating toolbar in focus mode; M toggles the presentation pointer, 1 / 4 / 6 switch directly among the three styles (01 Classic Vermilion, 04 Coral Origami, 06 Blue Wing), and clicking the current style opens the others upward; presentation actions never create or edit annotations.<br>
+Full-screen presentation tools: paged reviews show a bottom-center floating toolbar in focus mode; M toggles the presentation pointer, 1 / 4 / 6 switch directly among the three styles (01 Classic Vermilion, 04 Coral Origami, 06 Blue Wing), and clicking the current style opens the others upward; R drags out a red rectangle, B draws freehand with the pen, and M returns from a drawing tool to the pointer; rectangles and strokes are kept per page: they stay across page turns, hide when you leave focus mode and return when you re-enter, and clear on refresh; "Clear page" removes the presentation marks on the current page only; presentation actions never create or edit annotations.<br>
 Annotate on the report (P): once you are in marking mode, <b>click</b> on the report to drop a pin, or <b>hold and drag</b> to select an area (like a screenshot), then write your request. Pins and areas can both be dragged, and an area is resized from its bottom-right corner; click one to edit that annotation, mark it resolved, remove the mark or delete it; hover an annotation in the panel and its mark lights up. An existing annotation can be given a mark, or re-annotated, from Edit.<br>
 Style (S): choose a scope — 1 whole page, 2 at the mark (the pin or area you just placed; if there is none, marking mode starts); you can write the direction you want (or leave it empty), then add the annotation.<br>
 "Skills": when an annotation needs a particular skill to be done well, fill it in and separate several with commas; the agent calls them before handling this annotation. Candidates come from the skill catalog and the skills already used, with suggestions based on the current review and its annotations; you can see them all, or search by name or description, and choose with the arrow keys and Enter; when nothing matches it says so. Skill names and descriptions always stay as the catalog has them and are not rewritten for the interface language.<br>
@@ -6156,6 +6156,62 @@ const Presenter=(()=>{
 // ---------- Presenter pointer trail (#247) ----------
 // ---------- Presenter pointer trail end ----------
 // ---------- Presenter page marks (#248) ----------
+(()=>{
+  const ICON='viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-linejoin="round" aria-hidden="true"';
+  // 圆点光标：红点对准笔尖，白环与暗边让它在深浅稿件和已画的红线上都看得清。
+  const DOT_CURSOR='url("data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">'
+    +'<circle cx="10" cy="10" r="6.75" fill="none" stroke="#1f2937" stroke-opacity=".55" stroke-width="1.5"/>'
+    +'<circle cx="10" cy="10" r="5" fill="none" stroke="#ffffff" stroke-width="2.5"/>'
+    +'<circle cx="10" cy="10" r="3.5" fill="#ff354b"/></svg>')+'") 10 10, crosshair';
+  // 标记按页面键留在页面内存里，坐标相对稿件框归一化到 0 到 1；刷新即清空，不写入批注或浏览器存储。
+  const COLOR="#ff354b",pages=new Map();let start=null,draft=null;
+  const marksOf=key=>pages.get(key)||[];
+  const add=mark=>Presenter.getPageKey()&&pages.set(Presenter.getPageKey(),[...marksOf(Presenter.getPageKey()),mark]);
+  const box=(a,b)=>({kind:"rect",x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),w:Math.abs(a.x-b.x),h:Math.abs(a.y-b.y)});
+  const addPoint=(stroke,point)=>{const last=stroke.points[stroke.points.length-1];
+    if(!last||last.x!==point.x||last.y!==point.y)stroke.points.push({x:point.x,y:point.y})};
+  // 框线 3 CSS px、方角；笔迹 5 CSS px、圆头圆折，只有一个点时画成圆点。两种图形各自写全描边状态，不继承上一笔留下的。
+  const painters={
+    rect(m,ctx,full){if(!m.w&&!m.h)return;ctx.lineWidth=3;ctx.lineCap="butt";ctx.lineJoin="miter";
+      ctx.strokeRect(m.x*full.x,m.y*full.y,m.w*full.x,m.h*full.y)},
+    pen(m,ctx,full){
+      ctx.lineWidth=5;ctx.lineCap=ctx.lineJoin="round";ctx.beginPath();
+      const at=p=>[p.x*full.x,p.y*full.y];
+      if(m.points.length<2){const [x,y]=at(m.points[0]);ctx.arc(x,y,2.5,0,Math.PI*2);ctx.fill();return}
+      m.points.forEach((p,j)=>{const [x,y]=at(p);ctx[j?"lineTo":"moveTo"](x,y)});ctx.stroke()}};
+  function draw(list=marksOf(Presenter.getPageKey())){
+    const canvas=Presenter.getCanvas("marks"),ctx=canvas.getContext("2d"),full=Presenter.normToCanvas({x:1,y:1},canvas);
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.strokeStyle=ctx.fillStyle=COLOR;
+    for(const m of draft?[...list,draft]:list)painters[m.kind](m,ctx,full);
+  }
+  Presenter.on("page-change",()=>draw());
+  Presenter.on("layout",()=>draw());   // 宿主每次 fit() 都会重设画布尺寸，画布随之被清空
+  Presenter.on("focus-enter",()=>draw());
+  Presenter.on("focus-exit",()=>draw([]));   // 退出全屏只擦画布，标记留在内存里
+  Presenter.registerTool({id:"rect",key:"r",labelKey:"viewer.presenter.rect",titleKey:"viewer.presenter.rectTitle",cursor:"crosshair",
+    onGestureStart({point}){start=point;draft=box(point,point);draw()},
+    onGestureMove({point}){draft=box(start,point);draw()},
+    onGestureEnd({point}){
+      const mark=box(start,point),full=Presenter.normToCanvas({x:1,y:1},Presenter.getCanvas("marks"));draft=start=null;
+      if(mark.w*full.x>=4||mark.h*full.y>=4)add(mark);   // 手抖出的小框不算：宽、高都不到 4 CSS px 就丢弃
+      draw();Presenter.syncToolbar()},   // 「清除本页」是否可用取决于本页有没有标记
+    onGestureCancel(){draft=start=null;draw()},
+    iconSvg:`<svg ${ICON} stroke-width="1.3"><rect x="4.5" y="5.5" width="11" height="9"/><g fill="currentColor" stroke="none">`
+      +[[4.5,5.5],[15.5,5.5],[4.5,14.5],[15.5,14.5]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="1.9"/>`).join("")+"</g></svg>"});
+  Presenter.registerTool({id:"pen",key:"b",labelKey:"viewer.presenter.pen",titleKey:"viewer.presenter.penTitle",cursor:DOT_CURSOR,
+    onGestureStart({point}){draft={kind:"pen",points:[]};addPoint(draft,point);draw()},
+    onGestureMove({point}){addPoint(draft,point);draw()},
+    onGestureEnd({point}){addPoint(draft,point);add(draft);draft=null;draw();Presenter.syncToolbar()},
+    onGestureCancel(){draft=null;draw()},
+    iconSvg:`<svg ${ICON} stroke-width="1.5" stroke-linecap="round"><g transform="rotate(45 10 10)">`
+      +'<rect x="7.8" y="2.5" width="4.4" height="10" rx="1"/><path d="M7.8 12.5 10 16.6l2.2-4.1"/></g></svg>'});
+  Presenter.registerAction({id:"clear-page",labelKey:"viewer.presenter.clearPage",titleKey:"viewer.presenter.clearPageTitle",
+    isDisabled:()=>!marksOf(Presenter.getPageKey()).length,
+    onClick(){pages.delete(Presenter.getPageKey());draw()},
+    iconSvg:`<svg ${ICON} stroke-width="1.5" stroke-linecap="round"><g transform="rotate(-45 10 10)">`
+      +'<rect x="4.5" y="7.75" width="11" height="4.5" rx="1.3"/><path d="M11.5 7.75v4.5"/></g><path d="M3.5 16.5h13"/></svg>'});
+})();
 // ---------- Presenter page marks end ----------
 
 (async function init(){
