@@ -104,6 +104,7 @@ MODULE_RESOURCES = {
     "tests.test_ae_target": ("host-state",),  # --target doctor 真实子进程读全机视图
     "tests.test_ae_uninstall": ("host-state",),  # 真实 serve.py + real_ps 用例
     "tests.test_serve_locale": ("host-state",),  # CLI 安全自检短暂启动真实 serve.py
+    "tests.test_inline_handoff": ("host-state",),  # 批注栏直交回归在回环端口启动 ReviewServer
     "tests.test_review_stop": ("host-state",),  # 审阅停止回归启动真实 serve.py
     "tests.test_vault_reviews": ("host-state",),  # 保险箱审阅启动真实 serve.py、使用共享端口池
     "tests.test_vault_overview": ("host-state",),  # 总览保险箱启动真实 serve.py 与首页服务、使用共享端口池

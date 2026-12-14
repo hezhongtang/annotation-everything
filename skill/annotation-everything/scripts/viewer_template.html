@@ -175,6 +175,9 @@ body.focus-mode #nform{display:none;position:fixed;z-index:6;left:50%;bottom:20p
 body.focus-mode.focus-composer #nform{display:flex}
 body.focus-mode #focusHint{position:fixed;display:flex;align-items:center;justify-content:center;gap:var(--ae-space-lg);left:0;right:0;bottom:12px;color:var(--ae-on-dark);font-size:var(--ae-small)}
 body.focus-mode.focus-composer #focusHint{display:none}
+#focusHandStatus{font:inherit;background:rgba(255,255,255,.12);color:var(--ae-on-dark);border:1px solid rgba(255,255,255,.28);border-radius:var(--ae-radius-pill);padding:var(--ae-gap-3) var(--ae-gap-10);max-width:50vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#focusHandStatus:hover{background:rgba(255,255,255,.2)}
+#focusHandStatus[hidden]{display:none}
 #focusExit{font:inherit;background:transparent;color:inherit;border:1px solid var(--ae-mut);border-radius:var(--ae-radius);padding:var(--ae-gap-4) var(--ae-gap-10)}
 @media(max-width:1200px){
   #modeSwitch{position:static;transform:none}
@@ -263,6 +266,17 @@ body.focus-mode.focus-composer #focusHint{display:none}
 .form .row{display:flex;gap:var(--ae-gap-6);align-items:center;flex-wrap:wrap;font-size:var(--ae-text)}
 .form select,.form button{font:inherit;font-size:var(--ae-text);border:1px solid var(--ae-line);border-radius:var(--ae-radius);padding:var(--ae-gap-4) var(--ae-gap-10);background:var(--ae-panel);cursor:pointer}
 .form button.primary{background:var(--ae-navy);border-color:var(--ae-navy);color:var(--ae-panel);white-space:nowrap}
+.form button.hand-inline{background:var(--ae-green);border-color:var(--ae-green);color:var(--ae-panel);font-weight:600;white-space:nowrap}
+.form button.hand-inline.unavailable{background:var(--ae-bg);border-color:var(--ae-line);color:var(--ae-mut);font-weight:400}
+.add-actions{display:inline-flex;align-items:center;gap:var(--ae-gap-6);flex-wrap:wrap;justify-content:flex-end}
+.add-hand-group{display:inline-flex;align-items:center;gap:var(--ae-gap-6);flex-wrap:wrap}
+.add-hand-group[hidden],.add-hand-count[hidden],.add-hand-feedback[hidden],#addHandRetryBtn[hidden]{display:none}
+.add-hand-count{white-space:nowrap;font-variant-numeric:tabular-nums}
+.add-hand-feedback{display:flex;align-items:center;gap:var(--ae-space);flex-wrap:wrap;font-size:var(--ae-small);line-height:1.5;padding:var(--ae-gap-4) var(--ae-space);border-radius:var(--ae-radius-sm);background:var(--ae-bg);color:var(--ae-mut)}
+.add-hand-feedback.ok{background:var(--ae-success-bg);border:1px solid var(--ae-success-line);color:var(--ae-green)}
+.add-hand-feedback.warn{background:var(--ae-warm);border:1px solid var(--ae-warm-line);color:var(--ae-amber)}
+.add-hand-feedback.err{background:var(--ae-danger-bg);border:1px solid var(--ae-danger-line);color:var(--ae-warning)}
+.add-hand-feedback button{font:inherit;font-size:var(--ae-small);padding:var(--ae-gap-2) var(--ae-space)}
 .form button.on{background:var(--ae-danger-bg);border-color:var(--ae-red);color:var(--ae-warning)}
 .quote{font-size:var(--ae-compact);color:var(--ae-mut);background:var(--ae-bg);border-radius:var(--ae-radius-sm);padding:var(--ae-gap-4) var(--ae-space);display:none}
 .badge{display:inline-block;min-width:18px;padding:0 var(--ae-gap-6);border-radius:var(--ae-radius-pill);background:var(--ae-red);color:var(--ae-panel);font-size:var(--ae-small);margin-left:var(--ae-gap-4)}
@@ -369,6 +383,7 @@ header kbd{border-color:rgba(255,255,255,.35);background:rgba(255,255,255,.12)}
 .note .op{font-size:var(--ae-small);color:var(--ae-warning);margin-right:var(--ae-gap-6)}
 .note.done .body del,.note.done .body ins{background:none}
 #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--ae-ink);color:var(--ae-panel);padding:var(--ae-space) var(--ae-space-lg);border-radius:var(--ae-radius-md);font-size:var(--ae-text);display:none;z-index:10;max-width:80vw}
+body.focus-mode #toast{bottom:52px}
 
 /* 审阅总览：沿用方案 C 的左侧列表与右侧详情。 */
 .overview-entry{font:inherit;font-size:var(--ae-text);color:var(--ae-panel);text-decoration:none;border:1px solid rgba(255,255,255,.35);border-radius:var(--ae-radius);padding:var(--ae-gap-5) var(--ae-gap-10)}
@@ -655,11 +670,12 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
         <button data-act="style" id="styleBtn" data-title="viewer.styleBtnTitle" data-p-key="S"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z"/></svg><span class="sr-only" data-msg="viewer.styleBtn">风格优化</span></button>
 
         <span class="grow"></span>
-        <button class="primary" data-act="add" id="addBtn" data-title="viewer.layout.addTitle"><span id="addLabel" data-msg="viewer.add">添加批注</span></button></div></div>
+        <span class="add-actions"><button class="primary" data-act="add" id="addBtn" data-title="viewer.layout.addTitle"><span id="addLabel" data-msg="viewer.add">添加批注</span></button><span class="add-hand-group" id="addHandGroup"><button class="hand-inline" data-act="add-hand" id="addHandBtn" data-title="viewer.addHand.btnTitle"><span id="addHandLabel" data-msg="viewer.addHand.btn">添加并交给 Agent 改稿</span></button><span class="add-hand-count hint" id="addHandCount" aria-live="polite" hidden></span></span></span></div>
+      <div class="add-hand-feedback" id="addHandFeedback" role="status" aria-live="polite" hidden><span id="addHandFeedbackText"></span><button type="button" id="addHandRetryBtn" data-act="retry-hand" data-msg="viewer.addHand.retryBtn" hidden>重试交给 Agent 改稿</button></div></div>
       </div>
     </section>
   </section>
-  <div id="focusHint"><span data-msg="viewer.layout.focusHint"></span><button id="focusExit" data-msg="viewer.layout.exit"></button></div>
+  <div id="focusHint"><span data-msg="viewer.layout.focusHint"></span><button id="focusHandStatus" type="button" data-title="viewer.addHand.focusStatusTitle" hidden></button><button id="focusExit" data-msg="viewer.layout.exit"></button></div>
 <div id="selbar"><div class="sbtns"><button data-sel="delete" data-title="viewer.sel.deleteTitle" data-p-key="D"><span data-msg="viewer.sel.delete">删除</span><kbd>D</kbd></button><button data-sel="replace" data-title="viewer.sel.replaceTitle" data-p-key="R"><span data-msg="viewer.sel.replace">改为…</span><kbd>R</kbd></button><button data-sel="comment" data-title="viewer.sel.commentTitle" data-p-key="C"><span data-msg="viewer.sel.comment">批注</span><kbd>C</kbd></button></div>
 <label id="pairRow" data-title="viewer.pairTitle" data-p-key="B"><input type="checkbox" id="pairOn"><span id="pairText">同时改</span><kbd>B</kbd></label></div>
 <div id="pinpop" role="dialog"></div>
@@ -722,13 +738,13 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
 <div class="modal" id="batches"><div class="dlg"><div class="bar"><h2 data-msg="viewer.batch.title">处理记录</h2><span class="hint" id="batchSum"></span><label id="currentTaskToggleRow" hidden><input type="checkbox" role="switch" id="currentTaskToggle" aria-controls="batchCurrentDetail"><span data-msg="viewer.batch.currentToggle">当前任务详情</span></label><button data-close><span data-msg="viewer.batch.close">关闭</span><kbd>Esc</kbd></button></div>
 <div class="pad" id="batchList"></div></div></div>
 <div id="toast"></div>
-<div class="modal" id="help"><div class="dlg"><div class="pad">__INTRO__<div class="keys" data-ae-lang="zh-CN">快捷键：← → 翻页，Home / End 首末页；L 跳到上次批注的页；H 说明，N 全部批注，A 交给 Agent，J 处理记录（每次交给 Agent 算一批：解决了几条、处理摘要；先改后审的批次分初改、复核两段，可在这里请求复核或直接定稿），P 在报告上标注，C 写批注，K 填技能，G 常驻技能（每条批注按范围都让 Agent 先调用）；Esc 关闭或取消。<br>通过顶部按钮停止审阅，按 Esc 取消确认。<br>布局：[ 切换侧栏，] 切换讲稿，\ 切换底部面板；F 全屏专注。全屏里 C 打开浮动输入框，⌘/Ctrl + ↵ 添加；P 标注，S 风格优化，← → 翻页，选中文字后 D / R / C 照常可用；Esc 先关闭浮层，再退出全屏。输入框聚焦时不触发布局快捷键。<br>
+<div class="modal" id="help"><div class="dlg"><div class="pad">__INTRO__<div class="keys" data-ae-lang="zh-CN">快捷键：← → 翻页，Home / End 首末页；L 跳到上次批注的页；H 说明，N 全部批注，A 交给 Agent，J 处理记录（每次交给 Agent 算一批：解决了几条、处理摘要；先改后审的批次分初改、复核两段，可在这里请求复核或直接定稿），P 在报告上标注，C 写批注，K 填技能，G 常驻技能（每条批注按范围都让 Agent 先调用）；Esc 关闭或取消。<br>通过顶部按钮停止审阅，按 Esc 取消确认。<br>布局：[ 切换侧栏，] 切换讲稿，\ 切换底部面板；F 全屏专注。全屏里 C 打开浮动输入框，⌘/Ctrl + ↵ 添加，或点「添加并交给 Agent 改稿」直接交出本次审阅内所有可提交批注；P 标注，S 风格优化，← → 翻页，选中文字后 D / R / C 照常可用；Esc 先关闭浮层，再退出全屏。输入框聚焦时不触发布局快捷键。<br>
 在报告上标注（P）：进入标注后，在报告上<b>单击</b>放一个点，或<b>按住拖动</b>框选一块区域（像截图那样），再写意见。点和框都可以直接拖动，框拖右下角可调大小；点一下弹出这条批注的编辑、标为已处理、去掉标注、删除；鼠标移到批注列表上，对应标注会高亮。已有的批注在「编辑」里可以补标注或重新标注。<br>
 风格优化（S）：选范围——1 整页、2 标注处（用刚放的点或框；还没有就进入标注）；可写想要的方向（不写也行），再添加批注。<br>
 「技能」：某条批注需要特定技能（skill）才能改好时填上，多个用逗号分隔；Agent 处理这条前会先调用它们。候选来自技能目录和用过的技能，会参考当前审阅和批注给出建议；可查看全部，或按名称、说明搜索，用上下方向键和回车选择；搜不到时会说明没有匹配的技能。技能名称和说明始终用目录里的原文，不随界面语言改写。<br>
 选中报告或讲稿里的文字后：D 删除这段（再按一次 D 或 ↵ 确认，防止打字时误触），R 改为…（在弹出的框里改好按 ↵），C 以它为引用写批注；另一侧同一页有相同或相近的句子时会提示「同时改」（默认勾选，B 切换）。写批注时 ⌘/Ctrl + ↵ 添加。<br>
 批注保存：用本地服务打开（地址是 http://127.0.0.1:端口）时，每次改动自动写入审阅目录的 notes.json，Agent 可直接读取；直接双击打开 HTML 时批注只存在本浏览器，用「复制全部」或「下载」交给 Agent。</div>
-<div class="keys" data-ae-lang="en" hidden>Shortcuts: ← → change page, Home / End for the first and last page; L jumps to the page of the last annotation; H help, N all annotations, A hand to the agent, J processing history (each hand-off counts as one batch: how many it solved and its summary; a draft-then-review batch splits into a draft stage and a review stage, and you can ask for the review or finalize it here), P annotate on the report, C write an annotation, K fill in skills, G standing skills (every annotation asks the agent to call them first, by scope); Esc closes or cancels.<br>Use the top button to stop the review. Press Esc to cancel the confirmation.<br>Layout: [ toggles the sidebar, ] toggles speaker notes, and \ toggles the bottom panel; F enters focus mode. In focus mode, C opens the floating composer and ⌘/Ctrl + ↵ adds an annotation; P marks the report, S opens Style, ← → changes page, and D / R / C work on selected text. Esc closes the current overlay before leaving focus mode. Layout shortcuts do not run while typing.<br>
+<div class="keys" data-ae-lang="en" hidden>Shortcuts: ← → change page, Home / End for the first and last page; L jumps to the page of the last annotation; H help, N all annotations, A hand to the agent, J processing history (each hand-off counts as one batch: how many it solved and its summary; a draft-then-review batch splits into a draft stage and a review stage, and you can ask for the review or finalize it here), P annotate on the report, C write an annotation, K fill in skills, G standing skills (every annotation asks the agent to call them first, by scope); Esc closes or cancels.<br>Use the top button to stop the review. Press Esc to cancel the confirmation.<br>Layout: [ toggles the sidebar, ] toggles speaker notes, and \ toggles the bottom panel; F enters focus mode. In focus mode, C opens the floating composer and ⌘/Ctrl + ↵ adds an annotation, or click "Add and hand to agent" to submit all ready annotations in this review without leaving focus mode; P marks the report, S opens Style, ← → changes page, and D / R / C work on selected text. Esc closes the current overlay before leaving focus mode. Layout shortcuts do not run while typing.<br>
 Annotate on the report (P): once you are in marking mode, <b>click</b> on the report to drop a pin, or <b>hold and drag</b> to select an area (like a screenshot), then write your request. Pins and areas can both be dragged, and an area is resized from its bottom-right corner; click one to edit that annotation, mark it resolved, remove the mark or delete it; hover an annotation in the panel and its mark lights up. An existing annotation can be given a mark, or re-annotated, from Edit.<br>
 Style (S): choose a scope — 1 whole page, 2 at the mark (the pin or area you just placed; if there is none, marking mode starts); you can write the direction you want (or leave it empty), then add the annotation.<br>
 "Skills": when an annotation needs a particular skill to be done well, fill it in and separate several with commas; the agent calls them before handling this annotation. Candidates come from the skill catalog and the skills already used, with suggestions based on the current review and its annotations; you can see them all, or search by name or description, and choose with the arrow keys and Enter; when nothing matches it says so. Skill names and descriptions always stay as the catalog has them and are not rewritten for the interface language.<br>
@@ -1024,7 +1040,7 @@ function openComposer(input="ntext"){
 function closeComposer(){saveDraft();focusComposer=false;document.body.classList.remove("focus-composer");if($("nform").contains(document.activeElement))document.activeElement.blur()}
 function applyFocus(on){
   focusMode=on;document.body.classList.toggle("focus-mode",on);$("focusBtn").setAttribute("aria-pressed",String(on));
-  closeComposer();fit();
+  closeComposer();fit();if(typeof renderAddHand==="function")renderAddHand();
 }
 async function toggleFocus(on=!focusMode){
   if(on){
@@ -1620,29 +1636,37 @@ async function mutate(op){
   return res}
 function onSent(op,r){
   if(op.kind==="handoff"){if(!pend.get().some(o=>o.kind==="handoff"))handQueued=false;setHand(r.handoff);
+    if(op.inline)return addHandSent(op,r);   // 批注栏直交：按批次报出批号、条数与实际状态
     if(op.submitId&&r.merged){
       const latest=r.handoff?.latest,batch=latest?.seq===r.seq?latest:r.handoff?.open?.find(h=>h.seq===r.seq);
       const status=batch?.status||r.status,recorded=tMsg("viewer.hand.toast.recorded",{seq:r.seq});
       toast(status?recorded+" · "+batchStatus(status):recorded,3500)
     }else toast(r.merged?tMsg("viewer.hand.toast.merged"):tMsg("viewer.hand.toast.sent"),3500)}
   else if(op.kind==="import")toast(tMsg("import.complete",{label:tMsg("import.saved"),added:r.added,updated:r.updated||0,skipped:r.skipped}),3500)}
+function restoreComposer(op){   // 新增没保存成功：还在同一页、输入框空着时把内容放回输入框；返回是否已放回
+  if(op.kind!=="add"||editOf(op.note)||op.note.page!==P[i].n||$("ntext").value.trim())return false;
+  $("ntext").value=op.note.text;quote=op.note.quote||"";quoteFrom=op.note.quoteFrom||"";pendingPin=op.note.pin||null;pendingRegion=op.note.region||null;styleOn=!!op.note.style;quotePair=op.note.pair||null;
+  $("nskills").value=(op.note.skills||[]).join(", ");
+  $("ntarget").value=["报告","讲稿","报告和讲稿"].includes(op.note.target)?op.note.target:"报告";
+  quoteDocx=quote&&op.note.docx?{text:quote,page:op.note.page,a:op.note.docx}:null;
+  quotePptx=quote&&op.note.pptx&&op.note.pptx.kind==="text"?{text:quote,page:op.note.page,a:op.note.pptx}:null;
+  const pa=op.note.pptx;
+  if(pa&&pa.kind==="page")pptxPageOn=true;
+  else if(pa&&pa.kind==="elements"){const slide=pptxSlide();
+    pptxSel=(pa.elements||[]).map(t=>slide&&(slide.elements||[]).find(e=>e.key===t.key)).filter(Boolean)}
+  showQuote();updateStyleChip();updatePptxChip();pptxPaintSelection();drawPins();return true}
 function onRejected(op,e){   // 服务明确不接受（4xx）：不重试；返回补传结束时显示的提示。
   saveFailures++;LS.set(K.rejected,newId());   // 其他标签页等待补传锁时也能看到保存被拒
   if(op.kind==="handoff"){handQueued=pend.get().some(o=>o.kind==="handoff");renderHand();
+    if(op.inline)return addHandRejected(op,e);   // 批注栏直交：批注已保存，状态行里说明原因并可重试
     if(VIDEO&&op.noteIds){handPickSel=new Set(op.noteIds);$("handMsg").value=op.message||"";saveHandSelection()}
     if(e.code&&e.code.startsWith("receiver-")){failed.push(op,e.message);if(!$("handMsg").value.trim())$("handMsg").value=op.message||""}
     return ()=>toast(e.status===404||e.status===405?tMsg("viewer.hand.toast.legacy"):tMsg("viewer.hand.toast.failed",{message:e.message}),6000)}
-  if(op.kind==="add"&&!editOf(op.note)&&op.note.page===P[i].n&&!$("ntext").value.trim()){   // 把内容放回输入框
-    $("ntext").value=op.note.text;quote=op.note.quote||"";quoteFrom=op.note.quoteFrom||"";pendingPin=op.note.pin||null;pendingRegion=op.note.region||null;styleOn=!!op.note.style;quotePair=op.note.pair||null;
-    quoteDocx=quote&&op.note.docx?{text:quote,page:op.note.page,a:op.note.docx}:null;
-    quotePptx=quote&&op.note.pptx&&op.note.pptx.kind==="text"?{text:quote,page:op.note.page,a:op.note.pptx}:null;
-    const pa=op.note.pptx;
-    if(pa&&pa.kind==="page")pptxPageOn=true;
-    else if(pa&&pa.kind==="elements"){const slide=pptxSlide();
-      pptxSel=(pa.elements||[]).map(t=>slide&&(slide.elements||[]).find(e=>e.key===t.key)).filter(Boolean)}
-    showQuote();updateStyleChip();updatePptxChip();pptxPaintSelection();drawPins()}
+  const dependent=op.kind==="add"&&typeof addHandAddFailed==="function"&&addHandAddFailed(op,e),restored=dependent&&restoreComposer(op);   // 直交依赖的保存被拒：撤掉排在后面的提交，之前攒的批注不交出
+  if(restored&&focusMode&&!focusComposer)openComposer();   // 全屏里输入框刚收起：重新打开，放回的内容看得见
+  if(!dependent)restoreComposer(op);else if(!restored)failed.push(op,e.message);
   if(op.kind==="add"&&op.note.video){videoDraft=op.note.video;videoPendingMark=op.note.video.mark||null;videoRangeStart=Number.isInteger(op.note.video.startFrame)?op.note.video.startFrame:null;videoUpdateRange();videoDrawMarks()}
-  return ()=>toast(tMsg("viewer.recovery.rejected",{reason:e.message}),6000)}
+  return ()=>toast(tMsg(dependent?"viewer.addHand.saveFailed":"viewer.recovery.rejected",{reason:e.message}),6000)}
 const fails={};let flushing=null;
 function flush(){if(FILE)return Promise.resolve();
   if(!flushing)flushing=(navigator.locks?navigator.locks.request(`ae-flush-${RID}`,()=>doFlush()):doFlush()).finally(()=>{flushing=null});
@@ -1661,7 +1685,10 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
         if(!videoOk){const d=await getNotes();srvNoVideo=!hasFeature(d,"video");   // 视频定位同样先确认能力：旧服务不补传、不静默丢 video 字段
           if(srvNoVideo){mode="server";successful=false;problem=()=>toast(tMsg("viewer.video.oldService"),9000);return false}videoOk=true}
         const hasFullCheck=op.kind==="handoff"&&"fullCheck" in op;let fullCheckSupported=true;
-        if(hasFullCheck||VIDEO&&op.kind==="handoff"){const d=await getNotes();
+        if(hasFullCheck||(op.inline||VIDEO)&&op.kind==="handoff"){const d=await getNotes();
+          if(op.inline&&!supportsInlineHandoff(d)){
+            pend.remove(op.opId);srvNoInline=true;
+            finishAddHand(op,{kind:"unavailable",problem:"legacy"});continue}
           if(VIDEO&&(!supportsVideoHandoff(d)||!op.noteIds?.length||!op.submitId)){
             problem=()=>toast(tMsg("viewer.hand.oldSelect"),9000);return false}
           fullCheckSupported=hasFeature(d,"full-check");srvNoFullCheck=!fullCheckSupported;
@@ -1672,7 +1699,9 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
         if((saveRequest||r?.doc)&&!sameReview(r?.doc))throw Object.assign(new Error(tMsg("viewer.error.mismatch")),{status:0,mismatch:true});
         if(hasFullCheck){const latest=r&&r.handoff&&r.handoff.latest,requested=op.fullCheck===true;
           const legacyOff=!requested&&r&&!("acceptedFullCheck" in r)&&latest&&latest.seq===r.seq&&latest.fullCheck!==true;
-          if(!r||(r.acceptedFullCheck!==requested&&!legacyOff)){
+          // 直交追加或重放时，批次的实际选项可能不同于本机偏好。只接受服务明确确认的同一次操作。
+          const confirmedMerge=op.inline&&op.submitId&&r?.merged===true&&r.acceptedSubmitId===op.submitId&&typeof r.acceptedFullCheck==="boolean";
+          if(!r||(r.acceptedFullCheck!==requested&&!legacyOff&&!confirmedMerge)){
             srvNoFullCheck=true;problem=()=>toast(tMsg("viewer.hand.toast.fullCheckUnconfirmed"),9000);return false}}
         pend.remove(op.opId);delete fails[op.opId];onSent(op,r||{})}
       catch(e){
@@ -1683,8 +1712,12 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
         if(e.code==="review-stopped")return false;  // 等显式重新启动后再补传
         if(e.status>=500){fails[op.opId]=(fails[op.opId]||0)+1;
           if(fails[op.opId]<MAX_FAILS){problem=()=>toast(e.message,4000);return false}
-          failed.push(op,e.message);pend.remove(op.opId);   // 同一条连续失败：移到「未能保存」，不再堵住后面的改动
-          problem=()=>toast(tMsg("viewer.recovery.failed"),6000);continue}
+          if(op.kind==="handoff"&&op.inline){pend.remove(op.opId);problem=addHandRejected(op,e);continue}   // 直交的提交不进「未能保存」：状态行里直接重试
+          const dependent=op.kind==="add"&&typeof addHandAddFailed==="function"&&addHandAddFailed(op,e),restored=dependent&&restoreComposer(op);   // 直交依赖的保存连续失败：撤掉排在后面的提交；内容已放回输入框时不再进「未能保存」
+          if(restored&&focusMode&&!focusComposer)openComposer();
+          if(!(dependent&&restored))failed.push(op,e.message);
+          pend.remove(op.opId);   // 同一条连续失败：移到「未能保存」，不再堵住后面的改动
+          problem=()=>toast(tMsg(dependent?"viewer.addHand.saveFailed":"viewer.recovery.failed",{reason:e.message}),6000);continue}
         pend.remove(op.opId);problem=onRejected(op,e)}}
     mode="server";await resync();if(!pend.get().length)break}
     return successful}
@@ -1761,6 +1794,7 @@ function handPollKeyOf(d){const h=d&&d.handoff||null;
     h&&h.finalizable||null,d&&d.agentDelivery||null])}
 function supportsVideoHandoff(d){return hasFeature(d,"selective-handoff")&&hasFeature(d,"video-handoff-snapshot")
   &&hasFeature(d,"video-source")&&hasFeature(d,"video-receipt")&&hasFeature(d,"video-decisions")&&hasFeature(d,"video-evidence-revision")}
+function supportsInlineHandoff(d){return hasFeature(d,"selective-handoff")&&hasFeature(d,"inline-handoff")}
 function applyServer(d,quietHand){
   agentDelivery=d.agentDelivery||null;
   receiver=d.receiver||null;
@@ -1777,7 +1811,7 @@ function applyServer(d,quietHand){
     else if(["legacy","offline","mismatch"].includes(stopProblem))stopProblem=""
   }
   finalizeAllSupported=hasFeature(d,"finalize-all")&&(!VIDEO||hasFeature(d,"video-evidence-revision"));srvNoDocx=!!DOCX&&!hasFeature(d,"docx");srvNoPptx=!!PPTX&&!hasFeature(d,"pptx");srvNoVideo=!!VIDEO&&!hasFeature(d,"video");updateMode();renderDocxBlock();renderPptxBlock();renderVideoBlock();
-  srvNoSelect=!supportsVideoHandoff(d);srvNoVideoSource=!!VIDEO&&!hasFeature(d,"video-source");   // 选择性提交与源工程关联都按服务声明的能力走，旧服务不误发
+  srvNoSelect=!supportsVideoHandoff(d);srvNoVideoSource=!!VIDEO&&!hasFeature(d,"video-source");srvNoInline=!supportsInlineHandoff(d);
   if(typeof renderVideoRecovery==="function")renderVideoRecovery(d);
   if(typeof setVideoServerFeatures==="function")setVideoServerFeatures(d);
   if(VIDEO&&mode==="server"&&!videoSourceLoaded){videoSourceLoaded=true;loadVideoSource()}
@@ -1870,7 +1904,7 @@ async function copyText(t){try{await navigator.clipboard.writeText(t)}catch(e){c
 $("srvCopy").onclick=async()=>{await copyText(SERVE_CMD);toast(tMsg("viewer.mode.barCopied"),3000)};
 $("srvClose").onclick=()=>{barClosedFor=mode;$("srvBar").classList.remove("on")};
 let srvOld=false, srvNoStages=false, srvNoFullCheck=false;   // 服务不支持的字段不能静默丢掉
-let srvNoSelect=false, srvNoVideoSource=false, videoSourceLoaded=false;   // 选择性提交 / 源工程关联：旧服务的能力探测与首拉状态
+let srvNoSelect=false, srvNoVideoSource=false, videoSourceLoaded=false, srvNoInline=false;   // 选择性提交 / 源工程关联 / 批注栏直交：旧服务的能力探测与首拉状态
 function oldGuard(){if(mode==="server"&&srvOld){toast(tMsg("viewer.mode.oldTitle"),8000);return true}return false}
 function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().length,extra=(q?tMsg("viewer.mode.queued",{n:q}):"")+(f?tMsg("viewer.mode.failed",{n:f}):"");m.className=mode;
   if(mode==="server"&&srvOld){m.classList.add("old");m.textContent=tMsg("viewer.mode.old",{extra});m.title=tMsg("viewer.mode.oldTitle")}
@@ -1882,12 +1916,13 @@ function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().lengt
   syncSrvBar();renderReviewStop();renderReceiver();analysisRouteLabels();renderFinalizeAll()}
 addEventListener("storage",e=>{
   if(PRIVATE)return;
+  if(e.key===K.pending+".inlineResult"){if(e.newValue)receiveAddHandResult(e.newValue);return}
   invalidateExternal();   // 别的标签页改了这些键：外部审阅暂存的解析结果作废
   if(FILE&&e.key===K.notes){const v=LS.get(K.notes,[]);notes=Array.isArray(v)?v:[];refreshList()}   // 别的标签页改了：跟上
   else if(!FILE&&e.key===REVIEW_STOP_KEY){
     if(rememberReviewStop(LS.get(REVIEW_STOP_KEY,null)))updateMode()
   }
-  else if(e.key===K.pending||e.key===K.failed)updateMode();
+  else if(e.key===K.pending||e.key===K.failed){queueSnap=null;updateMode();if(addHand)renderAddHand()}
   else if(e.key&&/^ae\.[0-9a-f]{16}\.(queue|pending|failed)$/.test(e.key))updateStray()});
 
 // ---------- 同一浏览器来源下的其他版本 / 别的审阅留下的改动 ----------
@@ -2899,7 +2934,7 @@ function updateCounts(){const c=allStats,b=$("ncount");
     const suffix=parts.length?tMsg("viewer.jumpCounts",{parts:parts.join(tMsg("viewer.jumpSep"))})
       :q.n?tMsg("viewer.jumpDone"):"";
     o.textContent=tMsg("viewer.page",{page:P[k].n})+suffix});
-  renderPageTree();updateLegacy();renderResume();renderFinalizeAll()}
+  renderPageTree();updateLegacy();renderResume();renderFinalizeAll();if(typeof renderAddHand==="function")renderAddHand()}
 function markBtnLabel(){const b=$("pinBtn"),rn=markMode&&remarkId?notes.find(n=>n.id===remarkId):null;
   const label=b.querySelector("[data-msg]");
   if(label)label.textContent=markMode?(rn?tMsg("viewer.markRehint",{title:clip(noteSummary(rn),12)}):tMsg("viewer.markHint")):tMsg("viewer.markPin")}
@@ -3019,7 +3054,7 @@ function placeMark(mk,rid){
   if($("ntarget").value==="讲稿")$("ntarget").value="报告";   // 标注在报告上
   updateStyleChip();drawPins();saveDraft();openComposer();
   toast(mk.region?tMsg("viewer.markPickedRegion"):tMsg("viewer.markPickedPin"))}
-function addNote(){let text=$("ntext").value.trim();
+function addNote(quiet){let text=$("ntext").value.trim();   // 返回新建的批注；校验不过时提示并保留输入，返回 undefined
   if(!text&&!styleOn){toast(tMsg("viewer.writeFirst"));return}
   const scope=curScope();
   if(!text)text="风格优化："+STYLE_EXPORT[scope];   // 导入导出按这行还原，固定中文
@@ -3045,12 +3080,14 @@ function addNote(){let text=$("ntext").value.trim();
   if(VIDEO){videoDraft=null;videoPendingMark=null;videoRangeStart=null;videoUpdateRange();videoDrawMarks()}
   if(quote&&quotePair)note.pair={side:quotePair.side,text:quotePair.text,match:quotePair.match};
   const sk=parseSkills($("nskills").value);if(sk.length)note.skills=sk;$("nskills").value="";
-  quote="";quotePair=null;pendingPin=null;$("ntext").value="";autoGrow();showQuote();delete drafts[p.n];SS.set(K.drafts,drafts);mutate({kind:"add",note});if(focusMode)closeComposer();toast(tMsg("viewer.added"))}
+  quote="";quotePair=null;pendingPin=null;$("ntext").value="";autoGrow();showQuote();delete drafts[p.n];SS.set(K.drafts,drafts);mutate({kind:"add",note});if(focusMode)closeComposer();if(!quiet)toast(tMsg("viewer.added"));return note}
 $("bottomPanel").addEventListener("click",e=>{const b=e.target.closest("[data-act]");if(!b)return;const id=b.dataset.id;
   switch(b.dataset.act){
     case "analysis-start":startAnalysis(id);break;
     case "analysis-open":openAnalysis(b.dataset.analysis);break;
     case "add":addNote();break;
+    case "add-hand":addAndHand();break;
+    case "retry-hand":retryAddHand();break;
     case "always":openAlways();break;
     case "seelist":setDrawer("panel",true);$("nlist").scrollIntoView({block:"start",behavior:"smooth"});break;
     case "pin":remarkId=null;setMarkMode(!markMode);break;
@@ -3086,7 +3123,7 @@ $("bottomPanel").addEventListener("change",e=>{
   const cb=e.target&&e.target.closest&&e.target.closest('input[type="checkbox"][data-act="video-batch-pick"]');
   if(cb&&typeof videoToggleApprovePick==="function"){videoToggleApprovePick(cb.dataset.id,cb.checked);renderFinalizeAll()}});
 function autoGrow(){const t=$("ntext");t.style.height="auto";t.style.height=Math.min(t.scrollHeight+2,innerHeight*.4)+"px"}
-$("ntext").addEventListener("input",()=>{autoGrow();clearTimeout(saveDraft.h);saveDraft.h=setTimeout(saveDraft,400)});
+$("ntext").addEventListener("input",()=>{autoGrow();if(typeof renderAddHand==="function")renderAddHand();clearTimeout(saveDraft.h);saveDraft.h=setTimeout(saveDraft,400)});
 addEventListener("pagehide",saveDraft);
 $("ntext").addEventListener("keydown",e=>{if(e.isComposing||e.keyCode===229)return;if(e.key==="Enter"&&(e.metaKey||e.ctrlKey))addNote();else if(e.key==="Escape")e.target.blur()});
 $("bottomPanel").addEventListener("keydown",e=>{if(e.target.id!=="etext"||e.isComposing)return;
@@ -3179,10 +3216,10 @@ function chooseStyle(scope){closeStyleMenu();endRemark();styleOn=true;
   if(scope!=="page"&&!pendingPin&&!pendingRegion){remarkId=null;setMarkMode(true)}}
 $("stylemenu").addEventListener("click",e=>{const b=e.target.closest("[data-sm]");if(b)chooseStyle(b.dataset.sm)});
 function updateStyleChip(){const c=$("styleChip"),area=$("ntext");
-  if(!styleOn){c.classList.remove("on");c.innerHTML="";area.placeholder=tMsg("viewer.textPlaceholder");return}
+  if(!styleOn){c.classList.remove("on");c.innerHTML="";area.placeholder=tMsg("viewer.textPlaceholder");if(typeof renderAddHand==="function")renderAddHand();return}
   c.innerHTML=`${escH(tMsg("viewer.styleChip",{scope:styleLabel(curScope())}))}<button title="${escH(tMsg("viewer.styleCancel"))}" aria-label="${escH(tMsg("viewer.styleCancelAria"))}">×</button>`;c.classList.add("on");
   c.querySelector("button").onclick=()=>{styleOn=false;updateStyleChip();saveDraft()};
-  area.placeholder=tMsg("viewer.stylePlaceholder")}
+  area.placeholder=tMsg("viewer.stylePlaceholder");if(typeof renderAddHand==="function")renderAddHand()}
 function describe(el){const tag=el.tagName.toLowerCase(),cls=String(el.getAttribute("class")||"").trim().split(/\s+/)[0];
   const t=clip(String(el.innerText||el.textContent||"").replace(/\s+/g," ").trim(),40);return `${tag}${cls?"."+cls:""}${t?`「${t}」`:""}`}
 function stageRect(el){const s=stage.getBoundingClientRect(),r=el.getBoundingClientRect();return{x:(r.left-s.left)/s.width*100,y:(r.top-s.top)/s.height*100,w:r.width/s.width*100,h:r.height/s.height*100}}
@@ -3369,7 +3406,8 @@ function setHand(h,quiet){if(!h||h.error)return;const L=h.latest,prev=hand&&hand
   const fl=Array.isArray(h.inFlightIds)?h.inFlightIds:[],fsig=fl.join(",")+(h.videoRelocationBatches?JSON.stringify(h.videoRelocationBatches):"");
   if(!quiet){renderHand();renderResume()}   // 轮询数据没变：跳过这两次重画，其余照旧
   if(fsig!==flightSig){flightSig=fsig;flight=new Set(fl);refreshList()}   // 在途范围或可补定位的条目变化时更新卡片
-  if($("batches").classList.contains("on")&&sig!==handSig)loadBatches();handSig=sig}
+  if($("batches").classList.contains("on")&&sig!==handSig)loadBatches();handSig=sig;
+  if(typeof syncAddHand==="function")syncAddHand(L)}
 let handSig="", flightSig="", batchOpen=null;   // 处理记录弹窗：上次的状态签名、用户展开的批次
 let currentTaskSeq=null, currentTaskOpen=false;
 const BATCH_STATUS={pending:"viewer.batch.status.pending",claimed:"viewer.batch.status.claimed",drafted:"viewer.batch.status.drafted",review:"viewer.batch.status.review",reviewing:"viewer.batch.status.reviewing",done:"viewer.batch.status.done"};
@@ -3887,6 +3925,115 @@ $("doHand").onclick=()=>{const message=$("handMsg").value.trim(),sub=$("hSub").c
   if(handMode){requestReview(handMode.seq,message,sub);return}
   mutate({kind:"handoff",message,target,allowSubagents:sub,fullCheck,receiverBindingId:handDestination&&handDestination.bindingId,
     noteIds,sourceProject,submitId:noteIds?newId():null})};
+
+// ---------- 批注栏直接添加并交给 Agent 改稿 ----------
+// 「添加并交给 Agent 改稿」（#244）：保存当前批注，并连同本次审阅内各页已积累的可提交批注一次交出。
+// 保存与提交走同一条补传队列：提交操作记下它依赖的新增批注（dependsOn），保存没被服务确认就不会交出；
+// 提交带固定的批注范围（noteIds）和幂等键（submitId），连点、重试都不会重复添加批注或重复成批。
+var addHand=null;   // 最近一次直交的状态；用 var 是因为重画它的函数会在本段之前的初始化里被调到
+function readyNotesForHandoff(){return notes.filter(x=>x.status==="open"&&!flight.has(x.id))}   // 可提交：未处理且未交出。搁住、待复核、已处理都不算
+const addHandComposing=()=>!!$("ntext").value.trim()||styleOn;   // 输入框里有一条可添加的批注（与「添加批注」的校验一致）
+function addHandProblem(){   // 现在排不了提交的原因；空串表示可以排进队列（离线时随批注一起暂存，连上后自动补交）
+  if(FILE)return "file";
+  if(stopSnapshot&&stopSnapshot.state!=="active")return "stopped";
+  if(mode==="server"&&srvNoInline)return "legacy";
+  if(receiver&&["error","restart-required"].includes(receiver.state))return "receiver";
+  if(mode==="server"&&srvNoFullCheck&&(LS.get(HOPT,{})||{}).fullCheck)return "fullCheckOld";
+  return ""}
+const addHandProblemText=problem=>tMsg("viewer.addHand.unavailable."+problem,{state:problem==="receiver"?receiverText(receiver):""});
+function addHandText(st){   // 状态行的文字：批号、条数与实际交接状态，或没能交出的原因
+  if(st.kind==="saveFailed")return tMsg("viewer.addHand.saveFailed",{reason:st.reason});
+  if(st.kind==="unavailable")return addHandProblemText(st.problem);
+  if(st.kind==="failed")return tMsg("viewer.addHand.savedNotSubmitted",{message:st.reason});
+  if(st.kind==="queued"){
+    if(stopSnapshot&&stopSnapshot.state!=="active")return addHandProblemText("stopped");
+    if(mode==="offline")return tMsg("viewer.addHand.queuedOffline",{count:st.op.noteIds.length});
+    if(mode==="mismatch")return tMsg("viewer.addHand.queuedMismatch",{count:st.op.noteIds.length});
+    return tMsg("viewer.addHand.working")}
+  return tMsg("viewer.addHand.result",{seq:st.seq,count:st.count,status:batchStatus(st.status)})}
+function syncAddHand(latest){   // 只在收到新快照时刷新条数，避免离线页的旧快照覆盖其他标签页发来的回执
+  if(latest&&addHand?.kind==="queued"){
+    const op=addHand.op;
+    if((latest.submitId===op.submitId||latest.mergedSubmitIds?.includes(op.submitId))&&!pend.get().some(o=>o.opId===op.opId))
+      addHand={kind:"saved",seq:latest.seq,count:op.noteIds.length,status:latest.status}}
+  if(latest&&addHand?.kind==="saved"&&latest.seq===addHand.seq){
+    addHand.count=latest.openCount??addHand.count;addHand.status=latest.status}
+  renderAddHand()}
+function renderAddHand(){
+  const group=$("addHandGroup");if(!group)return;
+  group.hidden=!!VIDEO;   // 视频审阅要先勾选范围并核对源工程，仍走提交弹窗
+  const ready=readyNotesForHandoff().length,composing=addHandComposing(),chip=$("addHandCount");
+  chip.hidden=!!VIDEO||!(ready||composing);
+  chip.textContent=tMsg(composing?"viewer.addHand.countTotal":"viewer.addHand.countExisting",{count:ready+(composing?1:0)});
+  $("addHandBtn").title=tMsg(FILE?"viewer.addHand.fileTitle":"viewer.addHand.btnTitle");
+  const st=addHand,text=st?addHandText(st):"";
+  const line=$("addHandFeedback");line.hidden=!st;
+  line.className="add-hand-feedback"+(!st?"":st.kind==="saveFailed"?" err":st.kind==="saved"?" ok":" warn");
+  $("addHandFeedbackText").textContent=text;
+  $("addHandRetryBtn").hidden=!st||!["failed","unavailable"].includes(st.kind)||st.problem==="file"||pend.get().some(o=>o.kind==="handoff"&&o.inline);
+  const pill=$("focusHandStatus");pill.hidden=!(focusMode&&st);pill.textContent=text;pill.dataset.state=st?st.kind:""}   // 全屏里输入框会收起：批号、条数与交接状态显示在底部提示条
+function addHandOp(noteId,submitId){   // 沿用上次提交弹窗记住的改稿选项与当前接收方，附言留空；范围固定为点击时的可提交批注
+  const o=LS.get(HOPT,{})||{},ids=readyNotesForHandoff().map(x=>x.id);
+  return {kind:"handoff",message:"",target:o.target==="review"?"review":"final",allowSubagents:!!o.sub,fullCheck:!!o.fullCheck,
+    receiverBindingId:receiver&&receiver.bindingId||null,noteIds:ids,sourceProject:null,submitId,inline:true,dependsOn:noteId||null}}
+function queueAddHand(op,announce){
+  addHand={kind:"queued",op};mutate(op);renderAddHand();
+  if(announce&&mode==="server")toast(tMsg("viewer.addHand.working"),2500)}
+function addAndHand(){
+  if(VIDEO)return;
+  if(docxBlocked()||pptxBlocked()||videoBlocked()){docxBlocked()?docxBlockToast():pptxBlocked()?pptxBlockToast():videoBlockToast();return}
+  const problem=addHandProblem(),note=addNote(true);   // 校验不过时只提示，输入原样保留；什么都不会交出
+  if(!note)return;
+  if(problem){addHand={kind:"unavailable",problem,op:addHandOp(note.id,newId())};renderAddHand();toast(addHandText(addHand),8000);return}   // 当前环境交不了：批注照常保存，说明原因
+  queueAddHand(addHandOp(note.id,newId()),true)}
+function retryAddHand(){
+  const st=addHand;if(!st||!["failed","unavailable"].includes(st.kind)||st.problem==="file")return;
+  if(pend.get().some(o=>o.kind==="handoff"&&o.inline))return;   // 上一次直交还在队列里：不重复排队
+  const problem=addHandProblem();
+  if(problem){addHand={...st,kind:"unavailable",problem};renderAddHand();toast(addHandText(addHand),6000);return}
+  const ready=new Set(readyNotesForHandoff().map(x=>x.id)),noteIds=st.op.noteIds.filter(id=>ready.has(id));
+  if(!noteIds.length){toast(tMsg("viewer.hand.infoNone"),6000);return}
+  queueAddHand({...st.op,noteIds,receiverBindingId:receiver&&receiver.bindingId||null},true)}   // 失败后的重试沿用同一个幂等键：服务端按同一次提交处理
+function applyAddHandResult(op,result){
+  handQueued=pend.get().some(o=>o.kind==="handoff");renderHand();
+  if(addHand?.op&&addHand.op.opId!==op.opId)return;   // 不覆盖本页其他排队中或可重试的操作
+  addHand=["failed","unavailable"].includes(result.kind)?{...result,op}:result;
+  renderAddHand()}
+function finishAddHand(op,result){
+  // 补传锁可能被别的标签页拿到。只传回执，重试仍用发起页保留的原范围和幂等键。
+  if(!PRIVATE&&!FILE&&op.opId){
+    const key=K.pending+".inlineResult";
+    if(LS.set(key,{submitId:op.submitId,opId:op.opId,result}))LS.del(key)}   // storage 事件自带 newValue，不留历史记录
+  applyAddHandResult(op,result)}
+function receiveAddHandResult(value){
+  if(addHand?.kind!=="queued")return;
+  let receipt;try{receipt=JSON.parse(value)}catch{return}
+  const op=addHand.op,result=receipt?.result;
+  if(receipt?.submitId!==op.submitId||receipt.opId!==op.opId||!["saved","failed","unavailable","saveFailed"].includes(result?.kind))return;
+  queueSnap=null;
+  if(result.kind==="saveFailed"){
+    const note=notes.find(n=>n.id===op.dependsOn);
+    if(note&&restoreComposer({kind:"add",note})&&focusMode&&!focusComposer)openComposer();
+    // 发起页可能仍离线。立即移除被拒的临时批注，避免下次提交夹带不存在的 ID。
+    if(note){notes=notes.filter(n=>n.id!==note.id);refreshList()}}
+  applyAddHandResult(op,result)}
+function addHandSent(op,r){   // 已交出：记住这一批，之后随轮询显示它的实际状态
+  const batch=r.handoff&&r.handoff.latest;
+  const result={kind:"saved",seq:r.seq,count:r.openCount??(batch&&batch.seq===r.seq?batch.openCount:op.noteIds.length),status:batch&&batch.seq===r.seq?batch.status:r.status||"pending"};
+  finishAddHand(op,result);
+  toast(tMsg(r.merged?"viewer.addHand.resultMerged":"viewer.addHand.result",{seq:r.seq,count:result.count,status:batchStatus(result.status)}),5000)}
+function addHandRejected(op,e){   // 交接没成但批注已保存：说明原因，状态行里重试
+  const reason=e.message||tMsg("viewer.addHand.networkError");
+  finishAddHand(op,{kind:"failed",reason});
+  return ()=>toast(tMsg("viewer.addHand.savedNotSubmitted",{message:reason}),7000)}
+function addHandAddFailed(op,e){   // 保存没被服务接受：撤掉排在后面的直交提交，之前攒的批注不会因此交出
+  const q=pend.get(),dependent=o=>o.kind==="handoff"&&o.inline&&o.dependsOn===op.note.id;
+  const submission=q.find(dependent)||(addHand?.kind==="unavailable"&&addHand.op?.dependsOn===op.note.id&&addHand.op);
+  if(!submission)return false;
+  pend.set(q.filter(o=>!dependent(o)));
+  finishAddHand(submission,{kind:"saveFailed",reason:e.message||tMsg("viewer.addHand.networkError")});return true}
+$("focusHandStatus").onclick=()=>{if(!addHand)return;if(addHand.kind==="saved")openBatches();else openComposer()};   // 已交出：看处理记录；没交出：打开输入框里的状态行
+// ---------- 批注栏直接提交结束 ----------
 
 // ---------- 提交弹窗的可勾选列表与源工程关联（仅视频审阅；文档审阅整批提交沿用旧路径） ----------
 function saveHandSelection(){if(VIDEO&&handPickSel)LS.set(HOPT+".selection",{ids:[...handPickSel],message:$("handMsg").value})}

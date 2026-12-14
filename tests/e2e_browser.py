@@ -527,6 +527,383 @@ def focus_mode_checks(browser, tmp: Path):
                 stop(server)
 
 
+def inline_handoff_checks(browser, tmp: Path):
+    """#244 批注栏「添加并交给 Agent 改稿」：单条直交、跨页合并、只添加、全屏内反馈与失败重试，
+    一直验证到 notes.py claim / done 与处理记录。全部使用 fixtures/sample 的合成材料。"""
+    import analysis_store
+    import notes_store as store
+
+    d = tmp / "inline-handoff"
+    build(d)
+    port = free_port()
+    server = start_server(d, port)
+    ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    handoff_file = d / "handoff.json"
+    app = "annotation-everything"
+
+    def batches():
+        return json.loads(handoff_file.read_text(encoding="utf-8"))["items"] if handoff_file.exists() else []
+
+    def cli(*args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPTS / "notes.py"), *args], capture_output=True, text=True, timeout=30, check=True
+        )
+
+    def feedback(page):
+        return page.inner_text("#addHandFeedbackText")
+
+    def finish(seq, note_ids):
+        """Agent 侧收尾：逐条标为已处理，再把这一批记为完成。"""
+        for note_id in note_ids:
+            cli("resolve", str(d), note_id, "--seq", str(seq), "--note", "合成改稿完成")
+        return cli("done", str(d), "--seq", str(seq), "--summary", "第 %d 批合成改稿完成" % seq)
+
+    JS_FEEDBACK = (
+        "() => !document.getElementById('addHandFeedback').hidden "
+        "&& document.getElementById('addHandFeedbackText').textContent"
+    )
+    try:
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(f"http://127.0.0.1:{port}/")
+        wait_mode(page, "server", condition="批注栏直交场景连接真实本地服务")
+        ready = page.locator("#addHandBtn").count() == 1
+        ok(ready, "批注栏提供「添加并交给 Agent 改稿」按钮")
+        if not ready:
+            return
+        rid = json.loads((d / "review.json").read_text(encoding="utf-8"))["reviewId"]
+        # 上次提交弹窗记住的改稿选项与弹窗写入的是同一份存储：这里预先记住「允许派发子代理」
+        page.evaluate(
+            "([key, value]) => localStorage.setItem(key, JSON.stringify(value))",
+            [f"ae.{rid}.handOpts", {"target": "final", "sub": True, "fullCheck": False}],
+        )
+
+        # ── 单条直交：没有积累的批注时，输入一条点新按钮即交出含这一条的批次 ──
+        ok(
+            page.is_visible("#addBtn") and page.is_visible("#addHandBtn"),
+            "普通审阅：批注栏内「添加批注」与「添加并交给 Agent 改稿」都可见",
+        )
+        ok(
+            page.is_hidden("#addHandCount") and page.is_hidden("#addHandFeedback"),
+            "没有可提交的批注时不显示条数，也没有状态行",
+        )
+        page.click('[data-act="pin"]')
+        box = page.locator("#slide").bounding_box()
+        page.mouse.click(box["x"] + box["width"] * 0.4, box["y"] + box["height"] * 0.5)
+        page.fill("#nskills", "copy-editing")
+        page.fill("#ntext", "封面：单条直交的合成意见")
+        ok(page.inner_text("#addHandCount") == "共 1 条", "输入一条后按钮旁提示共 1 条")
+        page.click("#addHandBtn")
+        ok(
+            wait_until(lambda: len(batches()) == 1, page, 6, condition="单条直交生成第 1 批"),
+            "没有积累时交出含这一条的批次",
+        )
+        first = batches()[0] if batches() else {}
+        added = [n for n in disk_notes(d) if n["text"] == "封面：单条直交的合成意见"]
+        ok(
+            first.get("status") == "pending" and first.get("openCount") == 1 and added,
+            "第 1 批等待接收，只含这一条",
+        )
+        ok(
+            first.get("allowSubagents") is True and first.get("target") == "final",
+            "沿用上次提交记住的改稿选项",
+        )
+        ok(
+            len(added) == 1
+            and first.get("openIds") == [added[0]["id"]]
+            and added[0]["page"] == 1
+            and added[0]["target"] == "报告"
+            and added[0].get("pin")
+            and added[0].get("skills") == ["copy-editing"],
+            "直交保存的批注与单独添加时字段相同：页码、对象、标注位置与技能",
+        )
+        ok(
+            page.evaluate("i") == 0 and page.is_visible("#addBtn") and page.input_value("#ntext") == "",
+            "提交后仍停留在原页，输入框清空，批注栏照常可用",
+        )
+        shown = wait_dom(page, JS_FEEDBACK, 6, condition="状态行显示这一批的批号、条数与交接状态")
+        line = feedback(page)
+        ok(shown and "第 1 批" in line and "共 1 条" in line and "等待接收" in line, "状态行：%s" % line)
+        claimed = cli("claim", str(d))
+        ok(claimed.returncode == 0, "Agent 接收第 1 批")
+        received = json.loads(claimed.stdout) if claimed.returncode == 0 else {}
+        ok(
+            received.get("seq") == 1 and received.get("noteIds") == first.get("openIds"),
+            "Agent 收到的正是这一条，且只出现一次",
+        )
+        ok(
+            wait_dom(page, JS_FEEDBACK + ".includes('处理中')", 10, condition="认领后状态行显示处理中"),
+            "状态行随实际交接状态更新为处理中",
+        )
+
+        # ── 只添加：两页各记一条，不产生提交；另备一条已处理、一条被分析搁住 ──
+        go_page(page, 2)
+        add_note(page, "目录：先记下，暂不提交")
+        go_page(page, 3)
+        add_note(page, "第三页：先记下，暂不提交")
+        ok(
+            wait_until(lambda: len(disk_notes(d)) == 3, page, 5, condition="两条「只添加」的批注落盘")
+            and len(batches()) == 1,
+            "只点「添加批注」仍只保存，不触发提交",
+        )
+        _, held = store.add(d, {"page": 3, "target": "报告", "text": "第三页：被分析搁住的意见"})
+        analysis, round_no = analysis_store.start(d, held["id"], by="page")
+        _, finished = store.add(d, {"page": 3, "target": "报告", "text": "第三页：已经处理过的意见"})
+        store.set_status(d, finished["id"], "resolved", by="page")
+        synced = wait_dom(
+            page,
+            "() => notes.some(n => n.status === 'held') && notes.some(n => n.status === 'resolved')",
+            10,
+            condition="页面同步到一条搁住、一条已处理的批注",
+        )
+        go_page(page, 4)
+        ok(synced and page.inner_text("#addHandCount") == "已有 2 条待提交", "搁住、已处理与已交出的批注不计入待提交")
+
+        # ── 跨页合并：前两页各一条未提交，这一页再输入一条，共 3 条 ──
+        page.fill("#ntext", "第四页：连同前两页的一起交")
+        ok(page.inner_text("#addHandCount") == "共 3 条", "提交前提示共 3 条（两条积累的加这一条）")
+        page.click("#addHandBtn")
+        ok(wait_until(lambda: len(batches()) == 2, page, 6, condition="跨页合并生成第 2 批"), "只生成 1 批")
+        second = batches()[1] if len(batches()) > 1 else {}
+        stash = [n["id"] for n in disk_notes(d) if n["text"].endswith("先记下，暂不提交")]
+        newest = [n["id"] for n in disk_notes(d) if n["text"] == "第四页：连同前两页的一起交"]
+        ok(
+            second.get("openCount") == 3 and sorted(second.get("openIds") or []) == sorted(stash + newest),
+            "第 2 批共 3 条：各页积累的两条加这一条，每条只出现一次",
+        )
+        ok(
+            held["id"] not in (second.get("openIds") or [])
+            and finished["id"] not in (second.get("openIds") or [])
+            and first.get("openIds")[0] not in (second.get("openIds") or []),
+            "搁住、已处理与已交出的批注不带入这一批",
+        )
+        wait_dom(page, JS_FEEDBACK + ".includes('第 2 批')", 6, condition="显示第二批结果")
+        line = feedback(page)
+        ok("第 2 批" in line and "共 3 条" in line and "等待接收" in line, "跨页合并后的状态行：%s" % line)
+        ok(page.evaluate("i") == 3, "跨页合并后仍停留在第 4 页")
+        finish(1, first["openIds"])
+        # 搁住批注时排入的分析轮次早于第 2 批，Agent 必须先处理它。
+        claimed_round = analysis_store.claim(d, by="Synthetic", seq=round_no)
+        analysis_store.writeback(d, analysis["id"], round_no, claimed_round["baseRev"], [], by="Synthetic")
+        received = cli("claim", str(d))
+        ok(
+            received.returncode == 0 and json.loads(received.stdout).get("noteIds") == second.get("openIds"),
+            "Agent 收到三条，每条只出现一次",
+        )
+        page.keyboard.press("j")
+        ok(
+            wait_batches(page, "第 2 批", condition="处理记录列出第 2 批")
+            and "第 1 批" in page.inner_text("#batchList"),
+            "处理记录里有这两批",
+        )
+        page.keyboard.press("Escape")
+        finish(2, second.get("openIds") or [])
+        ok(
+            wait_dom(page, JS_FEEDBACK + ".includes('已处理')", 10, condition="第 2 批处理后状态行显示已处理"),
+            "Agent 处理完后状态行显示实际结果",
+        )
+
+        # ── 全屏：不退出全屏就能交出，并看到批号、条数与交接状态 ──
+        go_page(page, 5)
+        page.click("#focusBtn")
+        ok(
+            wait_dom(page, "() => document.body.classList.contains('focus-mode')", 3, condition="进入全屏专注"),
+            "进入全屏",
+        )
+        page.keyboard.press("c")
+        page.fill("#ntext", "第五页：全屏里直接交出")
+        ok(
+            page.is_visible("#addBtn") and page.is_visible("#addHandBtn"),
+            "全屏浮动输入框里两个按钮都可操作",
+        )
+        page.click("#addHandBtn")
+        ok(wait_until(lambda: len(batches()) == 3, page, 6, condition="全屏内直交生成第 3 批"), "全屏内直接交出")
+        ok(
+            page.evaluate("document.body.classList.contains('focus-mode') && i === 4"),
+            "提交后仍停留在原页和原全屏状态",
+        )
+        shown = wait_dom(
+            page,
+            "() => !document.getElementById('focusHandStatus').hidden",
+            6,
+            condition="全屏底部提示条出现",
+        )
+        pill = page.inner_text("#focusHandStatus")
+        ok(
+            shown and "第 3 批" in pill and "共 1 条" in pill and "等待接收" in pill,
+            "全屏底部提示条显示批号、条数与交接状态：%s" % pill,
+        )
+        cli("claim", str(d))
+        finish(3, batches()[2].get("openIds") or [])
+        ok(
+            wait_dom(
+                page,
+                "() => document.getElementById('focusHandStatus').textContent.includes('已处理')",
+                10,
+                condition="全屏提示条更新为已处理",
+            ),
+            "Agent 处理后，全屏内的提示条更新为实际状态",
+        )
+        page.click("#focusHandStatus")
+        ok(wait_batches(page, "第 3 批", condition="全屏内打开处理记录"), "全屏内点提示条可查看处理记录")
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        ok(wait_dom(page, "() => !document.body.classList.contains('focus-mode')", 3), "退出全屏")
+
+        # ── 连点只算一次；交接被拒时说明已保存、尚未交出，重试不重复 ──
+        go_page(page, 6)
+        rejected = {"handoff": 0, "notes": 0}
+
+        def reject_handoff(route):
+            rejected["handoff"] += 1
+            route.fulfill(
+                status=409,
+                content_type="application/json",
+                body=json.dumps(
+                    {"error": "接收会话已变更（合成拒绝）", "code": "receiver-mismatch", "app": app},
+                    ensure_ascii=False,
+                ),
+            )
+
+        page.route("**/api/handoff", reject_handoff)
+        before_notes, before_batches = len(disk_notes(d)), len(batches())
+        page.fill("#ntext", "第六页：交接被拒后重试的意见")
+        page.evaluate("() => { const b = document.getElementById('addHandBtn'); b.click(); b.click(); }")
+        retriable = wait_dom(
+            page, "() => !document.getElementById('addHandRetryBtn').hidden", 8, condition="出现重试按钮"
+        )
+        line = feedback(page)
+        ok(
+            retriable
+            and rejected["handoff"] == 1
+            and len(disk_notes(d)) == before_notes + 1
+            and len(batches()) == before_batches,
+            "连续点击只保存一条、只提交一次；交接被拒时不产生批次",
+        )
+        ok("已保存" in line and "接收会话已变更" in line, "交接失败时明确提示已保存、尚未交出：%s" % line)
+        page.unroute("**/api/handoff", reject_handoff)
+        page.click("#addHandRetryBtn")
+        ok(
+            wait_until(lambda: len(batches()) == before_batches + 1, page, 6, condition="重试后生成第 4 批"),
+            "可以重试",
+        )
+        fourth = batches()[-1] if batches() else {}
+        ok(
+            fourth.get("openCount") == 1
+            and len(disk_notes(d)) == before_notes + 1
+            and rejected["handoff"] == 1
+            and page.is_hidden("#addHandRetryBtn"),
+            "重试只交出这一条：不重复添加批注，也不重复成批",
+        )
+
+        # ── 保存被拒：内容留在输入框，之前攒的批注不交出 ──
+        def reject_add(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            rejected["notes"] += 1
+            route.fulfill(
+                status=400,
+                content_type="application/json",
+                body=json.dumps(
+                    {"error": "批注内容无效（合成拒绝）", "code": "bad-request", "app": app}, ensure_ascii=False
+                ),
+            )
+
+        page.route("**/api/notes", reject_add)
+        kept = "第六页：保存被拒的批注"
+        page.fill("#ntext", kept)
+        page.click("#addHandBtn")
+        refused = wait_dom(page, JS_FEEDBACK + ".includes('没能保存')", 8, condition="状态行提示没能保存")
+        ok(
+            refused
+            and page.input_value("#ntext") == kept
+            and rejected["notes"] == 1
+            and len(batches()) == before_batches + 1,
+            "保存失败时内容留在输入框，不交出之前攒的批注",
+        )
+        page.unroute("**/api/notes", reject_add)
+        page.click("#addHandBtn")
+        merged = wait_until(
+            lambda: batches()[-1].get("openCount") == 2 if batches() else False,
+            page,
+            6,
+            condition="并入等待接收的第 4 批",
+        )
+        wait_dom(page, JS_FEEDBACK + ".includes('共 2 条')", 6, condition="显示合并后的条数")
+        line = feedback(page)
+        ok(
+            merged and len(disk_notes(d)) == before_notes + 2 and len(batches()) == before_batches + 1,
+            "恢复后重新提交：并入还在等待接收的第 4 批，不另起一批",
+        )
+        ok("第 4 批" in line and "共 2 条" in line, "并入后的状态行：%s" % line)
+
+        # ── 英文界面：按钮、条数与状态行跟随语言 ──
+        page.select_option("#localePick", "en")
+        page.fill("#ntext", "English annotation")
+        ok(
+            page.inner_text("#addHandLabel") == "Add and hand to agent"
+            and page.inner_text("#addBtn") == "Add annotation"
+            and page.inner_text("#addHandCount") == "1 total",
+            "英文界面显示对应文案与条数",
+        )
+        line = feedback(page)
+        ok(line.startswith("Batch 4 (2 annotations)"), "英文状态行：%s" % line)
+        page.select_option("#localePick", "zh-CN")
+        page.fill("#ntext", "")
+        cli("claim", str(d))
+        finish(4, batches()[-1].get("openIds") or [])
+
+        # 只有发起页断网。另一标签页拿到补传锁，先被拒，再补传同一次交接。
+        page.route("**/api/notes", lambda route: route.abort())
+        ok(wait_mode(page, "offline"), "发起页断线，另一标签页可继续补传")
+        page.fill("#ntext", "另一标签页补传的合成意见")
+        page.click("#addHandBtn")
+        submit_id = page.evaluate("addHand.op.submitId")
+        peer = ctx.new_page()
+        peer.on("pageerror", lambda error: errors.append(str(error)))
+        peer.route("**/api/handoff", reject_handoff)
+        peer.goto(page.url)
+        ok(
+            wait_dom(page, "() => !document.getElementById('addHandRetryBtn').hidden", 10, condition="跨页收到拒绝")
+            and "接收会话已变更" in feedback(page)
+            and len(batches()) == 4,
+            "别页补传被拒，发起页显示拒绝原因和重试入口",
+        )
+        peer.unroute("**/api/handoff", reject_handoff)
+        page.click("#addHandRetryBtn")
+        ok(
+            wait_dom(page, JS_FEEDBACK + ".includes('第 5 批')", 10, condition="跨页收到成功回执")
+            and "共 1 条" in feedback(page)
+            and page.is_hidden("#addHandRetryBtn")
+            and len(batches()) == 5
+            and batches()[-1]["submitId"] == submit_id
+            and len([n for n in disk_notes(d) if n["text"] == "另一标签页补传的合成意见"]) == 1,
+            "别页重试成功，仍离线的发起页收到原提交的批号和条数，批注只保存一次",
+        )
+        peer.close()
+        page.unroute("**/api/notes")
+        ok(not errors, "全程无页面异常")
+
+        # ── 本地文件模式连不到 Agent：批注照常保存，并说明原因 ──
+        file_review = tmp / "inline-handoff-file"
+        build(file_review)
+        local = ctx.new_page()
+        local.goto((file_review / "index.html").as_uri())
+        wait_mode(local, "file", condition="本地文件模式就绪")
+        local.fill("#ntext", "文件模式下的合成意见")
+        local.click("#addHandBtn")
+        ok(
+            local.evaluate("notes.length") == 1 and "本地文件模式" in local.inner_text("#addHandFeedbackText"),
+            "本地文件模式：批注照常保存，并说明没有交给 Agent 的原因",
+        )
+        local.close()
+    finally:
+        ctx.close()
+        stop(server)
+
+
 def review_overview_checks(browser, tmp: Path):
     workspace = tmp / "overview-workspace"
     workspace.mkdir()
@@ -11749,6 +12126,7 @@ SCENARIO_RUNNERS = {
     "console-layout": console_layout_checks,
     "update-notice": update_notice_checks,
     "focus-mode": focus_mode_checks,
+    "inline-handoff": inline_handoff_checks,
     "analysis-smoke": analysis_smoke_checks,
     "analysis-ui": analysis_ui_checks,
     "receiver-binding": receiver_binding_checks,

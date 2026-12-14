@@ -517,6 +517,7 @@ class ModuleRequirementTests(TemporaryLockDirTestCase):
 
     def test_sensitive_modules_are_declared_and_exist(self):
         self.assertEqual(hi.resources_for_module("tests.test_review_stop"), ("host-state",))
+        self.assertEqual(hi.resources_for_module("tests.test_inline_handoff"), ("host-state",))
         for module in (
             "tests.test_video_compare_relocate",
             "tests.test_video_handoff",
