@@ -17,31 +17,10 @@ REGISTRY = ".annotation-save-pages.json"
 MAX_PAGES = 1024
 
 
-def registered_pages(directory: Path, review_id: str) -> dict[str, tuple[str, str]]:
-    path = directory / REGISTRY
-    try:
-        fsutil.check_private_regular_file(
-            path,
-            max_bytes=256 * 1024,
-            private_error="invalid-save-pages",
-            size_error="invalid-save-pages",
-        )
-    except FileNotFoundError:
-        return {}
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if (
-        not isinstance(value, dict)
-        or not isinstance(value.get("reviewId"), str)
-        or not ledger.RID.fullmatch(value["reviewId"])
-    ):
+def _groups(value):
+    if not isinstance(value, dict) or len(value) > MAX_PAGES:
         raise ValueError("invalid-save-pages")
-    if value["reviewId"] != review_id:
-        # A rebuilt copy has a different browser queue and no registered pages.
-        return {}
-    pages = value.get("pages")
-    if not isinstance(pages, dict) or len(pages) > MAX_PAGES:
-        raise ValueError("invalid-save-pages")
-    for page_id, group in pages.items():
+    for page_id, group in value.items():
         if (
             not PAGE_ID.fullmatch(page_id)
             or not isinstance(group, list)
@@ -51,7 +30,59 @@ def registered_pages(directory: Path, review_id: str) -> dict[str, tuple[str, st
             or not PAGE_ID.fullmatch(group[1])
         ):
             raise ValueError("invalid-save-pages")
-    return {page_id: tuple(group) for page_id, group in pages.items()}
+    return {page_id: tuple(group) for page_id, group in value.items()}
+
+
+def _read(directory: Path, review_id: str) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]], str | None]:
+    """The registered pages, the pages one stop's protection confirmed and that stop's id."""
+    path = directory / REGISTRY
+    try:
+        fsutil.check_private_regular_file(
+            path,
+            max_bytes=256 * 1024,
+            private_error="invalid-save-pages",
+            size_error="invalid-save-pages",
+        )
+    except FileNotFoundError:
+        return {}, {}, None
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(value, dict)
+        or not isinstance(value.get("reviewId"), str)
+        or not ledger.RID.fullmatch(value["reviewId"])
+    ):
+        raise ValueError("invalid-save-pages")
+    if value["reviewId"] != review_id:
+        # A rebuilt copy has a different browser queue and no registered pages.
+        return {}, {}, None
+    confirmed = value.get("confirmed")
+    if confirmed is None:
+        return _groups(value.get("pages")), {}, None
+    if not isinstance(confirmed, dict) or not isinstance(confirmed.get("stopId"), str) or not confirmed["stopId"]:
+        raise ValueError("invalid-save-pages")
+    return _groups(value.get("pages")), _groups(confirmed.get("pages")), confirmed["stopId"]
+
+
+def registered_pages(directory: Path, review_id: str) -> dict[str, tuple[str, str]]:
+    return _read(directory, review_id)[0]
+
+
+def release_confirmed(directory: Path, review_id: str, stop_id: str) -> None:
+    """A finished stop no longer waits for the browser storages it confirmed before the service exited.
+
+    Their pages close after that exit and cannot deliver a closing notice, so the next start
+    would otherwise keep asking them for a receipt. Only a registration that still matches its
+    confirmation is released: a page that registered again is not covered by it.
+    """
+    pages, confirmed, confirmed_stop = _read(directory, review_id)
+    if confirmed_stop != stop_id:
+        return
+    pages = {page_id: group for page_id, group in pages.items() if confirmed.get(page_id) != group}
+    fsutil.atomic_write(
+        directory / REGISTRY,
+        json.dumps({"reviewId": review_id, "pages": pages}) + "\n",
+        prefix=".annotation-save-pages-",
+    )
 
 
 class SaveConflict(Exception):
@@ -63,26 +94,32 @@ class BrowserSaves:
         self.directory = directory
         self._condition = threading.Condition()
         self._pages = None
+        self._confirmed = {}
+        self._confirmed_stop = None
         self._request = None
         self._answers: dict[tuple[str, str], bool] = {}
         self._last_seen: dict[str, float] = {}
 
     def _load(self, review_id):
         if self._pages is None:
-            self._pages = registered_pages(self.directory, review_id)
+            self._pages, self._confirmed, self._confirmed_stop = _read(self.directory, review_id)
         return self._pages
 
     def has_registered_pages(self, review_id):
         with self._condition:
             return bool(self._load(review_id))
 
-    def _store(self, review_id, pages):
-        fsutil.atomic_write(
-            self.directory / REGISTRY,
-            json.dumps({"reviewId": review_id, "pages": pages}) + "\n",
-            prefix=".annotation-save-pages-",
-        )
+    def _store(self, review_id, pages, confirmed):
+        value = {"reviewId": review_id, "pages": pages}
+        if confirmed:
+            value["confirmed"] = {"stopId": self._confirmed_stop, "pages": confirmed}
+        fsutil.atomic_write(self.directory / REGISTRY, json.dumps(value) + "\n", prefix=".annotation-save-pages-")
         self._pages = pages
+        self._confirmed = confirmed
+
+    def _unconfirmed(self, page_id):
+        """The confirmations left once a page closes or registers again."""
+        return {key: group for key, group in self._confirmed.items() if key != page_id}
 
     def update(self, review_id, origin, body):
         page_id, group = body["pageId"], (origin, body["clientId"])
@@ -106,13 +143,18 @@ class BrowserSaves:
                 # A page disappearing mid-request still owes a receipt. Without a
                 # request, a clean close can release the registration.
                 if known is not None and (self._request is None or self._answers.get(known) is True):
-                    self._store(review_id, {key: value for key, value in pages.items() if key != page_id})
+                    self._store(
+                        review_id,
+                        {key: value for key, value in pages.items() if key != page_id},
+                        self._unconfirmed(page_id),
+                    )
                     self._last_seen.pop(page_id, None)
                 return None
             if known is None:
                 if len(pages) >= MAX_PAGES:
                     raise ValueError("too-many-save-pages")
-                self._store(review_id, {**pages, page_id: group})
+                # A registration made after a confirmation is not covered by it.
+                self._store(review_id, {**pages, page_id: group}, self._unconfirmed(page_id))
             self._last_seen[page_id] = time.monotonic()
             return self._request if group not in self._answers else None
 
@@ -142,9 +184,11 @@ class BrowserSaves:
                 # origin. Older registrations in that storage can now be retired.
                 recent = time.monotonic() - 5
                 current = {key: group for key, group in self._pages.items() if self._last_seen.get(key, 0) >= recent}
-                if current != self._pages:
-                    self._store(review_id, current)
-                    self._last_seen = {key: self._last_seen[key] for key in current}
+                self._last_seen = {key: self._last_seen[key] for key in current}
+                # What remains confirmed saving for this stop. Its pages stay registered until
+                # the stop finishes, because more changes can still arrive while HTTP runs.
+                self._confirmed_stop = stop_id
+                self._store(review_id, current, dict(current))
                 return None
             finally:
                 self._request = None

@@ -273,6 +273,12 @@ def mark(review, name, state, error=None, *, stop_id=None, **details):
 
 def start(review):
     def change(value):
+        if value["state"] == "stopped":
+            # That stop confirmed these browser storages before its service exited. Their
+            # pages cannot reach this review any more, so the next stop must not wait for them.
+            # An unreadable registry is left for the next stop to report.
+            with contextlib.suppress(OSError, ValueError):
+                review_save.release_confirmed(review, value["reviewId"], value["stopId"])
         previous = value.get("stopId")
         hook_runtime = dict(value["components"]["hooks"])
         value.update(state="active", stopId=None, previousStopId=previous, startedAt=_now())

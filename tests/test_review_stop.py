@@ -612,7 +612,9 @@ class ReviewStopTests(unittest.TestCase):
         code, _, registered = self.request(restarted, "POST", "/api/server/save-protection", other, target_rid)
         self.assertEqual((code, registered.get("request")), (200, None), registered)
         second = self.stop_with_page_receipt(restarted, other, target_rid, stop_from_overview)
-        self.assertEqual((second["state"], second["stop"]["components"]["save"]["state"]), ("stopped", "stopped"), second)
+        self.assertEqual(
+            (second["state"], second["stop"]["components"]["save"]["state"]), ("stopped", "stopped"), second
+        )
         self.assertIsNone(serve.probe(restarted["port"]))
         self.assertEqual(serve.probe(host_info["port"]).get("reviewId"), host_rid)
 
