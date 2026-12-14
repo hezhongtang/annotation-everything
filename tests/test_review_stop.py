@@ -529,6 +529,93 @@ class ReviewStopTests(unittest.TestCase):
         )
         self.assertEqual(serve.probe(restarted["port"]).get("reviewId"), rid)
 
+    def stop_with_page_receipt(self, info, page, rid, stop):
+        """Run a stop entry while the registered page answers its save request like an open tab."""
+        save_path = "/api/server/save-protection"
+        requests = []
+
+        def challenged():
+            try:
+                request = self.request(info, "POST", save_path, page, rid)[2].get("request")
+            except OSError:
+                return False  # The service already exited.
+            if request:
+                requests.append(request)
+            return bool(request)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            stopping = executor.submit(stop)
+            self.assertTrue(self.wait_until(challenged), "the registered page did not receive a save request")
+            receipt = self.request(info, "POST", save_path, {**page, **requests[0], "saved": True}, rid)
+            self.assertEqual(receipt[0], 200, receipt[2])
+            return stopping.result(timeout=15)
+
+    def test_restart_releases_the_pages_a_completed_stop_confirmed(self):
+        rid = "2b" * 8
+        target = self.review("target", rid)
+        info, _ = self.start_server(target)
+        page = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        self.assertEqual(self.request(info, "POST", "/api/server/save-protection", page, rid)[0], 200)
+
+        # Browser A registers without editing and stops the review normally; the service exits.
+        first = self.stop_with_page_receipt(info, page, rid, lambda: self.cli("serve.py", "stop", str(target)))
+        first_result = json.loads(first.stdout)
+        self.assertEqual(
+            (first.returncode, first_result["state"], first_result["components"]["save"]["state"]),
+            (0, "stopped", "stopped"),
+            first.stdout + first.stderr,
+        )
+        self.assertIsNotNone(self.processes[0].wait(timeout=5))
+
+        # The same review restarts at the same address. No page is opened before stopping again.
+        restarted, _ = self.start_server(target)
+        self.assertEqual(restarted["port"], info["port"])
+        second = self.cli("serve.py", "stop", str(target), "--timeout", "3")
+        second_result = json.loads(second.stdout)
+        self.assertEqual(
+            (
+                second.returncode,
+                second_result["state"],
+                second_result["components"]["save"]["state"],
+                second_result["components"]["http"]["state"],
+            ),
+            (0, "stopped", "stopped", "stopped"),
+            second.stdout + second.stderr,
+        )
+        self.assertIsNone(serve.probe(restarted["port"]))
+        self.assertIsNotNone(self.processes[-1].wait(timeout=5))
+
+        repeated = self.cli("serve.py", "stop", str(target), "--timeout", "3")
+        self.assertEqual((repeated.returncode, json.loads(repeated.stdout)["stopId"]), (0, second_result["stopId"]))
+
+    def test_overview_stops_a_restarted_review_without_its_earlier_page(self):
+        host_rid, target_rid = "1a" * 8, "2b" * 8
+        host, target = self.review("host", host_rid), self.review("target", target_rid)
+        host_info, _ = self.start_server(host)
+        target_info, _ = self.start_server(target)
+        page = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        self.assertEqual(self.request(target_info, "POST", "/api/server/save-protection", page, target_rid)[0], 200)
+        body = {"reviewId": target_rid, "scope": "workspace"}
+
+        def stop_from_overview():
+            return self.request(host_info, "POST", "/api/overview/stop", body, host_rid, timeout=12)[2]
+
+        # The first stop ends with the page's receipt; the page closes after the target service exits.
+        first = self.stop_with_page_receipt(target_info, page, target_rid, stop_from_overview)
+        self.assertEqual((first["state"], first["stop"]["components"]["save"]["state"]), ("stopped", "stopped"), first)
+        self.assertIsNone(serve.probe(target_info["port"]))
+
+        # Another browser opens the same address and stops from the overview without editing.
+        restarted, _ = self.start_server(target)
+        self.assertEqual(restarted["port"], target_info["port"])
+        other = {"pageId": "5e" * 16, "clientId": "6f" * 16}
+        code, _, registered = self.request(restarted, "POST", "/api/server/save-protection", other, target_rid)
+        self.assertEqual((code, registered.get("request")), (200, None), registered)
+        second = self.stop_with_page_receipt(restarted, other, target_rid, stop_from_overview)
+        self.assertEqual((second["state"], second["stop"]["components"]["save"]["state"]), ("stopped", "stopped"), second)
+        self.assertIsNone(serve.probe(restarted["port"]))
+        self.assertEqual(serve.probe(host_info["port"]).get("reviewId"), host_rid)
+
     def test_interrupted_stop_can_be_observed_and_retried_while_service_is_running(self):
         host_rid, target_rid = "1a" * 8, "2b" * 8
         host, target = self.review("host", host_rid), self.review("target", target_rid)
