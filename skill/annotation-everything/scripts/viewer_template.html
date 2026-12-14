@@ -805,6 +805,7 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
 <div id="toast"></div>
 <div class="modal" id="help"><div class="dlg"><div class="pad">__INTRO__<div class="keys" data-ae-lang="zh-CN">快捷键：← → 翻页，Home / End 首末页；L 跳到上次批注的页；H 说明，N 全部批注，A 交给 Agent，J 处理记录（每次交给 Agent 算一批：解决了几条、处理摘要；先改后审的批次分初改、复核两段，可在这里请求复核或直接定稿），P 在报告上标注，C 写批注，K 填技能，G 常驻技能（每条批注按范围都让 Agent 先调用）；Esc 关闭或取消。<br>通过顶部按钮停止审阅，按 Esc 取消确认。<br>布局：[ 切换侧栏，] 切换讲稿，\ 切换底部面板；F 全屏专注。全屏里 C 打开浮动输入框，⌘/Ctrl + ↵ 添加，或点「添加并交给 Agent 改稿」直接交出本次审阅内所有可提交批注；P 标注，S 风格优化，← → 翻页，选中文字后 D / R / C 照常可用；Esc 先关闭浮层，再退出全屏。输入框聚焦时不触发布局快捷键。<br>
 全屏演示工具：逐页稿件全屏下显示底部居中悬浮工具栏；M 开关演示指针，1 / 4 / 6 直切三款指针（01 经典朱红、04 珊瑚折纸、06 蓝色飞翼），点击当前款向上展开其余款式；演示操作不写入批注。<br>
+指针拖线：演示指针开启时，在稿件上按住鼠标左键拖动，从箭尖画出红色拖线；松开后停留 0.6 秒，再用 0.9 秒淡出并消失。只移动鼠标不留线；翻页或退出全屏时立即清除。<br>
 在报告上标注（P）：进入标注后，在报告上<b>单击</b>放一个点，或<b>按住拖动</b>框选一块区域（像截图那样），再写意见。点和框都可以直接拖动，框拖右下角可调大小；点一下弹出这条批注的编辑、标为已处理、去掉标注、删除；鼠标移到批注列表上，对应标注会高亮。已有的批注在「编辑」里可以补标注或重新标注。<br>
 风格优化（S）：选范围——1 整页、2 标注处（用刚放的点或框；还没有就进入标注）；可写想要的方向（不写也行），再添加批注。<br>
 「技能」：某条批注需要特定技能（skill）才能改好时填上，多个用逗号分隔；Agent 处理这条前会先调用它们。候选来自技能目录和用过的技能，会参考当前审阅和批注给出建议；可查看全部，或按名称、说明搜索，用上下方向键和回车选择；搜不到时会说明没有匹配的技能。技能名称和说明始终用目录里的原文，不随界面语言改写。<br>
@@ -812,6 +813,7 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
 批注保存：用本地服务打开（地址是 http://127.0.0.1:端口）时，每次改动自动写入审阅目录的 notes.json，Agent 可直接读取；直接双击打开 HTML 时批注只存在本浏览器，用「复制全部」或「下载」交给 Agent。</div>
 <div class="keys" data-ae-lang="en" hidden>Shortcuts: ← → change page, Home / End for the first and last page; L jumps to the page of the last annotation; H help, N all annotations, A hand to the agent, J processing history (each hand-off counts as one batch: how many it solved and its summary; a draft-then-review batch splits into a draft stage and a review stage, and you can ask for the review or finalize it here), P annotate on the report, C write an annotation, K fill in skills, G standing skills (every annotation asks the agent to call them first, by scope); Esc closes or cancels.<br>Use the top button to stop the review. Press Esc to cancel the confirmation.<br>Layout: [ toggles the sidebar, ] toggles speaker notes, and \ toggles the bottom panel; F enters focus mode. In focus mode, C opens the floating composer and ⌘/Ctrl + ↵ adds an annotation, or click "Add and hand to agent" to submit all ready annotations in this review without leaving focus mode; P marks the report, S opens Style, ← → changes page, and D / R / C work on selected text. Esc closes the current overlay before leaving focus mode. Layout shortcuts do not run while typing.<br>
 Full-screen presentation tools: paged reviews show a bottom-center floating toolbar in focus mode; M toggles the presentation pointer, 1 / 4 / 6 switch directly among the three styles (01 Classic Vermilion, 04 Coral Origami, 06 Blue Wing), and clicking the current style opens the others upward; presentation actions never create or edit annotations.<br>
+Pointer trail: with the presentation pointer on, hold the left mouse button and drag on the report to draw a red trail from the arrow tip; after you release it, the trail stays for 0.6 s and then fades out over 0.9 s. Moving the mouse alone draws nothing; turning the page or leaving full screen clears the trail at once.<br>
 Annotate on the report (P): once you are in marking mode, <b>click</b> on the report to drop a pin, or <b>hold and drag</b> to select an area (like a screenshot), then write your request. Pins and areas can both be dragged, and an area is resized from its bottom-right corner; click one to edit that annotation, mark it resolved, remove the mark or delete it; hover an annotation in the panel and its mark lights up. An existing annotation can be given a mark, or re-annotated, from Edit.<br>
 Style (S): choose a scope — 1 whole page, 2 at the mark (the pin or area you just placed; if there is none, marking mode starts); you can write the direction you want (or leave it empty), then add the annotation.<br>
 "Skills": when an annotation needs a particular skill to be done well, fill it in and separate several with commas; the agent calls them before handling this annotation. Candidates come from the skill catalog and the skills already used, with suggestions based on the current review and its annotations; you can see them all, or search by name or description, and choose with the arrow keys and Enter; when nothing matches it says so. Skill names and descriptions always stay as the catalog has them and are not rewritten for the interface language.<br>
@@ -6154,6 +6156,80 @@ const Presenter=(()=>{
 })();
 // ---------- Presenter core end ----------
 // ---------- Presenter pointer trail (#247) ----------
+// 指针拖线：按下即从箭尖起笔并随拖动延伸；松手后停留 600 ms，再用 900 ms 淡出并移除。
+// 每笔各按自己的松手时刻计算，互不打断。只画在 trail 画布，只存页面内存。
+(()=>{
+  const HOLD=600,FADE=900,COLOR="#ff354b",WIDTH=5;
+  const strokes=[];let current=null,frame=null,sized={w:0,h:0};
+  // 停留期固定为 1：画布会忽略 0 到 1 以外的透明度，算出大于 1 的值会让这一笔沿用上一笔的透明度。
+  function alpha(s){
+    if(s.end===null)return 1;
+    const t=performance.now()-s.end;
+    return t<HOLD?1:Math.max(0,1-(t-HOLD)/FADE);
+  }
+  function paint(){
+    const canvas=Presenter.getCanvas("trail"),ctx=canvas.getContext("2d");
+    ctx.save();ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,canvas.width,canvas.height);ctx.restore();
+    ctx.strokeStyle=ctx.fillStyle=COLOR;ctx.lineWidth=WIDTH;ctx.lineCap="round";ctx.lineJoin="round";
+    sized={w:canvas.width,h:canvas.height};
+    for(const s of strokes){
+      ctx.globalAlpha=alpha(s);
+      const [p,...rest]=s.points.map(q=>Presenter.normToCanvas(q,canvas));
+      ctx.beginPath();
+      if(!rest.length){ctx.arc(p.x,p.y,WIDTH/2,0,2*Math.PI);ctx.fill()}
+      else{ctx.moveTo(p.x,p.y);for(const q of rest)ctx.lineTo(q.x,q.y);ctx.stroke()}
+    }
+    ctx.globalAlpha=1;
+  }
+  function addPoint(points,{x,y}){
+    const last=points[points.length-1];
+    if(!last||last.x!==x||last.y!==y)points.push({x,y});
+  }
+  function begin(point){current={points:[],end:null,timer:0};strokes.push(current);addPoint(current.points,point)}
+  // 停留期满后逐帧重绘到淡出结束。时间取自时钟，定时器或动画帧来晚也不会拖长或跳步。
+  function tick(){
+    frame=null;
+    for(let k=strokes.length-1;k>=0;k--)if(alpha(strokes[k])===0)strokes.splice(k,1);
+    paint();
+    if(strokes.some(s=>s.end!==null))frame=requestAnimationFrame(tick);
+  }
+  function release(s){
+    s.end=performance.now();
+    s.timer=setTimeout(()=>{s.timer=0;if(frame===null)frame=requestAnimationFrame(tick)},HOLD);
+  }
+  // 翻页或退出：整页拖线立即作废，定时器全部停掉，回来也不恢复。
+  function reset(){
+    for(const s of strokes)clearTimeout(s.timer);
+    strokes.length=0;current=null;
+    if(frame!==null){cancelAnimationFrame(frame);frame=null}
+    paint();
+  }
+  // 重新布局。稿件尺寸变了，核心已清空画布：旧拖线按新尺寸重画会错位，一律作废，不再重画。
+  // 尺寸没变时画布原样保留（轮询、横幅等重画也会触发重新布局），拖线照常停留和淡出。
+  function relayout(){
+    const canvas=Presenter.getCanvas("trail");
+    if(canvas.width===sized.w&&canvas.height===sized.h)return;
+    reset();
+  }
+  Presenter.on("page-change",reset);
+  Presenter.on("focus-exit",reset);
+  Presenter.on("layout",relayout);
+  Presenter.setPointerGestureHandler({
+    onGestureStart({point}){begin(point);paint()},
+    // 仍按着的拖动在重新布局后已作废：从下一点重新起笔，继续跟随。
+    onGestureMove({point}){if(!current)begin(point);addPoint(current.points,point);paint()},
+    onGestureEnd({point}){if(!current)return;addPoint(current.points,point);release(current);current=null},
+    onGestureCancel({reason}){
+      if(reason==="page-change"||reason==="focus-exit"){reset();return}
+      if(!current)return;
+      const s=current;current=null;
+      // 切换工具，或移动时左键已松开而页面没收到松手：画到一半的这一笔就此结束，停留与淡出照常。
+      if(reason==="tool-change"||reason==="buttons")release(s);
+      // 失焦、系统打断或丢失捕获：画到一半的这一笔直接去掉，已松手的各笔照常。
+      else{strokes.splice(strokes.indexOf(s),1);paint()}
+    },
+  });
+})();
 // ---------- Presenter pointer trail end ----------
 // ---------- Presenter page marks (#248) ----------
 // ---------- Presenter page marks end ----------
