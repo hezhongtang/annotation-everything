@@ -380,6 +380,7 @@ class AnalysisPageTests(unittest.TestCase):
           let handler=null,modalOpen=false;const modalLayer={classList:{remove(){modalOpen=false}}};const document={body:{classList:{toggle(k,on){on?visible.add(k):visible.delete(k)}}},
             documentElement:{},fullscreenElement:null,querySelector(){return modalOpen?modalLayer:null},querySelectorAll(){return modalOpen?[modalLayer]:[]},
             addEventListener(type,fn){if(type==='keydown')handler=fn}};
+          const Presenter={syncFocus(){}};
           const overviewShown=()=>false,analysisShown=()=>true,closeComposer=()=>{},fit=()=>{};
           const submitAnalysis=()=>calls.analysis++,openHand=()=>calls.revision++,drawerOpen=()=>true,setDrawer=()=>{};
         """

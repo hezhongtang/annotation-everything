@@ -205,6 +205,8 @@ See the [English format reference](skill/annotation-everything/references/format
 
 The console layout puts all annotations, processing history, review overview and help in the activity bar. The sidebar groups pages by section and shows annotation counts. In service mode, use “Stop review” in the top bar. Press `Esc` to cancel confirmation. Toggle the sidebar, speaker notes and bottom panel with `[`, `]` and `\`; this browser remembers each review's choices. Press `F` for full-screen focus, `C` for the floating composer and `⌘ / Ctrl + ↵` to add an annotation. `P` marking, `S` styling and text-selection shortcuts work in focus mode. `Esc` closes the current overlay before leaving focus mode. Layout shortcuts do not run while typing.
 
+When presenting a paged report, press `F` and use the bottom toolbar to turn pages or exit. Press `M` to toggle the pointer. Click the current style to see the other options, or press `1`, `4` or `6` for Classic Vermilion, Coral Origami or Blue Wing. The pointer stays on across pages and turns off when you exit full screen. Press `P` to switch to annotation mode. Using the pointer leaves no annotations.
+
 <details>
 <summary><b>Batches, review, skills and other features</b></summary>
 

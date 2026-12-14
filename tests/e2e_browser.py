@@ -393,9 +393,85 @@ def console_layout_checks(browser, tmp: Path):
         ctx.close()
 
 
+def presenter_pointer_checks(page):
+    bar = page.get_by_role("toolbar", name="演示工具栏")
+    pointer = bar.get_by_role("button", name="演示指针", exact=True)
+    style = bar.get_by_role("button", name="指针款式")
+    menu = bar.get_by_role("menu", name="选择指针款式")
+    bar.wait_for(state="visible", timeout=3000)
+    bounds = bar.bounding_box()
+    ok(
+        abs(bounds["x"] + bounds["width"] / 2 - page.viewport_size["width"] / 2) < 2
+        and bounds["y"] > page.viewport_size["height"] * 0.8,
+        "演示工具栏位于底部中央",
+    )
+    ok(pointer.get_attribute("aria-pressed") == "false" and "01" in style.inner_text(), "默认关闭指针，显示 01")
+    style.click()
+    ok(
+        menu.get_by_role("menuitem").count() == 2 and menu.bounding_box()["y"] < bounds["y"],
+        "款式菜单向上展开另外两款",
+    )
+    page.keyboard.press("Escape")
+    ok(menu.is_hidden() and bar.is_visible(), "Esc 先关闭款式菜单")
+    style.click()
+    menu.get_by_role("menuitem", name="珊瑚折纸").click()
+    ok(
+        menu.is_hidden() and "04" in style.inner_text() and pointer.get_attribute("aria-pressed") == "true",
+        "选择珊瑚折纸后收起菜单并启用指针",
+    )
+    for key in ("6", "1", "4"):
+        page.keyboard.press(key)
+        ok("0" + key in style.inner_text(), f"数字键 {key} 切换指针")
+    cursor = page.locator("#presenterCursor")
+    for direction, heading in (("下一页", "目录"), ("上一页", "示例咖啡")):
+        bar.get_by_role("button", name=direction).click()
+        ok(page.get_by_role("heading", name=heading).first.is_visible(), f"工具栏{direction}切到{heading}")
+        page.mouse.move(640, 410)
+        system_cursor = page.evaluate("""() => {
+            let target = document.elementFromPoint(640, 410);
+            if (target.shadowRoot) target = target.shadowRoot.elementFromPoint(640, 410);
+            return getComputedStyle(target).cursor;
+        }""")
+        box = cursor.bounding_box()
+        ok(
+            box
+            and abs(box["x"] + 6 - 640) < 1
+            and abs(box["y"] + 6 - 410) < 1
+            and box["width"] == box["height"] == 60
+            and system_cursor == "none"
+            and "04" in style.inner_text(),
+            "深浅背景翻页保留单一指针，箭尖对齐鼠标",
+        )
+    if output := os.environ.get("AE_LAYOUT_ARTIFACTS"):
+        capture_screenshot(page, Path(output) / "focus-pointer.png")
+    page.mouse.down()
+    page.mouse.move(790, 485, steps=6)
+    page.mouse.up()
+    ok(page.locator("#selbar").is_hidden() and page.locator("#nform").is_hidden(), "指针拖动不会打开选区或批注")
+    page.keyboard.press("m")
+    ok(cursor.is_hidden() and pointer.get_attribute("aria-pressed") == "false", "M 恢复系统指针")
+    pointer.click()
+    page.keyboard.press("p")
+    ok(pointer.get_attribute("aria-pressed") == "false", "正式标注与演示工具互斥")
+    page.keyboard.press("m")
+    ok(pointer.get_attribute("aria-pressed") == "true", "M 从标注切回演示")
+    bar.get_by_role("button", name="退出全屏").click()
+    ok(wait_dom(page, "() => !document.fullscreenElement", 3) and bar.is_hidden(), "工具栏可退出全屏")
+    page.keyboard.press("f")
+    bar.wait_for(state="visible", timeout=3000)
+    ok(pointer.get_attribute("aria-pressed") == "false", "再次全屏时默认关闭演示指针")
+
+
 def focus_mode_checks(browser, tmp: Path):
     review = tmp / "focus"
-    build(review)
+    report = tmp / "focus-contrast.html"
+    report.write_text(
+        (FIXTURE / "report.html")
+        .read_text(encoding="utf-8")
+        .replace("</style>", "#page-toc{background:#172033} #page-toc :is(h2,a){color:white}</style>"),
+        encoding="utf-8",
+    )
+    build(review, report=report, locale="zh-CN")
     for fallback in (False, True):
         ctx = browser.new_context(viewport={"width": 1440, "height": 900})
         server = None
@@ -418,6 +494,9 @@ def focus_mode_checks(browser, tmp: Path):
             ok(ready, "全屏专注入口存在（fallback=%s）" % fallback)
             if not ready:
                 continue
+            page.keyboard.press("6")
+            page.keyboard.press("m")
+            ok(page.get_by_role("toolbar", name="演示工具栏").is_hidden(), "普通窗口不启用演示工具")
             page.click("#focusBtn")
             ok(
                 wait_dom(page, "() => document.body.classList.contains('focus-mode')", 3),
@@ -431,9 +510,14 @@ def focus_mode_checks(browser, tmp: Path):
                 page.locator("header").is_hidden()
                 and page.locator("#statusbar").is_hidden()
                 and page.locator("#slide").is_visible(),
-                "全屏只显示报告和快捷键提示",
+                "全屏收起常规页面控件",
             )
+            before = disk_notes(review)
+            presenter_pointer_checks(page)
+            ok(disk_notes(review) == before, "演示指针不改变落盘批注")
             page.keyboard.press("c")
+            page.keyboard.type("m146")
+            ok(page.input_value("#ntext") == "m146", "浮动输入框正常接收指针快捷键")
             page.fill("#ntext", "全屏合成批注")
             ok(page.evaluate("document.activeElement.id") == "ntext", "全屏 C 打开原有输入框")
             artifacts = os.environ.get("AE_LAYOUT_ARTIFACTS")

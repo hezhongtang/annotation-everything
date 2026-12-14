@@ -3224,6 +3224,16 @@
     "viewer.overview.move.leftoverInside": "以下内容仍在保险箱内，未随移动删除：",
     "viewer.overview.move.changed": "以下文件在移动期间又有改动，仍留在原位置，新位置没有这些改动。请核对后自行处理：",
     "viewer.overview.move.error": "未能完成移动，请重试。",
-    "viewer.overview.move.unknown": "没有收到移动结果。请刷新总览，确认这份审阅现在的位置。"
+    "viewer.overview.move.unknown": "没有收到移动结果。请刷新总览，确认这份审阅现在的位置。",
+    "viewer.presenter.bar": "演示工具栏",
+    "viewer.presenter.pointer": "演示指针",
+    "viewer.presenter.pointerTitle": "演示指针（{key}）",
+    "viewer.presenter.style": "指针款式",
+    "viewer.presenter.styleTitle": "切换指针款式：当前 {name}",
+    "viewer.presenter.styleMenu": "选择指针款式",
+    "viewer.presenter.style.01": "经典朱红",
+    "viewer.presenter.style.04": "珊瑚折纸",
+    "viewer.presenter.style.06": "蓝色飞翼",
+    "viewer.presenter.pageStat": "{page} / {total}"
   }
 }

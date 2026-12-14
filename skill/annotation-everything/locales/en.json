@@ -3440,6 +3440,16 @@
     "viewer.overview.move.leftoverInside": "These items remain inside the vault:",
     "viewer.overview.move.changed": "These files changed during the move. They remain in the old location and the new location does not have the changes. Check them and decide what to do:",
     "viewer.overview.move.error": "The move could not be completed. Try again.",
-    "viewer.overview.move.unknown": "No result was received. Refresh the overview to check where this review is now."
+    "viewer.overview.move.unknown": "No result was received. Refresh the overview to check where this review is now.",
+    "viewer.presenter.bar": "Presentation toolbar",
+    "viewer.presenter.pointer": "Presentation pointer",
+    "viewer.presenter.pointerTitle": "Presentation pointer ({key})",
+    "viewer.presenter.style": "Pointer style",
+    "viewer.presenter.styleTitle": "Switch pointer style: {name}",
+    "viewer.presenter.styleMenu": "Choose pointer style",
+    "viewer.presenter.style.01": "Classic Vermilion",
+    "viewer.presenter.style.04": "Coral Origami",
+    "viewer.presenter.style.06": "Blue Wing",
+    "viewer.presenter.pageStat": "{page} / {total}"
   }
 }
