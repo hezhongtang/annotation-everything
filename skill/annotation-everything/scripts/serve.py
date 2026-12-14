@@ -109,6 +109,7 @@ FEATURES = [
     "pptx",
     "video",
     "selective-handoff",
+    "inline-handoff",  # 文档批注栏追加保留原批次要求，重试按提交标识回执
     "video-handoff-snapshot",
     "video-source",
     "video-receipt",
@@ -1683,6 +1684,12 @@ class Handler(BaseHTTPRequestHandler):
                     "merged": merged,
                     "seq": item["seq"],
                     **({"status": item["status"]} if submit_id is not None else {}),
+                    # 同一批可包含多次直交。回执指向这次操作，选项和条数反映批次当前值。
+                    **(
+                        {"acceptedSubmitId": submit_id, "openCount": item["openCount"]}
+                        if submit_id is not None and note_ids is not None and not is_video
+                        else {}
+                    ),
                     "acceptedFullCheck": item["fullCheck"],
                 },
             )

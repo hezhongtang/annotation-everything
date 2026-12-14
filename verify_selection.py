@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Optional
 
 SCHEMA = "ae-verify-selection/1"
-STRATEGY_VERSION = 21
+STRATEGY_VERSION = 22
 
 # 覆盖映射的环境变量（只记「用了覆盖」这个事实，路径不进记录）
 OVERRIDE_ENV = "AE_SELECTION_MAP"
@@ -132,6 +132,7 @@ SELECTION_RULES = (
             "tests/test_notes_exchange_i18n.py",
             "tests/test_core.py",
             "tests/test_handoff_i18n.py",
+            "tests/test_inline_handoff.py",
             "tests/test_locale_loop.py",
             "tests/test_export_format.py",
             "tests/test_skill_discovery.py",
@@ -170,6 +171,7 @@ SELECTION_RULES = (
         ),
         selectors=(
             "tests/test_serve_locale.py",
+            "tests/test_inline_handoff.py",
             "tests/test_core.py",
             "tests/test_review_page_i18n.py",
             "tests/test_review_page_editing_i18n.py",
@@ -336,6 +338,7 @@ SELECTION_RULES = (
             "tests/test_ae_cli_i18n.py",
             "tests/test_aux_cli_i18n.py",
             "tests/test_handoff_i18n.py",
+            "tests/test_inline_handoff.py",
             "tests/test_notes_exchange_i18n.py",
             "tests/test_review_page_i18n.py",
             "tests/test_review_page_editing_i18n.py",

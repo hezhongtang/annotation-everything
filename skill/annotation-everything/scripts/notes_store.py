@@ -2503,9 +2503,9 @@ def handoff_submit(
 
     target：final 做到定稿 / review 做到「已初改·待复核」后停下；allow_subagents：是否允许代理派发子代理；
     full_check：处理后是否检查整份材料的前后一致性；缺省时保留待接收批次的原选项。
-    note_ids：选择性提交（视频审阅）只交所选批注，缺省仍是全部未处理批注（文档审阅沿用）；
-    submit_id：这一次提交操作的幂等键——网络重试带同一键时，等待中的批次照常合并刷新，
-    已被接收或收尾的批次原样返回。视频每次显式提交固定一批，所有重试都返回原批次。"""
+    note_ids：视频只交所选批注；文档直交追加到待接收批次时，保留该批原有的未处理批注、附言和改稿选项。
+    不传 note_ids 的提交弹窗仍刷新整个批次的范围、附言和选项。
+    submit_id：同一次操作重试返回原批次，合并后也保留每次操作的幂等键。"""
     if note_ids is not None and (not isinstance(note_ids, list) or not all(isinstance(x, str) and x for x in note_ids)):
         raise HandoffError("note_ids 须为批注 id 列表", code="bad-note-ids")
     if submit_id is not None and (not isinstance(submit_id, str) or not 1 <= len(submit_id) <= 64):
@@ -2526,7 +2526,12 @@ def handoff_submit(
             (
                 i
                 for i in items
-                if submit_id is not None and (i.get("submitId") == submit_id or submit_id in i.get("wordRetryIds", []))
+                if submit_id is not None
+                and (
+                    i.get("submitId") == submit_id
+                    or submit_id in i.get("wordRetryIds", [])
+                    or submit_id in i.get("mergedSubmitIds", [])
+                )
             ),
             None,
         )
@@ -2551,7 +2556,7 @@ def handoff_submit(
                     previous.setdefault("wordRetryIds", []).append(submit_id)
                     _handoff_commit(review_dir, doc, {"op": "word-retry", "seq": previous["seq"]})
                 return doc, previous, True
-        if existing is not None and (video is not None or existing.get("status") != "pending"):
+        if existing is not None:
             return doc, existing, True
         if validate_submission is not None:
             validate_submission(manifest)
@@ -2574,10 +2579,23 @@ def handoff_submit(
                     raise HandoffError(f"批注 {overlap} 已提交", code="note-in-flight", id=overlap)
             else:
                 notes = [n for n in notes if n.get("id") not in pending]
+        if note_ids is not None and video is None and word_submission is None:
+            # 点击后其他标签页可能已经交出其中一些批注，锁内再次排除在途范围。
+            in_flight = _in_flight_ids(items, notes)
+            note_ids = [nid for nid in note_ids if nid not in in_flight]
+            if not note_ids:
+                raise HandoffError("没有可提交的批注", code="note-not-open")
+            if merge_into is not None:
+                open_now = _open_ids(notes)
+                prior_open = [nid for nid in (merge_into.get("openIds") or []) if nid in open_now]
+                note_ids = [*prior_open, *note_ids]  # _selected_snapshot 保序去重
+                # 批注栏没有编辑批次要求的入口。浏览器偏好只用于新批次，不能覆盖其他页面的授权。
+                message = message or handoff_user_message(merge_into)
+                target = merge_into.get("target", "final")
+                allow_subagents = merge_into.get("allowSubagents") is True
+                full_check = None
         full_check_value = (
-            merge_into.get("fullCheck") is True
-            if merge_into and merge_into.get("status") == "pending" and full_check is None
-            else full_check is True
+            merge_into.get("fullCheck") is True if merge_into and full_check is None else full_check is True
         )
         # 旧版 wait 只输出 message；把勾选要求也放进去，避免仍在等待的旧进程漏掉。
         legacy_message = full_check_message(message) if full_check_value else message
@@ -2612,6 +2630,8 @@ def handoff_submit(
         if submit_id is not None:
             snap["submitId"] = submit_id
         if merge_into is not None:
+            if submit_id is not None and merge_into.get("submitId"):
+                merge_into.setdefault("mergedSubmitIds", []).append(merge_into["submitId"])
             merge_into.update(snap)
             merge_into["updates"] = int(merge_into.get("updates", 0)) + 1
             item, merged = merge_into, True

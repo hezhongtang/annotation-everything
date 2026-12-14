@@ -62,6 +62,7 @@ def _run_presenter_program(parts: list[tuple[str, str]], setup: str, expression:
       get firstElementChild(){return this.children[0]}
       setAttribute(k,v){this.attrs[k]=String(v)}
       getAttribute(k){return this.attrs[k]}
+      before(node){node.nextElementSibling=this}
       append(...children){this.children.push(...children)}
       replaceChildren(...children){this.children=children}
       contains(node){return node===this||this.children.includes(node)}
@@ -245,6 +246,7 @@ class PresenterStateMachineAndShortcutsTests(unittest.TestCase):
             const press=key=>Presenter.keydown({preventDefault(){}},key);
             focus(true);
             assert.deepEqual(state(),["off","01",false,false]);
+            assert.equal($("focusHandStatus").nextElementSibling,$("presenterExitGroup"));
             press("m");
             assert.deepEqual(state(),["pointer","01",false,false]);
             press("m");
@@ -261,6 +263,7 @@ class PresenterStateMachineAndShortcutsTests(unittest.TestCase):
             assert.deepEqual(state(),["pointer","04",false,false]);
             focus(false);
             assert.deepEqual(state(),["off","04",false,true]);
+            assert.equal($("focusHandStatus").nextElementSibling,$("focusExit"));
             focus(true);
             assert.equal(Presenter.getTool(),"off");
             assert.deepEqual(events,[["k:cover","k:toc"],"k:toc"]);
