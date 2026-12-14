@@ -3044,7 +3044,8 @@ function armDelete(on){delArmed=on;const b=$("selbar").querySelector('[data-sel=
   label.textContent=on?tMsg("viewer.sel.confirmDelete",{key:"D"}):tMsg("viewer.sel.delete");
   b.style.background=on?"var(--ae-danger-bg)":""}
 function clearSelection(){try{getSelection().removeAllRanges();if(sr.getSelection)sr.getSelection().removeAllRanges()}catch(e){}}
-document.addEventListener("mousedown",e=>{if(!$("selbar").contains(e.target)&&!$("repbox").contains(e.target))hideSelbar();
+// 演示层会阻止兼容的 mousedown，外点关闭需要直接监听 pointerdown。
+document.addEventListener("pointerdown",e=>{if(!$("selbar").contains(e.target)&&!$("repbox").contains(e.target))hideSelbar();
   if(!$("pinpop").contains(e.target))closePinPop();
   if(!$("stylemenu").contains(e.target)&&e.target.id!=="styleBtn"&&!e.target.closest("#styleBtn"))closeStyleMenu()});
 document.addEventListener("mousedown",e=>{pptxDown=e.button===0?{x:e.clientX,y:e.clientY}:null});   // PPT 元素点击：区分单击与拖动/拖选
@@ -6016,7 +6017,7 @@ const Presenter=(()=>{
     (action?actions:tools).set(item.id,{...item,button});
     slot.append(button);slot.hidden=false;syncToolbar();
   }
-  tools.set("pointer",{id:"pointer",key:"m",button:$("presenterPointerBtn"),cursor:"none"});
+  tools.set("pointer",{id:"pointer",key:"m",button:$("presenterPointerBtn")});
   $("presenterPointerBtn").onclick=()=>toggleTool("pointer");
   $("presenterPrev").onclick=()=>go(i-1);
   $("presenterNext").onclick=()=>go(i+1);
@@ -6065,17 +6066,22 @@ const Presenter=(()=>{
     emit("layout",{pageKey});positionCursor();
   }
   function positionCursor(){
-    cursor.hidden=true;
-    if(!active||tool!=="pointer"||!mouse)return;
-    const {x,y}=mouse,s=getPointerStyle();
-    if(document.elementFromPoint(x,y)!==$("host")||!clientToNorm(x,y).inside)return;
-    cursor.style.transform=`translate(${x-s.hotspot.x}px,${y-s.hotspot.y}px)`;cursor.hidden=false;
+    const visible=active&&tool==="pointer"&&mouse&&document.elementFromPoint(mouse.x,mouse.y)===$("host")&&clientToNorm(mouse.x,mouse.y).inside;
+    // 键盘启用时鼠标可能尚未移动。仅在箭尖已定位、演示指针可见时隐藏系统光标。
+    if(tool==="pointer")layer.style.setProperty("cursor",visible?"none":"auto","important");
+    cursor.hidden=!visible;
+    if(!visible)return;
+    const s=getPointerStyle();
+    cursor.style.transform=`translate(${mouse.x-s.hotspot.x}px,${mouse.y-s.hotspot.y}px)`;
   }
-  document.addEventListener("pointermove",e=>{
+  function trackPointer(e){
     if(!active||e.isPrimary===false)return;
     mouse={x:e.clientX,y:e.clientY};positionCursor();
-  },true);
-  layer.addEventListener("pointerleave",()=>{cursor.hidden=true;mouse=null});
+  }
+  function forgetPointer(){mouse=null;positionCursor()}
+  document.addEventListener("pointermove",trackPointer,true);
+  layer.addEventListener("pointerenter",trackPointer);
+  layer.addEventListener("pointerleave",forgetPointer);
   function cancel(reason){
     if(!gesture)return;
     const g=gesture;gesture=null;
@@ -6086,7 +6092,7 @@ const Presenter=(()=>{
     if(!active||tool==="off"||gesture||e.button!==0||e.isPrimary===false)return;
     const point=clientToNorm(e.clientX,e.clientY);
     if(!point.inside)return;
-    e.preventDefault();layer.setPointerCapture(e.pointerId);
+    trackPointer(e);e.preventDefault();layer.setPointerCapture(e.pointerId);
     gesture={id:e.pointerId,handler:tools.get(tool),pageKey,point};
     gesture.handler.onGestureStart?.({pageKey,point});
   });
@@ -6104,7 +6110,7 @@ const Presenter=(()=>{
   for(const type of ["pointercancel","lostpointercapture"])layer.addEventListener(type,e=>{
     if(gesture?.id===e.pointerId)cancel(type);
   });
-  addEventListener("blur",()=>{cancel("blur");cursor.hidden=true;mouse=null});
+  addEventListener("blur",()=>{cancel("blur");forgetPointer()});
   function setTool(id){
     if(id!=="off"&&(!active||!tools.has(id)||drag))return;
     closeMenu();

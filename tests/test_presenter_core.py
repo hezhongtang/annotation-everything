@@ -372,6 +372,24 @@ class PresenterExtensionAndIsolationTests(unittest.TestCase):
             """
         )
 
+    def test_hide_system_cursor_only_when_presenter_pointer_is_located(self):
+        _check_contract(
+            """
+            focusMode=true; Presenter.syncFocus(); fit(); Presenter.setTool("pointer");
+            const layer=sr.getElementById("ae-presenter-layer");
+            const cursors=()=>[$("presenterCursor").hidden,layer.style.getPropertyValue("cursor")];
+            assert.deepEqual(cursors(),[true,"auto"]);
+            layer.dispatch("pointerenter",{clientX:500,clientY:275});
+            assert.deepEqual(cursors(),[false,"none"]);
+            layer.dispatch("pointerleave");
+            assert.deepEqual(cursors(),[true,"auto"]);
+            layer.dispatch("pointerdown",{clientX:500,clientY:275});
+            assert.deepEqual(cursors(),[false,"none"]);
+            window.dispatch("blur");
+            assert.deepEqual(cursors(),[true,"auto"]);
+            """
+        )
+
     def test_pointer_interruption_cancels_once_and_never_sticks(self):
         _check_contract(
             """

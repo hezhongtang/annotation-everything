@@ -457,9 +457,30 @@ def presenter_pointer_checks(page):
     ok(pointer.get_attribute("aria-pressed") == "true", "M 从标注切回演示")
     bar.get_by_role("button", name="退出全屏").click()
     ok(wait_dom(page, "() => !document.fullscreenElement", 3) and bar.is_hidden(), "工具栏可退出全屏")
+    page.mouse.move(640, 410)
     page.keyboard.press("f")
     bar.wait_for(state="visible", timeout=3000)
     ok(pointer.get_attribute("aria-pressed") == "false", "再次全屏时默认关闭演示指针")
+    page.keyboard.press("m")
+    ok(
+        wait_dom(
+            page,
+            """() => {
+                const cursor = document.getElementById('presenterCursor');
+                const box = cursor.getBoundingClientRect();
+                return !cursor.hidden && Math.abs(box.x + 6 - 640) < 1 && Math.abs(box.y + 6 - 410) < 1;
+            }""",
+            3,
+            condition="全屏后鼠标静止时开启指针",
+        ),
+        "不移动鼠标，键盘开启指针后箭尖就在原位",
+    )
+    page.keyboard.press("s")
+    ok(page.is_visible("#stylemenu"), "开启演示指针后仍可打开风格优化菜单")
+    page.mouse.click(640, 410)
+    page.keyboard.press("6")
+    ok(page.is_hidden("#stylemenu") and "06" in style.inner_text(), "点击稿件收起风格菜单，数字键恢复切换指针")
+    page.keyboard.press("m")
 
 
 def focus_mode_checks(browser, tmp: Path):
