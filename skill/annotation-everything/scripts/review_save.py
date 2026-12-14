@@ -15,6 +15,7 @@ import ledger
 PAGE_ID = re.compile(r"[0-9a-f]{32}")
 REGISTRY = ".annotation-save-pages.json"
 MAX_PAGES = 1024
+NOT_RECONNECTED = "save-protection-not-reconnected"
 
 
 def _groups(value):
@@ -65,6 +66,18 @@ def _read(directory: Path, review_id: str) -> tuple[dict[str, tuple[str, str]], 
 
 def registered_pages(directory: Path, review_id: str) -> dict[str, tuple[str, str]]:
     return _read(directory, review_id)[0]
+
+
+def unconfirmed(error: str, storages: int, never_reconnected: int) -> dict[str, object]:
+    """Why a stop could not confirm browser storages, as counts only.
+
+    Registrations that no page reconnected to in this service run belong to an earlier run.
+    They are reported as such so that they are not mistaken for open tabs.
+    """
+    failure = {"error": error, "unconfirmed": storages, "unseen": never_reconnected}
+    if never_reconnected:
+        failure["failures"] = [{"code": NOT_RECONNECTED}]
+    return failure
 
 
 def release_confirmed(directory: Path, review_id: str, stop_id: str) -> None:
@@ -172,7 +185,12 @@ class BrowserSaves:
             return group is not None and group[0] == origin and group not in self._answers
 
     def protect(self, review_id, stop_id, timeout):
-        """An unreachable registered browser keeps the save component incomplete."""
+        """An unreachable registered browser keeps the save component incomplete.
+
+        Returns None once every registered browser storage confirmed. Otherwise it returns the
+        error and, when storages did not answer, how many owe a receipt and how many of them no
+        page reconnected to in this service run.
+        """
         with self._condition:
             self._load(review_id)
             self._request = {"stopId": stop_id, "token": uuid.uuid4().hex}
@@ -183,9 +201,11 @@ class BrowserSaves:
 
             try:
                 if not self._condition.wait_for(answered, timeout):
-                    return "save-protection-unconfirmed"
+                    missing = set(self._pages.values()) - set(self._answers)
+                    reconnected = {self._pages[key] for key in self._last_seen}
+                    return unconfirmed("save-protection-unconfirmed", len(missing), len(missing - reconnected))
                 if False in self._answers.values():
-                    return "save-protection-failed"
+                    return {"error": "save-protection-failed"}
                 # A current page confirms the shared storage for its browser and
                 # origin. Older registrations in that storage can now be retired.
                 recent = time.monotonic() - 5

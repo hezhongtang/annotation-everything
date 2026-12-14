@@ -2170,6 +2170,67 @@ def review_stop_after_restart_checks(browser, tmp: Path):
         storage_c.close()
         stop(fifth)
 
+    # Round 6: a registration left by an earlier run is reported for what it is. Browser D
+    # opens the page, the service dies without a stop, and D closes before the restart.
+    sixth = start_server(review, port)
+    storage_d = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        open_in(storage_d)
+        sixth.kill()
+        sixth.wait()
+    finally:
+        storage_d.close()
+        stop(sixth)
+    seventh = start_server(review, port)
+    storage_e = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        page_e = storage_e.new_page()
+        with page_e.expect_response(registration):
+            page_e.goto(base + "/#overview")
+        wait_mode(page_e, "server")
+        rid = json.loads((review / "review.json").read_text())["reviewId"]
+        page_e.locator('[data-review-id="%s"]' % rid).click()
+        page_e.once("dialog", lambda dialog: dialog.accept())
+        page_e.locator("#overviewStop").click()
+        ok(
+            wait_dom(
+                page_e,
+                "() => document.getElementById('overviewStopStatus')?.dataset.state === 'incomplete'",
+                25,
+                condition="总览停止结果显示未完全停止",
+            )
+            and seventh.poll() is None,
+            "有失联登记时停止报告未完全停止，服务保留",
+        )
+        shown = page_e.inner_text("#overviewStopStatus")
+        ok(
+            "1 个浏览器存储尚未确认保存" in shown
+            and "其中 1 个登记于之前的运行，此后没有重新连接，不是当前打开的标签页" in shown
+            and "已连接的标签页" not in shown
+            and "{count}" not in shown,
+            "总览说明尚未确认的浏览器存储数量，并把失联登记与当前连接的标签页区分开",
+        )
+
+        # The review page's own stop panel gives the same count and the way to recover.
+        page_e.locator("#overviewBack").click()
+        wait_dom(page_e, "() => document.getElementById('stopPanel').dataset.state === 'incomplete'", 8)
+        shown = page_e.inner_text("#stopComponents")
+        ok(
+            "1 个浏览器存储尚未确认保存" in shown
+            and "在原来使用的浏览器里打开本地址" in shown
+            and "已连接的标签页" not in shown,
+            "对照页的停止组件给出同样的数量与恢复步骤",
+        )
+        page_e.select_option("#localePick", "en")
+        shown = page_e.inner_text("#stopComponents")
+        ok(
+            "1 browser storage context has not confirmed saving" in shown and "It is not an open tab" in shown,
+            "英文界面按数量使用单数说法",
+        )
+    finally:
+        storage_e.close()
+        stop(seventh)
+
 
 class DesktopStub:
     """合成 Codex 桌面 IPC 套接字：只回答 initialize 与 owner 探测，让 wakeup.py bind 走真实绑定路径。

@@ -168,6 +168,10 @@ def public_snapshot(value):
             )
             if causes:
                 public["causes"] = causes
+        # Counts travel; the registrations they describe do not.
+        for count in ("unconfirmed", "unseen"):
+            if type(component.get(count)) is int:
+                public[count] = component[count]
     reasons = {name: item["error"] for name, item in components.items() if "error" in item}
     if value.get("incompleteReasons", {}).get("request") == STOP_INTERRUPTED:
         reasons["request"] = STOP_INTERRUPTED
@@ -252,6 +256,8 @@ def mark(review, name, state, error=None, *, stop_id=None, **details):
         if state == "stopped":
             component.pop("failures", None)
             component.pop("detail", None)
+            component.pop("unconfirmed", None)
+            component.pop("unseen", None)
             component["stoppedAt"] = component.get("stoppedAt") or _now()
         value["components"][name] = component
         components = value["components"]
@@ -369,12 +375,18 @@ def _protect_save(review, deadline, server, browser_protocol_required):
         mark(review, "save", "stopping")
         if server is None:
             if registered:
-                mark(review, "save", "incomplete", "save-protection-unconfirmed")
+                storages = len(set(review_save.registered_pages(review, rid).values()))
+                mark(
+                    review,
+                    "save",
+                    "incomplete",
+                    **review_save.unconfirmed("save-protection-unconfirmed", storages, storages),
+                )
                 return
         else:
-            error = server.browser_saves.protect(rid, state["stopId"], remaining(deadline))
-            if error is not None:
-                mark(review, "save", "incomplete", error)
+            failure = server.browser_saves.protect(rid, state["stopId"], remaining(deadline))
+            if failure is not None:
+                mark(review, "save", "incomplete", **failure)
                 return
             if not server.wait_for_writes(remaining(deadline)):
                 mark(review, "save", "incomplete", "save-protection-timeout")

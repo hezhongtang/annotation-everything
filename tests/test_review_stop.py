@@ -867,6 +867,56 @@ class ReviewStopTests(unittest.TestCase):
         self.assertEqual((silent.returncode, json.loads(silent.stdout)["state"]), (0, "stopped"), silent.stdout)
         self.assertIsNone(serve.probe(restarted["port"]))
 
+    def test_unconfirmed_stop_counts_the_storages_and_names_the_ones_never_reconnected(self):
+        host_rid, target_rid = "1a" * 8, "2b" * 8
+        host, target = self.review("host", host_rid), self.review("target", target_rid)
+        target_info, _ = self.start_server(target)
+        stale = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        connected = {"pageId": "5e" * 16, "clientId": "6f" * 16}
+        save_path = "/api/server/save-protection"
+        self.assertEqual(self.request(target_info, "POST", save_path, stale, target_rid)[0], 200)
+        # The service dies without a stop, so that page's registration outlives its browser.
+        self.processes[0].kill()
+        self.processes[0].wait(timeout=5)
+
+        # One storage registered in the earlier run never came back; another is open but stays silent.
+        restarted, _ = self.start_server(target)
+        self.assertEqual(self.request(restarted, "POST", save_path, connected, target_rid)[0], 200)
+        stopped = self.cli("serve.py", "stop", str(target), "--timeout", ".5")
+        result = json.loads(stopped.stdout)
+        save = result["components"]["save"]
+        self.assertEqual(
+            (stopped.returncode, result["state"], save["error"], save["unconfirmed"], save["unseen"]),
+            (1, "incomplete", "save-protection-unconfirmed", 2, 1),
+            stopped.stdout + stopped.stderr,
+        )
+        self.assertEqual([item["code"] for item in save["failures"]], ["save-protection-not-reconnected"])
+        reported = json.dumps(result)
+        for identifier in (*stale.values(), *connected.values(), f"http://127.0.0.1:{restarted['port']}"):
+            self.assertNotIn(identifier, reported)
+
+        expected = {
+            "state": "incomplete",
+            "error": "save-protection-unconfirmed",
+            "causes": ["save-protection-not-reconnected"],
+            "unconfirmed": 2,
+            "unseen": 1,
+        }
+        code, _, status = self.request(restarted, "GET", "/api/server/stop", rid=target_rid)
+        self.assertEqual((code, status["stop"]["components"]["save"]), (200, expected), status)
+        host_info, _ = self.start_server(host)
+        code, _, overview = self.request(host_info, "GET", "/api/overview?scope=workspace", rid=host_rid)
+        row = next(row for row in overview["reviews"] if row["reviewId"] == target_rid)
+        self.assertEqual((code, row["stop"]["components"]["save"]), (200, expected), row)
+
+        # Without a live service nothing can answer: every registered storage counts as never reconnected.
+        self.processes[-2].terminate()
+        self.processes[-2].wait(timeout=5)
+        offline = json.loads(self.cli("serve.py", "stop", str(target), "--timeout", ".5").stdout)
+        self.assertEqual(
+            (offline["components"]["save"]["unconfirmed"], offline["components"]["save"]["unseen"]), (2, 2), offline
+        )
+
     def test_failed_page_save_stays_unconfirmed_after_the_service_is_terminated(self):
         rid = "2b" * 8
         target = self.review("target", rid)
