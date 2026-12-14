@@ -666,8 +666,12 @@ def presenter_trail_checks(page):
     # 退出全屏再进入：拖线不恢复。
     draw(y1)
     bar.get_by_role("button", name="退出全屏").click()
+    # 退出会先摘掉专注样式，再等原生全屏的 fullscreenchange。样式一消失就按 F，
+    # 迟到的退出事件会把刚进入的专注模式再次关掉。
     ok(
-        wait_dom(page, "() => !document.body.classList.contains('focus-mode')", 3) and bar.is_hidden(),
+        wait_dom(page, "() => !document.fullscreenElement", 3)
+        and not page.evaluate("document.body.classList.contains('focus-mode')")
+        and bar.is_hidden(),
         "退出全屏收起工具栏",
     )
     page.keyboard.press("f")
