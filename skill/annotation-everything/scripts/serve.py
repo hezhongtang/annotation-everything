@@ -1110,12 +1110,22 @@ class Handler(BaseHTTPRequestHandler):
                         self._stop_response(review_stop.load(d))
                         return
                     raise review_stop.OperationBusy
+                current = review_stop.load(d)
                 if expected is not None:
-                    current = review_stop.load(d)
                     stop_id = current["stopId"]
                     if expected != {"stopId": stop_id, "attempts": current.get("attempts", 0) if stop_id else 0}:
                         self._stop_response(current, legacy=not wait_for_exit)
                         return
+                effective_accept = None
+                if accept_unconfirmed is not None:
+                    save = current["components"]["save"]
+                    if (
+                        current["state"] == "incomplete"
+                        and save.get("error") == "save-protection-unconfirmed"
+                        and save.get("unconfirmed") == accept_unconfirmed
+                        and save.get("unseen") == accept_unconfirmed
+                    ):
+                        effective_accept = accept_unconfirmed
                 self.server.log("info", "review stop requested")
                 review_stop.begin(d, http={"pid": os.getpid(), "port": self.server.port})
                 result = review_stop.coordinate(
@@ -1123,7 +1133,7 @@ class Handler(BaseHTTPRequestHandler):
                     server=self.server,
                     deadline=deadline,
                     browser_protocol_required=body.get("requirePageSave") is True,
-                    accept_unconfirmed=accept_unconfirmed,
+                    accept_unconfirmed=effective_accept,
                 )
                 ready = review_stop.ready_for_http(result) and self.server.commit_stop(result["stopId"])
                 if ready and wait_for_exit:
@@ -2483,7 +2493,15 @@ class Handler(BaseHTTPRequestHandler):
             result = self.server.browser_saves.update(rid, self.headers["Origin"].lower(), body)
         except review_save.SaveConflict:
             raise Reject(409, "save-protection-conflict", self._t("serve.err.saveProtectionConflict")) from None
-        self._json(200, {"app": APP, "reviewId": rid, "request": result})
+        self._json(
+            200,
+            {
+                "app": APP,
+                "reviewId": rid,
+                "request": result,
+                "active": review_stop.accepts_work(self.server.review_dir),
+            },
+        )
 
 
 # ---------- 端口与状态文件 ----------
@@ -3721,13 +3739,26 @@ def _report_listener(review_dir: Path) -> None:
         command = _ensure_wait_cli(review_dir, binding)
         # 只等批次或只等某一阶段的等待在跑：它接收一部分提交，分析轮次或另一阶段没人领
         limited = result["state"] in listener.RESTORABLE and bool(result["limited"])
+        unconfirmed = False
+        if result["state"] == "in-progress":
+            receiver = wakeup.receiver_status(review_dir, binding=binding)
+            if receiver.get("state") == "unconfirmed":
+                unconfirmed = True
+                command = _confirm_cli(review_dir, binding)
     except Exception as exc:  # 监听检查失败不能拖垮服务启动，但要说明无法确认
         print(T("serve.listener.checkFailed", reason=type(exc).__name__), file=sys.stderr)
         return
-    key = "serve.listener.limited" if limited else LISTENER_NOTICE.get(result["state"])
+    key = (
+        "serve.listener.limited"
+        if limited
+        else "serve.listener.receiptUnconfirmed"
+        if unconfirmed
+        else LISTENER_NOTICE.get(result["state"])
+    )
     if key:
         pids = result["limited"] if limited else result["pids"]
-        print(T(key, command=command, pids=", ".join(str(p) for p in pids)), file=sys.stderr)
+        text = T(key, command=command, pids=", ".join(str(p) for p in pids))
+        print(text.lstrip() if unconfirmed else text, file=sys.stderr)
         if result["batch"] == "pending":
             print(T("serve.listener.backlog"), file=sys.stderr)
     if result["limited"] and not limited:  # 监听进程之外，这些等待仍会抢先领取批次
@@ -3740,6 +3771,22 @@ def _ensure_wait_cli(review_dir: Path, binding: dict[str, Any]) -> str:
     """绑定会话照原样运行的 ensure-wait 命令。解释器写成 python3 / python：带空格的解释器路径要加引号，
     放在行首时 PowerShell 会把它当成表达式，不能直接运行。"""
     return f"{fsutil.python_cli()} {fsutil.join_cli(listener.ensure_command(review_dir, binding)[1:])}"
+
+
+def _confirm_cli(review_dir: Path, binding: dict[str, Any]) -> str:
+    """绑定会话照原样运行的 confirm 命令，参数格式与 _ensure_wait_cli 一致。"""
+    identity = wakeup.binding_identity(binding)
+    notes_py = str(Path(__file__).resolve().with_name("notes.py"))
+    args = [
+        notes_py,
+        "confirm",
+        str(Path(review_dir).resolve()),
+        "--harness",
+        identity["harness"],
+        "--session",
+        identity["sessionId"],
+    ]
+    return f"{fsutil.python_cli()} {fsutil.join_cli(args)}"
 
 
 # ---------- 审阅台账：list / forget ----------
@@ -3844,11 +3891,14 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
         row["agentDelivery"] = delivery
         event = "review" if latest.get("status") in ("review", "reviewing") else "handoff"
         receiver = delivery.get("receiver") if isinstance(delivery.get("receiver"), dict) else {}
-        if (
-            delivery.get("state") == "received"
+        if receiver.get("state") == "processing" and receiver.get("receipt") == "confirmed":
+            row["receiptConfirmed"] = True
+        elif (
+            not row["processing"]
+            and delivery.get("state") == "received"
             and delivery.get("seq") == latest.get("seq")
             and delivery.get("event") == event
-        ) or (receiver.get("receipt") == "confirmed" and receiver.get("seq") == latest.get("seq")):
+        ):
             row["receiptConfirmed"] = True
         # No receipt is unknown, never evidence that a claimed worker is offline.
     except (OSError, ValueError):
@@ -3863,24 +3913,37 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _print_takeover_gap(row: dict[str, Any]) -> None:
-    """接手未确认或接收不可用时给出可执行的恢复说明。命令只用短形式，不写路径或套接字。"""
+def _print_takeover_gap(row: dict[str, Any]) -> bool:
+    """接手未确认或接收不可用时给出可执行的恢复说明；已输出时返回 True，避免 list 重复提示。"""
     delivery = row.get("agentDelivery") or {}
     if not isinstance(delivery, dict):
-        return
+        return False
     inner = delivery.get("receiver") if isinstance(delivery.get("receiver"), dict) else {}
     state = inner.get("state")
     short = str(row.get("reviewId") or "")[:8]
+    review_dir = Path(row["dir"])
     if state == "unconfirmed":
         if inner.get("recovery") == "event-ack":
             print(T("serve.listener.eventAck"))
         else:
-            print(T("serve.listener.receiptUnconfirmed", command=f"notes.py confirm {short}"))
-    elif state == "unavailable" and inner.get("seq") is not None:
+            try:
+                binding = wakeup.load_binding(review_dir)
+            except (OSError, ValueError, KeyError):
+                binding = None
+            command = (
+                _confirm_cli(review_dir, binding)
+                if binding and binding.get("adapter") == "wait"
+                else f"notes.py confirm {short}"
+            )
+            print(T("serve.listener.receiptUnconfirmed", command=command))
+        return True
+    if state == "unavailable" and inner.get("seq") is not None:
         if inner.get("recovery") == "event-bind":
             print(T("serve.listener.eventBind"))
         else:
-            print(T("serve.listener.unavailable", command=f"notes.py ensure-wait {short}"))
+            print(T("serve.listener.unavailable", command=_unattended_command(review_dir)))
+        return True
+    return False
 
 
 def _unattended_command(review_dir: Path) -> str:
@@ -3964,8 +4027,8 @@ def list_reviews(under: Path | None, as_json: bool, locale: str | None = None) -
         print(T("serve.msg.reviewHead", rid=r["reviewId"][:8], name=r["name"] or T("serve.msg.unknownName")))
         print(T("serve.msg.reviewLine", port=r["port"] or T("serve.msg.noPort"), state=state, sub=sub, who=who))
         print(T("serve.msg.reviewDir", dir=r["dir"]))
-        _print_takeover_gap(r)
-        if r["unattended"]:
+        printed_gap = _print_takeover_gap(r)
+        if r["unattended"] and not printed_gap:
             delivery = r["agentDelivery"] or {}
             if delivery.get("state") == "error":
                 print(T("serve.listener.receiverError"))
@@ -4738,6 +4801,8 @@ def stop_review_command(review_dir: Path, *, query: bool, timeout: float, accept
         raise ValueError(T("serve.err.badStopTimeout")) from None
     counted = None
     if accept_unconfirmed:
+        if query:
+            raise ValueError(T("serve.err.stopAcceptUnavailable"))
         # Only what an earlier stop counted can be confirmed, never the flag on its own.
         # Saying it again after that stop already finished changes nothing.
         current = review_stop.status(review_dir)
@@ -4757,13 +4822,12 @@ def stop_review_command(review_dir: Path, *, query: bool, timeout: float, accept
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     save = result["components"]["save"]
-    if (
-        counted is not None
-        and save.get("error") == "save-protection-unconfirmed"
-        and save.get("unconfirmed") != counted
-    ):
-        # Nothing was accepted: the live count is no longer the one the reviewer confirmed.
-        print(T("serve.stopAcceptChanged", confirmed=counted, count=save.get("unconfirmed", 0)), file=sys.stderr)
+    if counted is not None and save.get("error") == "save-protection-unconfirmed":
+        if save.get("unconfirmed") != counted:
+            # Nothing was accepted: the live count is no longer the one the reviewer confirmed.
+            print(T("serve.stopAcceptChanged", confirmed=counted, count=save.get("unconfirmed", 0)), file=sys.stderr)
+        elif save.get("unseen") != counted:
+            print(T("serve.err.stopAcceptReconnected"), file=sys.stderr)
     return 0 if query or result["state"] == "stopped" else 1
 
 

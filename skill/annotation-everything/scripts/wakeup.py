@@ -682,9 +682,28 @@ def _receipt_stage(item):
 
 
 def _receipt_key(seq, stage):
+    if stage == "analysis":
+        return "analysis:" + str(int(seq))
     if stage not in ("draft", "review"):
         raise ValueError("invalid-receipt-stage")
     return "handoff:" + str(int(seq)) + ":" + stage
+
+
+def _claimed_analysis_rounds(review):
+    import analysis_store
+
+    claimed = []
+    for aid in analysis_store._analyses_ids(Path(review)):
+        for item in analysis_store.load(Path(review), aid)["rounds"]:
+            if item.get("status") == "claimed":
+                claimed.append({"analysis": aid, **item, "_event": "analysis"})
+    return claimed
+
+
+def _queued_analysis_rounds(review):
+    import analysis_store
+
+    return [{**item, "_event": "analysis"} for item in analysis_store.queue(Path(review))]
 
 
 def _receipts(review):
@@ -698,8 +717,8 @@ def _receipts(review):
 
 
 def session_receipt(review, binding, seq, stage):
-    """The bound session's takeover receipt for one batch stage, or None when this binding has not confirmed it."""
-    if not binding or seq is None or stage not in ("draft", "review"):
+    """The bound session's takeover receipt for one batch stage or analysis round, or None."""
+    if not binding or seq is None or stage not in ("draft", "review", "analysis"):
         return None
     try:
         item = _receipts(review)["items"].get(_receipt_key(seq, stage))
@@ -710,32 +729,44 @@ def session_receipt(review, binding, seq, stage):
     return None
 
 
-def _desktop_received(review, binding, event, seq):
-    try:
-        items = _deliveries(review)["items"].values()
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    return any(
-        item.get("bindingId") == binding.get("bindingId")
-        and item.get("event") == event
-        and item.get("seq") == seq
-        and item.get("state") == "received"
-        for item in items
-    )
-
-
-def _delivery_state(review, binding, event, seq):
-    """Delivery state for this binding and batch, or None when no receipt was stored."""
+def _delivery_item(review, binding, event, seq, *, deliveries=None):
+    """Active (uncancelled) delivery record for this binding, event and seq, or None."""
     if not binding or seq is None:
         return None
-    try:
-        items = _deliveries(review)["items"].values()
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    for item in items:
-        if item.get("bindingId") == binding.get("bindingId") and item.get("event") == event and item.get("seq") == seq:
-            return item.get("state")
+    if deliveries is None:
+        try:
+            deliveries = _deliveries(review)["items"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+    item = deliveries.get(_key(binding, event, seq))
+    if (
+        isinstance(item, dict)
+        and item.get("bindingId") == binding.get("bindingId")
+        and item.get("event") == event
+        and item.get("seq") == seq
+    ):
+        return None if item.get("cancelState") == "confirmed" else item
+    for candidate in deliveries.values():
+        if (
+            isinstance(candidate, dict)
+            and candidate.get("bindingId") == binding.get("bindingId")
+            and candidate.get("event") == event
+            and candidate.get("seq") == seq
+            and candidate.get("cancelState") != "confirmed"
+        ):
+            return candidate
     return None
+
+
+def _desktop_received(review, binding, event, seq, *, deliveries=None):
+    item = _delivery_item(review, binding, event, seq, deliveries=deliveries)
+    return isinstance(item, dict) and item.get("state") == "received"
+
+
+def _delivery_state(review, binding, event, seq, *, deliveries=None):
+    """Uncancelled delivery state for this binding and batch, or None when no active delivery exists."""
+    item = _delivery_item(review, binding, event, seq, deliveries=deliveries)
+    return item.get("state") if isinstance(item, dict) else None
 
 
 def _latest_queued(items):
@@ -745,19 +776,36 @@ def _latest_queued(items):
     return max(queued, key=lambda batch: int(batch.get("seq") or 0))
 
 
-def takeover_receipt(review, binding, item):
+def _item_stage(item):
+    if isinstance(item, dict) and (item.get("_event") == "analysis" or "analysis" in item):
+        return "analysis"
+    return _receipt_stage(item)
+
+
+def _item_event(item):
+    stage = _item_stage(item)
+    if stage == "analysis":
+        return "analysis"
+    return "review" if stage == "review" else "handoff"
+
+
+def takeover_receipt(review, binding, item, *, deliveries=None):
     """confirmed only after the bound session acknowledges the batch. A waiter claim is not a receipt."""
     if not binding or not isinstance(item, dict):
         return None
-    stage = _receipt_stage(item)
+    stage = _item_stage(item)
     if binding.get("adapter") == "codex-desktop":
-        event = "review" if stage == "review" else "handoff"
-        return "confirmed" if _desktop_received(review, binding, event, item.get("seq")) else "unconfirmed"
+        event = _item_event(item)
+        return (
+            "confirmed"
+            if _desktop_received(review, binding, event, item.get("seq"), deliveries=deliveries)
+            else "unconfirmed"
+        )
     return "confirmed" if session_receipt(review, binding, item.get("seq"), stage) else "unconfirmed"
 
 
 def confirm_receipt(review, harness, session, seq=None):
-    """Record that the bound wait session has the claimed batch. Does not claim, finish, or redeliver it.
+    """Record that the bound wait session has the claimed batch or analysis round.
 
     A second confirm of the same stage by the same binding is idempotent. A draft receipt does not
     confirm a later review claim. Another session, a stopped review, and a batch that is not claimed
@@ -774,18 +822,23 @@ def confirm_receipt(review, harness, session, seq=None):
             raise ValueError("wait-adapter-required")
         items = store.handoff_load(review)["items"]
         active = [item for item in items if item.get("status") in ("claimed", "reviewing")]
+        analysis_active = _claimed_analysis_rounds(review)
+        all_active = active + analysis_active
         if seq is not None:
-            item = next((candidate for candidate in items if int(candidate.get("seq", -1)) == int(seq)), None)
-            if item is None or item.get("status") not in ("claimed", "reviewing"):
+            matches = [candidate for candidate in all_active if int(candidate.get("seq", -1)) == int(seq)]
+            if not matches:
                 raise ValueError("nothing-to-confirm")
-        elif len(active) == 1:
-            item = active[0]
-        elif not active:
+            if len(matches) > 1:
+                raise ValueError("ambiguous-batches")
+            item = matches[0]
+        elif len(all_active) == 1:
+            item = all_active[0]
+        elif not all_active:
             raise ValueError("nothing-to-confirm")
         else:
             raise ValueError("ambiguous-batches")
         history = _receipts(review)
-        stage = _receipt_stage(item)
+        stage = _item_stage(item)
         key = _receipt_key(item["seq"], stage)
         existing = history["items"].get(key)
         already = isinstance(existing, dict) and existing.get("bindingId") == binding["bindingId"]
@@ -800,6 +853,9 @@ def confirm_receipt(review, harness, session, seq=None):
                 "sessionId": who["sessionId"],
             }
             _write(review / RECEIPT_FILE, history)
+        if stage == "analysis":
+            clean = {k: v for k, v in item.items() if k != "_event"}
+            return {"already": already, "event": "analysis", "item": {**clean, "stage": "analysis"}}
         return {
             "already": already,
             "item": {**item, "stage": stage, "userMessage": store.handoff_user_message(item)},
@@ -808,7 +864,10 @@ def confirm_receipt(review, harness, session, seq=None):
 
 def acknowledge(review, event, seq, message_id, thread):
     review = Path(review).resolve()
+    import review_stop
+
     with store.locked(review):
+        review_stop.assert_accepts_work(review)
         binding = load_binding(review)
         if not binding or thread != binding["threadId"]:
             raise ValueError("acknowledgement-thread-mismatch")
@@ -818,6 +877,7 @@ def acknowledge(review, event, seq, message_id, thread):
         if (
             not item
             or item.get("messageId") != message_id
+            or item.get("cancelState") == "confirmed"
             or item.get("state") not in ("sending", "accepted", "received", "unconfirmed")
         ):
             raise ValueError("acknowledgement-delivery-mismatch")
@@ -915,51 +975,88 @@ def receiver_status(review, active_binding=_ANY_BINDING, *, binding=_ANY_BINDING
         if active_binding is not _ANY_BINDING and (active_binding or {}).get("bindingId") != binding["bindingId"]:
             return {**result, "state": "restart-required"}
         items = store.pre_read(handoff, None, lambda: store.handoff_load(Path(review)))["items"]
-        active = [b for b in items if b.get("status") in ("claimed", "reviewing")]
+        deliveries = None
+        if binding["adapter"] == "codex-desktop":
+            try:
+                deliveries = _deliveries(review)["items"]
+            except (OSError, ValueError, KeyError, TypeError):
+                deliveries = {}
+        active = [b for b in items if b.get("status") in ("claimed", "reviewing")] + _claimed_analysis_rounds(review)
         if active:
             # A claim, a live process, or an accepted delivery is not the session taking the batch.
-            item = max(active, key=lambda batch: int(batch.get("seq") or 0))
-            receipt = takeover_receipt(review, binding, item)
-            reported = {
-                **result,
-                "state": "processing" if receipt == "confirmed" else "unconfirmed",
-                "receipt": receipt,
-                "seq": item.get("seq"),
-            }
-            if receipt != "confirmed":
+            # Never hide an unconfirmed claimed item behind another confirmed item.
+            evaluated = [(b, takeover_receipt(review, binding, b, deliveries=deliveries)) for b in active]
+            unconfirmed = [b for b, r in evaluated if r != "confirmed"]
+            if unconfirmed:
                 if binding["adapter"] == "codex-desktop":
-                    event = "review" if item.get("status") in ("review", "reviewing") else "handoff"
-                    delivery = _delivery_state(review, binding, event, item.get("seq"))
-                    if delivery == "failed":
-                        reported["state"] = "unavailable"
-                        reported["recovery"] = "event-bind"
-                    else:
-                        reported["recovery"] = "event-ack"
-                else:
-                    reported["recovery"] = "confirm"
-                    listening = store.pre_read(waiting, None, lambda: waiting_state(review, binding))
-                    if listening in LISTENER_DETAILS:
-                        reported["listener"] = listening
-            return reported
-        if binding["adapter"] == "codex-desktop":
-            queued = _latest_queued(items)
-            if queued:
-                event = "review" if queued.get("status") == "review" else "handoff"
-                delivery = _delivery_state(review, binding, event, queued.get("seq"))
-                if delivery == "failed":
-                    return {
-                        **result,
-                        "state": "unavailable",
-                        "receipt": "unconfirmed",
-                        "seq": queued.get("seq"),
-                        "recovery": "event-bind",
-                    }
-                if delivery in ("accepted", "unconfirmed"):
+                    with_state = [
+                        (b, _delivery_state(review, binding, _item_event(b), b.get("seq"), deliveries=deliveries))
+                        for b in unconfirmed
+                    ]
+                    failed = [b for b, st in with_state if st == "failed"]
+                    if failed:
+                        item = max(failed, key=lambda batch: int(batch.get("seq") or 0))
+                        return {
+                            **result,
+                            "state": "unavailable",
+                            "receipt": "unconfirmed",
+                            "seq": item.get("seq"),
+                            "recovery": "event-bind",
+                        }
+                    item = max(unconfirmed, key=lambda batch: int(batch.get("seq") or 0))
                     return {
                         **result,
                         "state": "unconfirmed",
                         "receipt": "unconfirmed",
-                        "seq": queued.get("seq"),
+                        "seq": item.get("seq"),
+                        "recovery": "event-ack",
+                    }
+                item = max(unconfirmed, key=lambda batch: int(batch.get("seq") or 0))
+                reported = {
+                    **result,
+                    "state": "unconfirmed",
+                    "receipt": "unconfirmed",
+                    "seq": item.get("seq"),
+                    "recovery": "confirm",
+                }
+                listening = store.pre_read(waiting, None, lambda: waiting_state(review, binding))
+                if listening in LISTENER_DETAILS:
+                    reported["listener"] = listening
+                return reported
+            item = max(active, key=lambda batch: int(batch.get("seq") or 0))
+            return {
+                **result,
+                "state": "processing",
+                "receipt": "confirmed",
+                "seq": item.get("seq"),
+            }
+        if binding["adapter"] == "codex-desktop":
+            queued_all = [b for b in items if b.get("status") in ("pending", "review")] + _queued_analysis_rounds(
+                review
+            )
+            if queued_all:
+                with_state = [
+                    (b, _delivery_state(review, binding, _item_event(b), b.get("seq"), deliveries=deliveries))
+                    for b in queued_all
+                ]
+                failed = [b for b, st in with_state if st == "failed"]
+                if failed:
+                    chosen = max(failed, key=lambda batch: int(batch.get("seq") or 0))
+                    return {
+                        **result,
+                        "state": "unavailable",
+                        "receipt": "unconfirmed",
+                        "seq": chosen.get("seq"),
+                        "recovery": "event-bind",
+                    }
+                pending_ack = [b for b, st in with_state if st in ("sending", "accepted", "unconfirmed")]
+                if pending_ack:
+                    chosen = max(pending_ack, key=lambda batch: int(batch.get("seq") or 0))
+                    return {
+                        **result,
+                        "state": "unconfirmed",
+                        "receipt": "unconfirmed",
+                        "seq": chosen.get("seq"),
                         "recovery": "event-ack",
                     }
             return {**result, "state": "event"}
@@ -968,6 +1065,10 @@ def receiver_status(review, active_binding=_ANY_BINDING, *, binding=_ANY_BINDING
             return {**result, "state": "waiting"}
         reported = {**result, "state": "unavailable", "recovery": "ensure-wait"}
         queued = _latest_queued(items)
+        if queued is None:
+            queued_rounds = _queued_analysis_rounds(review)
+            if queued_rounds:
+                queued = max(queued_rounds, key=lambda batch: int(batch.get("seq") or 0))
         if queued:
             reported["seq"] = queued.get("seq")
         if listening in LISTENER_DETAILS:

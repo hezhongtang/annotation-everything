@@ -1724,7 +1724,7 @@ async function mutate(op){
   if(res?.error){toast(res.error,6000);return res}
   if(FILE){mirror();refreshList();return res}
   refreshList();
-  pend.push(op);updateMode();reportQueuedChange();
+  pend.push(op);updateMode();if(typeof reportQueuedChange==="function")reportQueuedChange();
   if(mode==="server"&&(!stopServiceSupported||!stopSnapshot||stopSnapshot.state==="active"))flush();
   else if(op.kind==="handoff")toast(mode==="mismatch"?tMsg("viewer.hand.toast.queuedMismatch"):tMsg("viewer.hand.toast.queuedOffline"),4000);
   return res}
@@ -1803,7 +1803,7 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
         if(e.mismatch){mode="mismatch";problem=()=>toast(e.message,6000);return false}
         if(!e.status){if(mode==="server")problem=()=>toast(tMsg("viewer.offline.stashed"),3500);mode="offline";return false}
         if(saveRequest){problem=()=>toast(e.message,4000);return false}
-        if(e.code==="review-stopped")return false;  // 等显式重新启动后再补传
+        if(e.code==="review-stopped"){if(typeof reportQueuedChange==="function")reportQueuedChange();return false}  // 等显式重新启动后再补传
         if(e.status>=500){fails[op.opId]=(fails[op.opId]||0)+1;
           if(fails[op.opId]<MAX_FAILS){problem=()=>toast(e.message,4000);return false}
           if(op.kind==="handoff"&&op.inline){pend.remove(op.opId);problem=addHandRejected(op,e);continue}   // 直交的提交不进「未能保存」：状态行里直接重试
@@ -1856,19 +1856,19 @@ async function registerSavePage(){
   const data=await api("POST",SAVE_PATH,savePage,2000);
   if(data.reviewId!==RID)throw new Error("save-protection-identity");
   savePageRegistered=true;
+  if(data.active===true&&!data.request&&LS.get(saveAnsweredKey,null))LS.del(saveAnsweredKey);   // 审阅已回到活动状态
   return data.request;
 }
 // 回执之后页面又排进新改动：这次确认不再覆盖它。服务在线时通知服务；服务已退出时改动留在浏览器里，显式重新启动后补传。
 function reportQueuedChange(){
   if(mode!=="server"||!savePage||!LS.get(saveAnsweredKey,null))return;
-  api("POST",SAVE_PATH,{...savePage,changed:true},2000).catch(()=>{});
+  return api("POST",SAVE_PATH,{...savePage,changed:true},2000).catch(()=>{});
 }
 async function pollSavePage(){
   if(!savePage||savePagePolling||!savePageSupported)return;
   savePagePolling=true;
   try{
     const request=await registerSavePage();
-    if(stopSnapshot?.state==="active"&&LS.get(saveAnsweredKey,null))LS.del(saveAnsweredKey);   // 审阅已重新启动
     if(!request||typeof request.stopId!=="string"||!validSaveId(request.token))return;
     savePageReceipt=true;
     watchReviewStop(request.stopId);
@@ -1879,7 +1879,10 @@ async function pollSavePage(){
       const saved=flushed&&mode==="server"&&savePageQueueEmpty()&&rejected===LS.get(K.rejected,null)&&localFailures===saveFailures;
       const receipt=await api("POST",SAVE_PATH,{...savePage,...request,saved},2000);
       if(receipt.reviewId!==RID)throw new Error("save-protection-identity");
-      if(saved)LS.set(saveAnsweredKey,request.stopId);
+      if(saved){
+        LS.set(saveAnsweredKey,request.stopId);
+        if(!savePageQueueEmpty())await reportQueuedChange();
+      }
     };
     if(navigator.locks)await navigator.locks.request(`ae-flush-${RID}`,protect);
     else{await flushing;await protect()}
@@ -3877,7 +3880,8 @@ function renderReviewStop(){
   panel.dataset.state=state;
   const stateKey=STOP_STATES[state]||(notice==="saving"?"viewer.stop.saving":
     notice==="requesting"?"viewer.stop.requesting":notice==="legacy"?"viewer.stop.upgrade":
-    notice==="unconfirmed"?"viewer.stop.unconfirmed":"viewer.stop.notStarted");
+    notice==="unconfirmed"?"viewer.stop.unconfirmed":
+    acceptance?"viewer.stop.component.save":"viewer.stop.notStarted");
   $("stopState").textContent=panel.hidden?"":tMsg(stateKey);
   let info="",command="";
   if(state==="stopped"){info=tMsg("viewer.stop.restart");command=SERVE_CMD}

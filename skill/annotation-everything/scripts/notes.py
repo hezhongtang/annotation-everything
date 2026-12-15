@@ -259,6 +259,7 @@ STAGE_KEY = {"draft": "cli.batch.stageName.draft", "review": "cli.batch.stageNam
 # 人读命令遵循同一语言优先级；claim 的原始 JSON 与技能设置另有归属。
 LOCALIZED_CMDS = (
     "ensure-wait",
+    "confirm",
     "show",
     "wait",
     "batches",
@@ -1788,6 +1789,8 @@ def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -
             admitted=access.close if root is not None else None,
         )
     if a.cmd == "confirm":
+        if not a.json:
+            _refuse_newer_format(load_manifest(d))
         try:
             outcome = wakeup.confirm_receipt(d, a.harness, a.session, seq=a.seq)
         except ValueError as error:
@@ -1807,6 +1810,28 @@ def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -
             print(t("cli.hand.confirmRefused", reason=error), file=sys.stderr)
             return 2
         item = outcome["item"]
+        if outcome.get("event") == "analysis":
+            if a.json:
+                print(
+                    json.dumps(
+                        {
+                            "confirmed": True,
+                            "already": outcome["already"],
+                            "replayed": False,
+                            "event": "analysis",
+                            "analysis": item["analysis"],
+                            "seq": item["seq"],
+                            "status": item["status"],
+                            "stage": "analysis",
+                            "receipt": "confirmed",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            ctx = analysis_store.round_context(d, item["analysis"], item["seq"])
+            print(analysis_context_text(ctx, lang=lang), end="")
+            return 0
         if a.json:
             print(
                 json.dumps(
@@ -1824,6 +1849,12 @@ def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -
             )
             return 0
         brief_manifest, sources = _claimed_context(d, item, lang)
+        if (
+            "wordSubmission" not in item
+            and item["stage"] == "draft"
+            and not (d / SNAP_DIR / f"batch-{int(item['seq'])}" / "base").exists()
+        ):
+            snapshot(d, item, "base")
         emit_claimed_work(d, item, claim=True, lang=lang, manifest=brief_manifest, sources=sources)
         return 0
     if a.cmd == "analysis":

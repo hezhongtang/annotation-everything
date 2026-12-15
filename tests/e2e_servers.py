@@ -194,8 +194,13 @@ def start_server(
     end = time.monotonic() + ready_timeout
     while time.monotonic() < end:
         info = d / ".annotation-server.json"
-        if info.exists() and json.loads(info.read_text()).get("port") == port:
-            return p
+        if info.exists():
+            try:
+                data = json.loads(info.read_text())
+            except (OSError, ValueError):
+                data = {}
+            if data.get("port") == port and data.get("pid") in (None, p.pid):
+                return p
         time.sleep(0.1)
     _, stderr = reap(p, timeout=cleanup.terminate_timeout)
     cleanup.discard(p)  # 启动失败也先完成回收，中断时仍由退出清理接手

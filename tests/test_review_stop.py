@@ -29,7 +29,10 @@ import fsutil
 os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")  # 测试不碰用户真实的审阅台账
 
 import ledger
+import review_save
+import review_stop
 import serve
+import shutil
 import wakeup
 
 sys.path.insert(0, str(ROOT))
@@ -2680,6 +2683,196 @@ sys.exit(serve.serve(Path(sys.argv[2]), None, False, False,
         self.assertEqual((code, stop_after.get("state")), (200, "stopped"), stop_after)
         if type(restarted_pid) is int and restarted_pid > 0:
             self.assertTrue(self.wait_until(lambda: not ledger.pid_alive(restarted_pid), timeout=5))
+
+    def test_unregistered_same_storage_tab_changed_invalidates_open_receipt(self):
+        rid = "5a" * 8
+        directory = self.review("same-storage-changed", rid)
+        saves = review_save.BrowserSaves(directory)
+        origin = "http://127.0.0.1:41001"
+        tab1 = {"pageId": "1a" * 16, "clientId": "aa" * 16}
+        tab2 = {"pageId": "2b" * 16, "clientId": "aa" * 16}
+        other = {"pageId": "3c" * 16, "clientId": "bb" * 16}
+        saves.update(rid, origin, tab1)
+        saves.update(rid, origin, other)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(saves.protect, rid, "stop-1", 2.0)
+            self.assertTrue(self.wait_until(lambda: saves.update(rid, origin, tab1) is not None))
+            req = saves.update(rid, origin, tab1)
+            saves.update(rid, origin, {**tab1, **req, "saved": True})
+            # Unregistered tab2 in the same browser storage queues an edit while other has not answered yet.
+            reasked = saves.update(rid, origin, {**tab2, "changed": True})
+            self.assertIsNotNone(reasked, "changed from an unregistered same-storage tab must revoke its receipt")
+            req_other = saves.update(rid, origin, other)
+            saves.update(rid, origin, {**other, **req_other, "saved": True})
+            # Without a fresh receipt from tab1/tab2's storage, protect must remain unconfirmed.
+            outcome = future.result()
+        self.assertEqual(outcome.get("error"), "save-protection-unconfirmed")
+        self.assertEqual((outcome.get("unconfirmed"), outcome.get("unseen")), (1, 0))
+
+    def test_early_responder_survives_multi_browser_stop_longer_than_five_seconds(self):
+        rid = "5b" * 8
+        directory = self.review("early-responder", rid)
+        saves = review_save.BrowserSaves(directory)
+        origin = "http://127.0.0.1:41002"
+        page_a = {"pageId": "1a" * 16, "clientId": "aa" * 16}
+        page_b = {"pageId": "2b" * 16, "clientId": "bb" * 16}
+        fake_now = [100.0]
+        with patch.object(review_save.time, "monotonic", side_effect=lambda: fake_now[0]):
+            saves.update(rid, origin, page_a)
+            saves.update(rid, origin, page_b)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(saves.protect, rid, "stop-long", 5.0)
+                self.assertTrue(self.wait_until(lambda: saves.update(rid, origin, page_a) is not None))
+                req_a = saves.update(rid, origin, page_a)
+                fake_now[0] = 100.2
+                saves.update(rid, origin, {**page_a, **req_a, "saved": True})
+                fake_now[0] = 106.5
+                req_b = saves.update(rid, origin, page_b)
+                saves.update(rid, origin, {**page_b, **req_b, "saved": True})
+                self.assertIsNone(future.result())
+        # Even before stop completion, page_a must still be registered on disk so an abort cannot lose it.
+        pages = review_save.registered_pages(directory, rid)
+        self.assertIn(page_a["pageId"], pages)
+        self.assertIn(page_b["pageId"], pages)
+
+    def test_retry_clears_stale_save_failures_and_preserves_acceptance_idempotency(self):
+        rid = "5c" * 8
+        directory = self.review("retry-clean", rid)
+        stale = {"pageId": "1a" * 16, "clientId": "aa" * 16}
+        review_save.BrowserSaves(directory).update(rid, "http://127.0.0.1:41003", stale)
+
+        # Path A: unseen failure -> browser reconnects & fails -> retry must not leak stale not-reconnected cause.
+        review_stop.begin(directory)
+        review_stop.mark(
+            directory,
+            "save",
+            "incomplete",
+            **review_save.unconfirmed("save-protection-unconfirmed", 1, 1),
+        )
+        self.assertEqual(
+            review_stop.public_status(directory)["components"]["save"].get("causes"),
+            ["save-protection-not-reconnected"],
+        )
+        review_stop.begin(directory)
+        review_stop.mark(
+            directory,
+            "save",
+            "incomplete",
+            **review_save.unconfirmed("save-protection-unconfirmed", 1, 0),
+        )
+        public = review_stop.public_status(directory)
+        self.assertNotIn("causes", public["components"]["save"])
+        self.assertEqual((public["components"]["save"]["unconfirmed"], public["components"]["save"]["unseen"]), (1, 0))
+
+        # Path B: acceptance recorded, another component fails, retry stays idempotent and real receipt clears accepted.
+        review_stop.start(directory)
+        review_stop.begin(directory)
+        review_stop.mark(directory, "waiters", "incomplete", "waiter-still-running")
+        review_stop._protect_save(directory, time.monotonic() + 2, None, False, accept_unconfirmed=1)
+        after_accept = review_stop.load(directory)
+        self.assertEqual(after_accept["components"]["save"]["accepted"], 1)
+        self.assertEqual(len(after_accept["saveAcceptances"]), 1)
+        # Retry without re-passing accept_unconfirmed: save stays settled without duplicating saveAcceptances.
+        review_stop.begin(directory)
+        review_stop._protect_save(directory, time.monotonic() + 2, None, False, accept_unconfirmed=None)
+        retried = review_stop.load(directory)
+        self.assertEqual(retried["components"]["save"]["state"], "stopped")
+        self.assertEqual(retried["components"]["save"]["accepted"], 1)
+        self.assertEqual(len(retried["saveAcceptances"]), 1)
+        # A real confirmation in the same stopId clears accepted fields on components.save.
+        review_stop.mark(directory, "save", "stopped", protectedAt=review_stop._now())
+        confirmed = review_stop.load(directory)
+        self.assertNotIn("accepted", confirmed["components"]["save"])
+        self.assertNotIn("acceptedAt", confirmed["components"]["save"])
+        # public_snapshot projects only whitelisted keys from saveAcceptances.
+        snap = review_stop.public_snapshot(
+            {
+                **confirmed,
+                "saveAcceptances": [{"stopId": "s1", "at": "2026-01-01T00:00:00Z", "accepted": 1, "secret": "x"}],
+            }
+        )
+        self.assertEqual(snap["saveAcceptances"], [{"stopId": "s1", "at": "2026-01-01T00:00:00Z", "accepted": 1}])
+
+    def test_http_stop_does_not_accept_unconfirmed_saves_on_first_uncounted_stop(self):
+        rid = "5d" * 8
+        target = self.review("http-no-first-accept", rid)
+        info, _ = self.start_server(target)
+        stale = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        self.assertEqual(self.request(info, "POST", "/api/server/save-protection", stale, rid)[0], 200)
+        self.processes[0].kill()
+        self.processes[0].wait(timeout=5)
+        restarted, _ = self.start_server(target)
+
+        # Even if acceptUnconfirmed matches the actual count, an active review has never counted it yet.
+        code, _, reply = self.request(
+            restarted, "POST", "/api/server/stop", {"timeout": 0.4, "acceptUnconfirmed": 1}, rid, timeout=8
+        )
+        save = reply["stop"]["components"]["save"]
+        self.assertEqual(
+            (code, reply["state"], save.get("error"), save.get("accepted"), reply["stop"]["saveAcceptances"]),
+            (200, "incomplete", "save-protection-unconfirmed", None, []),
+            reply,
+        )
+        self.assertEqual(serve.probe(restarted["port"]).get("reviewId"), rid)
+
+    def test_frontend_save_answered_key_survives_external_stop_and_reports_inflight_edits(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("需要 node 才能执行 viewer_template.html 保存回执逻辑")
+        source = (SCRIPTS / "viewer_template.html").read_text(encoding="utf-8")
+        start = source.index("// 总览和命令行通过目标服务请求保存回执。")
+        end = source.index("// 轮询带回的「最新一批（完整内容）+ 投递状态」签名")
+        snippet = source[start:end]
+        program = "\n".join(
+            [
+                "(async()=>{",
+                "const RID='1234567890abcdef',PRIVATE=false,K={pending:'p',legacyPending:'lp',failed:'f',rejected:'r'};",
+                "const store=new Map();",
+                "const localStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};",
+                "const LS={get:(k,d)=>store.has(k)?JSON.parse(store.get(k)):d,set:(k,v)=>{store.set(k,JSON.stringify(v));return true},del:k=>store.delete(k)};",
+                "let mode='server',stopSnapshot={state:'active'},queueSnap=null,saveFailures=0,flushing=null;",
+                "const calls=[],migrateLegacyQueue=()=>{},watchReviewStop=()=>{},doFlush=async()=>true;",
+                "const navigator={};",
+                "let phase=0;",
+                "async function api(method,path,body){",
+                "  calls.push(body);",
+                "  if(body.changed)return {reviewId:RID,request:null,active:false};",
+                "  if('saved' in body){",
+                "    // Simulate an edit queued while POST {saved:true} is in flight.",
+                "    store.set(K.pending,JSON.stringify([{opId:'in-flight'}]));",
+                "    return {reviewId:RID,request:null,active:false};",
+                "  }",
+                "  phase++;",
+                "  if(phase===1)return {reviewId:RID,request:{stopId:'stop-1',token:'a'.repeat(32)},active:false};",
+                "  if(phase===2)return {reviewId:RID,request:null,active:false};",
+                "  return {reviewId:RID,request:null,active:true};",
+                "}",
+                snippet,
+                "savePage={pageId:'1'.repeat(32),clientId:'2'.repeat(32)};savePageCanReadStorage=true;",
+                "await pollSavePage();",
+                "const afterInFlight=calls.some(c=>c.changed===true);",
+                "// Second poll while stopSnapshot is still stale 'active' but server says active:false must keep saveAnsweredKey.",
+                "await pollSavePage();",
+                "const keptDuringStop=LS.get(saveAnsweredKey,null);",
+                "// Third poll after restart (server says active:true) clears saveAnsweredKey.",
+                "await pollSavePage();",
+                "const clearedAfterRestart=LS.get(saveAnsweredKey,null);",
+                "console.log(JSON.stringify({afterInFlight,keptDuringStop,clearedAfterRestart}));",
+                "})().catch(e=>{console.error(e);process.exitCode=1});",
+            ]
+        )
+        with tempfile.TemporaryDirectory(prefix="ae-save-js-") as tmp:
+            script = Path(tmp) / "run.js"
+            script.write_text(program, encoding="utf-8")
+            proc = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        result = json.loads(proc.stdout)
+        self.assertEqual(
+            result,
+            {"afterInFlight": True, "keptDuringStop": "stop-1", "clearedAfterRestart": None},
+            result,
+        )
 
 
 if __name__ == "__main__":

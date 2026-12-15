@@ -191,7 +191,15 @@ def public_snapshot(value):
         "components": components,
         "incompleteReasons": reasons,
         # Counts and times only: which browser storages were accepted never becomes public.
-        "saveAcceptances": [dict(item) for item in history if isinstance(item, dict)]
+        "saveAcceptances": [
+            {"stopId": item["stopId"], "at": item["at"], "accepted": item["accepted"]}
+            for item in history
+            if isinstance(item, dict)
+            and isinstance(item.get("stopId"), str)
+            and isinstance(item.get("at"), str)
+            and type(item.get("accepted")) is int
+            and item["accepted"] > 0
+        ]
         if isinstance(history, list)
         else [],
     }
@@ -241,7 +249,8 @@ def begin(review, *, http=None):
             component = value["components"][name]
             if component["state"] == "incomplete":
                 component["state"] = "pending"
-                component.pop("error", None)
+                for key in ("error", "failures", "detail", "unconfirmed", "unseen"):
+                    component.pop(key, None)
         running = http if http is not None else value["components"]["http"]
         if running.get("state") != "stopped":
             value["components"]["http"] = {**running, "state": "stopping"}
@@ -264,18 +273,26 @@ def mark(review, name, state, error=None, *, stop_id=None, **details):
             component["error"] = error
         else:
             component.pop("error", None)
+        if name == "save" and state in ("stopping", "incomplete"):
+            for key in ("failures", "detail", "unconfirmed", "unseen"):
+                if key not in details:
+                    component.pop(key, None)
         if state == "stopped":
             component.pop("failures", None)
             component.pop("detail", None)
             component.pop("unconfirmed", None)
             component.pop("unseen", None)
             component["stoppedAt"] = component.get("stoppedAt") or _now()
+            if name == "save" and "accepted" not in details:
+                component.pop("accepted", None)
+                component.pop("acceptedAt", None)
+                component.pop("acceptedBy", None)
             accepted = component.get("accepted")
             if name == "save" and type(accepted) is int and accepted > 0:
                 # The components are rebuilt by the next start; what the reviewer accepted is not.
                 history = value.setdefault("saveAcceptances", [])
                 entry = {"stopId": value["stopId"], "at": component["acceptedAt"], "accepted": accepted}
-                if entry not in history:
+                if not any(isinstance(item, dict) and item.get("stopId") == value["stopId"] for item in history):
                     history.append(entry)
                 value["saveAcceptances"] = history[-ACCEPTANCE_HISTORY:]
         value["components"][name] = component
@@ -395,15 +412,27 @@ def _protect_save(review, deadline, server, browser_protocol_required, accept_un
             if server is None
             else server.browser_saves.has_registered_pages(rid)
         )
+        prior_save = state["components"]["save"]
+        prior_accepted = (
+            prior_save.get("accepted")
+            if prior_save.get("state") == "stopped"
+            and type(prior_save.get("accepted")) is int
+            and prior_save.get("accepted") > 0
+            else 0
+        )
         # A browser can queue more changes while an incomplete stop leaves HTTP running.
-        if state["components"]["save"]["state"] == "stopped" and not registered:
+        if prior_save["state"] == "stopped" and not registered:
             return
         mark(review, "save", "stopping")
         accepted = 0
+        accepted_at = None
         if server is None:
             if registered:
                 storages = len(set(review_save.registered_pages(review, rid).values()))
-                if accept_unconfirmed != storages:
+                if prior_accepted == storages and review_save.is_settled_for(review, rid, state["stopId"]):
+                    accepted = prior_accepted
+                    accepted_at = prior_save.get("acceptedAt") or _now()
+                elif accept_unconfirmed != storages:
                     mark(
                         review,
                         "save",
@@ -411,13 +440,22 @@ def _protect_save(review, deadline, server, browser_protocol_required, accept_un
                         **review_save.unconfirmed("save-protection-unconfirmed", storages, storages),
                     )
                     return
-                accepted = review_save.accept_registered(review, rid, state["stopId"])
+                else:
+                    accepted = review_save.accept_registered(review, rid, state["stopId"])
         else:
-            failure = server.browser_saves.protect(rid, state["stopId"], remaining(deadline), accept=accept_unconfirmed)
+            failure = server.browser_saves.protect(
+                rid,
+                state["stopId"],
+                remaining(deadline),
+                accept=accept_unconfirmed,
+                already_accepted=bool(prior_accepted),
+            )
             if failure is not None and "accepted" not in failure:
                 mark(review, "save", "incomplete", **failure)
                 return
             accepted = failure["accepted"] if failure is not None else 0
+            if failure is not None and failure.get("reused"):
+                accepted_at = prior_save.get("acceptedAt") or _now()
             if not server.wait_for_writes(remaining(deadline)):
                 mark(review, "save", "incomplete", "save-protection-timeout")
                 return
@@ -427,7 +465,11 @@ def _protect_save(review, deadline, server, browser_protocol_required, accept_un
                 "save",
                 "stopped",
                 protectedAt=_now(),
-                **({"accepted": accepted, "acceptedAt": _now(), "acceptedBy": "reviewer"} if accepted else {}),
+                **(
+                    {"accepted": accepted, "acceptedAt": accepted_at or _now(), "acceptedBy": "reviewer"}
+                    if accepted
+                    else {}
+                ),
             )
     except BlockingIOError:
         mark(review, "save", "incomplete", "save-protection-timeout")

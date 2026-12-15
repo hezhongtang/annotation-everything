@@ -97,6 +97,12 @@ def accept_registered(directory: Path, review_id: str, stop_id: str) -> int:
     return len(set(pages.values()))
 
 
+def is_settled_for(directory: Path, review_id: str, stop_id: str) -> bool:
+    """Whether every currently registered page was already settled by stop_id."""
+    pages, confirmed, confirmed_stop = _read(directory, review_id)
+    return bool(pages) and confirmed_stop == stop_id and pages == confirmed
+
+
 def release_confirmed(directory: Path, review_id: str, stop_id: str) -> None:
     """A finished stop no longer waits for the browser storages it settled before the service exited.
 
@@ -126,6 +132,8 @@ class BrowserSaves:
         self._pages = None
         self._confirmed = {}
         self._confirmed_stop = None
+        self._accepted_stop = None
+        self._accepted_groups: set[tuple[str, str]] = set()
         self._request = None
         self._answers: dict[tuple[str, str], bool] = {}
         self._last_seen: dict[str, float] = {}
@@ -150,6 +158,10 @@ class BrowserSaves:
     def _unconfirmed(self, page_id):
         """The confirmations left once a page closes or registers again."""
         return {key: group for key, group in self._confirmed.items() if key != page_id}
+
+    def _unconfirmed_group(self, group):
+        """The confirmations left once a browser storage reports queued changes."""
+        return {key: value for key, value in self._confirmed.items() if value != group}
 
     def update(self, review_id, origin, body):
         page_id, group = body["pageId"], (origin, body["clientId"])
@@ -180,17 +192,23 @@ class BrowserSaves:
                     )
                     self._last_seen.pop(page_id, None)
                 return None
+            changed = bool(body.get("changed"))
             if known is None:
                 if len(pages) >= MAX_PAGES:
                     raise ValueError("too-many-save-pages")
                 # A registration made after a confirmation is not covered by it.
-                self._store(review_id, {**pages, page_id: group}, self._unconfirmed(page_id))
-            elif body.get("changed"):
+                confirmed = self._unconfirmed_group(group) if changed else self._unconfirmed(page_id)
+                self._store(review_id, {**pages, page_id: group}, confirmed)
+                self._accepted_groups.discard(group)
+            elif changed:
                 # Changes queued after this storage's receipt: an open request asks the
-                # storage again, and a finished confirmation no longer covers the page.
+                # storage again, and a finished confirmation no longer covers this storage.
+                confirmed = self._unconfirmed_group(group)
+                if confirmed != self._confirmed:
+                    self._store(review_id, pages, confirmed)
+                self._accepted_groups.discard(group)
+            if changed:
                 self._answers.pop(group, None)
-                if page_id in self._confirmed:
-                    self._store(review_id, pages, self._unconfirmed(page_id))
             self._last_seen[page_id] = time.monotonic()
             return self._request if group not in self._answers else None
 
@@ -201,7 +219,7 @@ class BrowserSaves:
             group = self._pages.get(page_id)
             return group is not None and group[0] == origin and group not in self._answers
 
-    def protect(self, review_id, stop_id, timeout, accept=None):
+    def protect(self, review_id, stop_id, timeout, accept=None, already_accepted=False):
         """An unreachable registered browser storage keeps the save component incomplete.
 
         Returns None once every registered browser storage confirmed. Otherwise it returns the
@@ -215,6 +233,7 @@ class BrowserSaves:
         """
         with self._condition:
             self._load(review_id)
+            started = time.monotonic()
             self._request = {"stopId": stop_id, "token": uuid.uuid4().hex}
             self._answers.clear()
 
@@ -227,26 +246,43 @@ class BrowserSaves:
                 missing = set(self._pages.values()) - set(self._answers)
                 reconnected = {self._pages[key] for key in self._last_seen}
                 never = missing - reconnected
+                reused_accept = (
+                    already_accepted
+                    and bool(missing)
+                    and never == missing
+                    and self._accepted_stop == stop_id
+                    and missing == self._accepted_groups
+                )
                 # A page that registered in this run still owes a receipt. Accepting is only for
                 # storages that never came back, and only for exactly the number the reviewer saw.
-                if missing and (never != missing or accept != len(missing)):
+                if missing and (never != missing or (accept != len(missing) and not reused_accept)):
                     return unconfirmed("save-protection-unconfirmed", len(missing), len(never))
                 # A current page confirms the shared storage for its browser and origin. Older
-                # registrations in that storage can now be retired. Pages of a storage nobody
-                # answered for stay registered until the stop finishes.
-                recent = time.monotonic() - 5
+                # registrations in that storage can now be retired. Keep pages seen within 5s of
+                # when this stop began (or during it) so early responders are not dropped before
+                # the stop finishes. Pages of a storage nobody answered for stay registered until
+                # the stop finishes.
+                recent = started - 5
                 current = {
                     key: group
                     for key, group in self._pages.items()
-                    if self._last_seen.get(key, 0) >= recent or group in missing
+                    if (key in self._last_seen and self._last_seen[key] >= recent) or group in missing
                 }
                 self._last_seen = {key: self._last_seen[key] for key in current if key in self._last_seen}
                 # What this stop settled, by a receipt or by the reviewer's acceptance. Its pages stay
                 # registered until the stop finishes, because more changes can still arrive while HTTP
                 # runs.
                 self._confirmed_stop = stop_id
+                if missing:
+                    self._accepted_stop = stop_id
+                    self._accepted_groups = set(missing)
+                else:
+                    self._accepted_stop = None
+                    self._accepted_groups.clear()
                 self._store(review_id, current, dict(current))
-                return {"accepted": len(missing)} if missing else None
+                if missing:
+                    return {"accepted": len(missing), **({"reused": True} if reused_accept else {})}
+                return None
             finally:
                 self._request = None
                 self._answers.clear()

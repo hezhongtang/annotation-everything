@@ -199,6 +199,7 @@ class LedgerPruneTests(unittest.TestCase):
             ".annotation-archived",
             ".agent-binding.json",
             ".agent-deliveries.json",
+            ".session-receipts.json",
             ".annotation-wait.123.json",
             ".annotation-stop.json",
         )

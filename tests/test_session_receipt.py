@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -17,6 +16,7 @@ SCRIPTS = ROOT / "skill/annotation-everything/scripts"
 sys.path.insert(0, str(SCRIPTS))
 os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")
 
+import analysis_store  # noqa: E402
 import listener  # noqa: E402
 import notes_store as store  # noqa: E402
 import review_overview  # noqa: E402
@@ -351,7 +351,7 @@ class SessionReceiptTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(self.batch()["status"], "claimed")
         if proc.poll() is None:
-            os.kill(proc.pid, signal.SIGKILL)
+            proc.kill()
         proc.wait(timeout=5)
         self.assertEqual(wakeup.receiver_status(self.review)["state"], "unconfirmed")
         confirmed = self.notes("confirm")
@@ -442,6 +442,117 @@ class SessionReceiptTests(unittest.TestCase):
         self.assertEqual(taken.returncode, 0, taken.stdout + taken.stderr)
         self.assertEqual(wakeup.receiver_status(self.review)["state"], "processing")
         self.assertEqual(self.notes("confirm").returncode, 2)
+
+    def test_confirm_honors_locale_and_rejects_invalid_locale(self):
+        empty_en = self.notes("confirm", "--locale", "en")
+        self.assertEqual(empty_en.returncode, 3, empty_en.stdout + empty_en.stderr)
+        self.assertIn("No in-progress batch", empty_en.stderr)
+        bad_locale = self.notes("confirm", "--locale", "fr")
+        self.assertEqual(bad_locale.returncode, 2, bad_locale.stdout + bad_locale.stderr)
+        self.claim_once("Synthetic localized batch")
+        confirmed = self.notes("confirm", "--locale", "en")
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout + confirmed.stderr)
+        self.assertIn("Handed to the agent: batch 1", confirmed.stdout)
+
+    def test_desktop_cancelled_turn_and_stopped_ack_are_not_processing(self):
+        binding = self.write_desktop_binding()
+        store.handoff_submit(self.review, "Synthetic cancelled")
+        self.record_delivery(binding, "received", messageId="msg-cancel", cancelState="confirmed")
+        store.handoff_claim(self.review, by="Synthetic")
+        receiver = wakeup.receiver_status(self.review)
+        self.assertEqual((receiver["state"], receiver["receipt"]), ("unconfirmed", "unconfirmed"))
+        self.assertIsNone(serve.review_row("3" * 16, {"dir": str(self.review), "port": None})["receiptConfirmed"])
+        with self.assertRaisesRegex(ValueError, "acknowledgement-delivery-mismatch"):
+            wakeup.acknowledge(self.review, "handoff", 1, "msg-cancel", binding["threadId"])
+        self.record_delivery(binding, "accepted", messageId="msg-live")
+        review_stop.begin(self.review)
+        with self.assertRaisesRegex(ValueError, "review-stopped"):
+            wakeup.acknowledge(self.review, "handoff", 1, "msg-live", binding["threadId"])
+
+    def test_multi_batch_failures_and_unconfirmed_claims_are_not_masked(self):
+        self.claim_once("Synthetic first")
+        doc = store.handoff_load(self.review)
+        doc["items"].append({**doc["items"][0], "seq": 2, "status": "claimed", "message": "Synthetic second"})
+        doc["seq"] = 2
+        (self.review / store.HANDOFF_FILE).write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(self.notes("confirm", "--seq", "2").returncode, 0)
+        # Batch 1 is still unconfirmed: confirming batch 2 must not report healthy processing.
+        gap = wakeup.receiver_status(self.review)
+        self.assertEqual((gap["state"], gap["seq"]), ("unconfirmed", 1))
+        self.assertEqual(self.notes("confirm", "--seq", "1").returncode, 0)
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "processing")
+
+        # Desktop queued: a failed review delivery for seq 1 must not be masked by pending seq 2.
+        binding = self.write_desktop_binding()
+        (self.review / store.HANDOFF_FILE).unlink()
+        store.handoff_submit(self.review, "Synthetic draft", target="review")
+        store.handoff_claim(self.review, by="Synthetic")
+        store.handoff_done(self.review, seq=1, by="Synthetic", mode="draft")
+        store.handoff_submit(self.review, "Synthetic queued two")
+        store.handoff_request_review(self.review, 1, "check again")
+        wakeup._record(
+            self.review,
+            wakeup._key(binding, "handoff", 2),
+            {"bindingId": binding["bindingId"], "seq": 2, "event": "handoff", "state": "received", "messageId": "m2"},
+        )
+        wakeup._record(
+            self.review,
+            wakeup._key(binding, "review", 1),
+            {
+                "bindingId": binding["bindingId"],
+                "seq": 1,
+                "event": "review",
+                "state": "failed",
+                "errorCode": "ConnectionRefusedError",
+            },
+        )
+        failed = wakeup.receiver_status(self.review)
+        self.assertEqual((failed["state"], failed["recovery"], failed["seq"]), ("unavailable", "event-bind", 1))
+
+    def test_review_row_keeps_receipt_confirmed_while_next_batch_is_queued(self):
+        self.claim_once("Synthetic active one")
+        self.assertEqual(self.notes("confirm").returncode, 0)
+        store.handoff_submit(self.review, "Synthetic queued two")
+        row = serve.review_row("3" * 16, {"dir": str(self.review), "port": None})
+        self.assertTrue(row["receiptConfirmed"])
+
+    def test_wait_binding_can_confirm_claimed_analysis_round(self):
+        _doc, note = store.add(self.review, {"page": 1, "text": "Synthetic analysis question"})
+        _state, round_no = analysis_store.start(self.review, note["id"])
+        waited = self.notes("wait", "--events", "analysis", "--timeout", "2", "--interval", "0.1")
+        self.assertEqual(waited.returncode, 0, waited.stdout + waited.stderr)
+        gap = wakeup.receiver_status(self.review)
+        self.assertEqual((gap["state"], gap["recovery"], gap["seq"]), ("unconfirmed", "confirm", round_no))
+        confirmed = self.notes("confirm", "--json")
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout + confirmed.stderr)
+        payload = json.loads(confirmed.stdout)
+        self.assertEqual((payload["confirmed"], payload["event"], payload["seq"]), (True, "analysis", round_no))
+        ok = wakeup.receiver_status(self.review)
+        self.assertEqual((ok["state"], ok["receipt"], ok["seq"]), ("processing", "confirmed", round_no))
+
+    def test_confirm_backfills_missing_base_snapshot_and_refuses_newer_format(self):
+        report = self.review / "report.html"
+        report.write_text("<p>Synthetic v1</p>", encoding="utf-8")
+        (self.review / "review.json").write_text(
+            json.dumps({"reviewId": "3" * 16, "sources": {"report": str(report)}}), encoding="utf-8"
+        )
+        store.handoff_submit(self.review, "Synthetic two-stage", target="review")
+        store.handoff_claim(self.review, by="Synthetic")
+        self.assertFalse((self.review / ".snapshots/batch-1/base/report").exists())
+        confirmed = self.notes("confirm")
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout + confirmed.stderr)
+        self.assertTrue((self.review / ".snapshots/batch-1/base/report").exists())
+
+        # Newer format version must fail before writing a new receipt.
+        self.assertEqual(self.notes("done", "--seq", "1", "--summary", "done").returncode, 0)
+        store.handoff_request_review(self.review, 1, "check")
+        store.handoff_claim(self.review, by="Synthetic")
+        (self.review / "review.json").write_text(
+            json.dumps({"reviewId": "3" * 16, "format": {"report": "docx", "version": 999}}), encoding="utf-8"
+        )
+        refused = self.notes("confirm")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIsNone(wakeup.session_receipt(self.review, self.binding, 1, "review"))
 
     def write_desktop_binding(self):
         binding = {

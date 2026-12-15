@@ -2146,7 +2146,10 @@ def receiver_binding_checks(browser, tmp: Path):
         if not visible:
             return
         text = page.inner_text("#receiver")
-        ok("Claude Code" in text and "browser-" in text and "未等待" in text, "harness、会话短标识与未等待状态同时可见")
+        ok(
+            "Claude Code" in text and "browser-" in text and "接收不可用" in text,
+            "harness、会话短标识与接收不可用状态同时可见",
+        )
         page.click("#handBtn")
         ok("Claude Code" in page.inner_text("#handReceiver"), "提交前再次明确接收方")
         page.keyboard.press("Escape")
@@ -2196,8 +2199,20 @@ def receiver_binding_checks(browser, tmp: Path):
         ok(waiter.returncode == 0, "页面提交由绑定会话接收：" + (err if waiter.returncode else "batch 1"))
         page.clock.fast_forward(poll_interval_ms)
         ok(
+            wait_dom(page, "() => document.getElementById('receiver').textContent.includes('Takeover unconfirmed')", 8),
+            "仅等待进程领取而未确认接手时显示接手未确认",
+        )
+        confirmed = subprocess.run(
+            [sys.executable, str(SCRIPTS / "notes.py"), "confirm", str(d), *identity_flags],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        ok(confirmed.returncode == 0, "绑定会话确认接手 batch 1")
+        page.clock.fast_forward(poll_interval_ms)
+        ok(
             wait_dom(page, "() => document.getElementById('receiver').textContent.includes('Processing')", 8),
-            "领取后显示接收方与处理中状态",
+            "确认接手后显示接收方与处理中状态",
         )
         shown = subprocess.run(
             [sys.executable, str(SCRIPTS / "notes.py"), "show", str(d), "--json"],
@@ -2218,8 +2233,10 @@ def receiver_binding_checks(browser, tmp: Path):
         )
         page.clock.fast_forward(poll_interval_ms)
         ok(
-            wait_dom(page, "() => document.getElementById('receiver').textContent.includes('Not waiting')", 8),
-            "批次收尾后保留接收方，显示未等待",
+            wait_dom(
+                page, "() => document.getElementById('receiver').textContent.includes('Receiving unavailable')", 8
+            ),
+            "批次收尾后保留接收方，无监听时显示接收不可用",
         )
         page.select_option("#localePick", "zh-CN")
         waiter = start_waiter()
@@ -2230,12 +2247,12 @@ def receiver_binding_checks(browser, tmp: Path):
         waiter = None
         page.clock.fast_forward(poll_interval_ms)
         ok(
-            wait_dom(page, "() => document.getElementById('receiver').textContent.includes('未等待')", 8)
+            wait_dom(page, "() => document.getElementById('receiver').textContent.includes('接收不可用')", 8)
             and "Claude Code" in page.inner_text("#receiver"),
             "停止等待不解除绑定、不自动改接收方",
         )
         ok(
-            wait_dom(page, "() => document.getElementById('handReceiver').textContent.includes('未等待')", 4),
+            wait_dom(page, "() => document.getElementById('handReceiver').textContent.includes('接收不可用')", 4),
             "同一绑定停止等待后，已打开的提交窗口也更新接收状态",
         )
         page.keyboard.press("Escape")
@@ -2910,7 +2927,7 @@ def review_stop_after_restart_checks(browser, tmp: Path):
     try:
         page_e = storage_e.new_page()
         with page_e.expect_response(registration):
-            page_e.goto(base + "/#overview")
+            page_e.goto(base + "#overview")
         wait_mode(page_e, "server")
         rid = json.loads((review / "review.json").read_text())["reviewId"]
         page_e.locator('[data-review-id="%s"]' % rid).click()

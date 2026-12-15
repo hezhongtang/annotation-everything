@@ -672,6 +672,12 @@ class ListenerTests(unittest.TestCase):
             notice = self.server_notice()
         self.assertEqual(notice.split(), ["serve.listener.missing", "serve.listener.backlog"])
         store.handoff_claim(self.review, by="synthetic")
+        unconfirmed_notice = self.server_notice()
+        self.assertIn("notes.py", unconfirmed_notice)
+        self.assertIn("confirm", unconfirmed_notice)
+        with patch.object(serve, "T", side_effect=lambda key, **kw: key):
+            self.assertEqual(self.server_notice().split(), ["serve.listener.receiptUnconfirmed"])
+        wakeup.confirm_receipt(self.review, HARNESS, SESSION)
         self.assertIn(command, self.server_notice())
         with patch.object(serve, "T", side_effect=lambda key, **kw: key):
             self.assertEqual(self.server_notice().split(), ["serve.listener.inProgress"])

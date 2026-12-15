@@ -529,6 +529,7 @@ PRUNE_METADATA_FILES = (
     ".annotation-archived",
     ".agent-binding.json",
     ".agent-deliveries.json",
+    ".session-receipts.json",
     ".annotation-stop.json",
 )
 
