@@ -3482,6 +3482,12 @@
     "viewer.presenter.style.01": "Classic Vermilion",
     "viewer.presenter.style.04": "Coral Origami",
     "viewer.presenter.style.06": "Blue Wing",
-    "viewer.presenter.pageStat": "{page} / {total}"
+    "viewer.presenter.pageStat": "{page} / {total}",
+    "viewer.presenter.rect": "Rectangle",
+    "viewer.presenter.rectTitle": "Rectangle ({key}): drag a red box, kept per page",
+    "viewer.presenter.pen": "Pen",
+    "viewer.presenter.penTitle": "Pen ({key}): draw freehand, kept per page",
+    "viewer.presenter.clearPage": "Clear page",
+    "viewer.presenter.clearPageTitle": "Clear presentation marks on this page; annotations stay unchanged"
   }
 }

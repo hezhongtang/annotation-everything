@@ -3254,6 +3254,12 @@
     "viewer.presenter.style.01": "经典朱红",
     "viewer.presenter.style.04": "珊瑚折纸",
     "viewer.presenter.style.06": "蓝色飞翼",
-    "viewer.presenter.pageStat": "{page} / {total}"
+    "viewer.presenter.pageStat": "{page} / {total}",
+    "viewer.presenter.rect": "标注框",
+    "viewer.presenter.rectTitle": "标注框（{key}）：拖出红色矩形，按页保留",
+    "viewer.presenter.pen": "画笔",
+    "viewer.presenter.penTitle": "画笔（{key}）：自由画线，按页保留",
+    "viewer.presenter.clearPage": "清除本页",
+    "viewer.presenter.clearPageTitle": "清除本页的演示标记，不影响正式批注"
   }
 }
