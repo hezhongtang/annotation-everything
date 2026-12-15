@@ -219,6 +219,7 @@ SELECTION_RULES = (
             "tests/test_agent_delivery.py",
             "tests/test_receiver_binding.py",
             "tests/test_review_listener.py",
+            "tests/test_session_receipt.py",
         ),
         scenarios=("analysis-smoke", "analysis-ui", "receiver-binding", "full-check"),
         serve_check=True,

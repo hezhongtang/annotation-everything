@@ -3518,9 +3518,19 @@ const BATCH_STATUS={pending:"viewer.batch.status.pending",claimed:"viewer.batch.
 const BATCH_STAGE={draft:"viewer.batch.stage.draft",review:"viewer.batch.stage.review"};
 const batchStatus=s=>tMsg(BATCH_STATUS[s]||"")||s;   // 旧数据里的未知状态按原文显示
 const DELIVERY_LABEL={bound:"viewer.agent.bound",connecting:"viewer.agent.connecting",sending:"viewer.agent.sending",accepted:"viewer.agent.accepted",received:"viewer.agent.received",failed:"viewer.agent.failed",unconfirmed:"viewer.agent.unconfirmed",unknown:"viewer.agent.unknown",error:"viewer.agent.error"};
-const RECEIVER_LABEL={unconfigured:"viewer.receiver.unconfigured",waiting:"viewer.receiver.waiting",processing:"viewer.receiver.processing",idle:"viewer.receiver.idle",event:"viewer.receiver.event","restart-required":"viewer.receiver.restart",error:"viewer.receiver.error"};
+const RECEIVER_LABEL={unconfigured:"viewer.receiver.unconfigured",waiting:"viewer.receiver.waiting",processing:"viewer.receiver.processing",idle:"viewer.receiver.idle",unconfirmed:"viewer.receiver.unconfirmed",unavailable:"viewer.receiver.unavailable",event:"viewer.receiver.event","restart-required":"viewer.receiver.restart",error:"viewer.receiver.error"};
 const LISTENER_DETAIL={exited:"viewer.receiver.listener.exited",stale:"viewer.receiver.listener.stale",unresponsive:"viewer.receiver.listener.unresponsive"};
-function listenerDetail(r){return r&&r.state==="idle"&&LISTENER_DETAIL[r.listener]?tMsg(LISTENER_DETAIL[r.listener]):""}
+function listenerDetail(r){return r&&["idle","unconfirmed","unavailable"].includes(r.state)&&LISTENER_DETAIL[r.listener]?tMsg(LISTENER_DETAIL[r.listener]):""}
+function receiverHint(r){
+  // 接手未确认和接收不可用只补标题里的恢复步骤。状态正文仍由上方实时区域播报，不另开提示。
+  if(mode!=="server"||!r)return "";
+  if(r.state==="idle"&&r.adapter==="wait")return tMsg("viewer.receiver.idleHint");
+  const short=typeof RID==="string"&&RID?RID.slice(0,8):"";
+  const command=name=>short?"notes.py "+name+" "+short:"notes.py "+name;
+  if(r.state==="unconfirmed")return r.recovery==="event-ack"||r.adapter==="codex-desktop"?tMsg("viewer.receiver.hint.eventAck"):tMsg("viewer.receiver.hint.confirm",{command:command("confirm")});
+  if(r.state==="unavailable")return r.recovery==="event-bind"||r.adapter==="codex-desktop"?tMsg("viewer.receiver.hint.eventBind"):tMsg("viewer.receiver.hint.ensureWait",{command:command("ensure-wait")});
+  return "";
+}
 function receiverText(r){
   const detail=FILE||mode!=="server"?"":listenerDetail(r);
   const state=FILE?tMsg("viewer.receiver.file"):mode!=="server"?tMsg("viewer.receiver.offline")
@@ -3532,8 +3542,8 @@ function handReceiverText(){const changed=(handDestination&&handDestination.bind
   return receiverText(changed?handDestination:receiver)+(changed?" · "+tMsg("viewer.receiver.changed"):"")}
 function renderReceiver(){const el=$("receiver");el.textContent=receiverText(receiver);
   el.title=receiver&&receiver.sessionId?tMsg("viewer.receiver.full",{harness:receiver.harness,session:receiver.sessionId}):el.textContent;
-  if(mode==="server"&&receiver&&receiver.state==="idle"&&receiver.adapter==="wait")el.title+="\n"+tMsg("viewer.receiver.idleHint");
-  el.className=mode!=="server"||!receiver||["unconfigured","restart-required","error"].includes(receiver.state)?"warn":"";
+  const hint=receiverHint(receiver);if(hint)el.title+="\n"+hint;
+  el.className=mode!=="server"||!receiver||["unconfigured","restart-required","error","unconfirmed","unavailable"].includes(receiver.state)?"warn":"";
   updateStatusBar();
   if($("hand").classList.contains("on"))$("handReceiver").textContent=handReceiverText()}
 function updateStatusBar(){
@@ -5441,6 +5451,16 @@ function overviewReceiverText(row){
   if(d.state==="restart-required"||inner==="restart-required")return tMsg("viewer.overview.receiver.restartRequired");
   if(d.state==="error"||inner==="error")return tMsg("viewer.overview.receiver.error");
   if(d.state==="unconfigured")return tMsg("viewer.overview.receiver.unconfigured");
+  // 桌面适配器的健康文案不能盖住接手未确认和接收不可用。等待适配器的命令由可复制的 waitCommand 给出。
+  if(inner==="unconfirmed"||inner==="unavailable"){
+    const named=who||{harness:"",session:""};
+    const desktop=d.adapter==="codex-desktop"||d.receiver.recovery==="event-ack"||d.receiver.recovery==="event-bind";
+    const key=inner==="unconfirmed"
+      ?(desktop?"viewer.overview.receiver.eventAck":"viewer.overview.receiver.unconfirmed")
+      :(desktop?"viewer.overview.receiver.eventBind":"viewer.overview.receiver.unavailable");
+    const detail=listenerDetail(d.receiver);
+    return tMsg(key,named)+(detail?" · "+detail:"");
+  }
   if(d.adapter==="codex-desktop")return tMsg("viewer.overview.receiver.event",who||{harness:"",session:""});
   if(inner==="waiting")return tMsg("viewer.overview.receiver.waiting",who||{harness:"",session:""});
   if(inner==="idle"){const detail=listenerDetail(d.receiver);

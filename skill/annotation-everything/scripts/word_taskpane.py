@@ -181,7 +181,17 @@ class Binding:
             raise Refused(409, "receiver-unsupported")
         if receiver.get("state") == "restart-required" or receiver.get("bindingId") != self.receiver_id:
             raise Refused(409, "receiver-changed")
-        if receiver.get("state") not in {"unconfigured", "event", "waiting", "processing", "idle"}:
+        # 接手未确认和接收不可用仍打开侧栏，让审阅人继续批注并看到恢复状态。读不懂的状态才拒绝。
+        open_states = {
+            "unconfigured",
+            "event",
+            "waiting",
+            "processing",
+            "idle",
+            "unavailable",
+            "unconfirmed",
+        }
+        if receiver.get("state") not in open_states:
             raise Refused(409, "receiver-unavailable")
         return {"title": ledger.review_name(manifest), "receiver": receiver}
 

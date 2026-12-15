@@ -244,7 +244,7 @@ class ListenerTests(unittest.TestCase):
         self.fake_mark(dead.pid, expiresAt=time.time() + 60)
         self.assertEqual(wakeup.waiting_state(self.review, self.binding), "exited")
         receiver = wakeup.receiver_status(self.review)
-        self.assertEqual((receiver["state"], receiver["listener"]), ("idle", "exited"))
+        self.assertEqual((receiver["state"], receiver["listener"]), ("unavailable", "exited"))
         with listener.hold(self.review, self.binding["bindingId"]):  # starting up: lock held, mark not yet written
             self.assertEqual(wakeup.receiver_status(self.review)["state"], "waiting")
         ledger.wait_file(self.review, dead.pid).unlink()
@@ -716,8 +716,8 @@ class ListenerTests(unittest.TestCase):
                 "title:'',className:'',classList:{classes:new Set(),contains(x){return this.classes.has(x)},"
                 "toggle(x,f){if(f)this.classes.add(x);else this.classes.delete(x)},remove(x){this.classes.delete(x)}}});"
                 "return elements.get(id)};",
-                "const FILE=false; let mode='server', srvOld=false, agentDelivery=null, receiver=null, hand=null,"
-                " handDestination=null, handQueued=false;",
+                "const FILE=false, RID='3333333333333333'; let mode='server', srvOld=false, agentDelivery=null,"
+                " receiver=null, hand=null, handDestination=null, handQueued=false;",
                 "const handUserMessage=()=>'';",
                 source[source.index("const DELIVERY_LABEL=") : source.index("let handMode=null;")],
                 source[
@@ -727,16 +727,26 @@ class ListenerTests(unittest.TestCase):
                 ],
                 """
             const out = {}, who = {harness: 'H', sessionId: 'S', adapter: 'wait'};
-            const page = r => { receiver = r; renderReceiver(); return {text: $('receiver').textContent, title: $('receiver').title}; };
+            const page = r => { receiver = r; renderReceiver(); const el = $('receiver');
+              return {text: el.textContent, title: el.title, warn: el.className === 'warn'}; };
             out.exited = page({...who, state: 'idle', listener: 'exited'});
             out.idle = page({...who, state: 'idle'});
             out.waiting = page({...who, state: 'waiting', listener: 'stale'});
             mode = 'offline';
             out.offline = page({...who, state: 'idle', listener: 'exited'});
             mode = 'server';
-            const row = r => overviewReceiverText({hook: false, agentDelivery: {adapter: 'wait', state: 'bound', receiver: {...who, ...r}}});
+            out.unconfirmed = page({...who, state: 'unconfirmed', recovery: 'confirm', listener: 'exited'});
+            out.unavailable = page({...who, state: 'unavailable', recovery: 'ensure-wait', listener: 'exited'});
+            out.desktopAck = page({harness: 'H', sessionId: 'S', adapter: 'codex-desktop', state: 'unconfirmed', recovery: 'event-ack'});
+            out.desktopBind = page({harness: 'H', sessionId: 'S', adapter: 'codex-desktop', state: 'unavailable', recovery: 'event-bind'});
+            const row = (r, adapter='wait') => overviewReceiverText({hook: false, agentDelivery: {adapter, state: 'bound', receiver: {...who, adapter, ...r}}});
             out.overviewStale = row({state: 'idle', listener: 'stale'});
             out.overviewIdle = row({state: 'idle'});
+            out.overviewUnconfirmed = row({state: 'unconfirmed', recovery: 'confirm', listener: 'exited'});
+            out.overviewUnavailable = row({state: 'unavailable', recovery: 'ensure-wait', listener: 'exited'});
+            out.overviewDesktopAck = row({state: 'unconfirmed', recovery: 'event-ack'}, 'codex-desktop');
+            out.overviewDesktopBind = row({state: 'unavailable', recovery: 'event-bind'}, 'codex-desktop');
+            out.overviewDesktopEvent = row({state: 'event'}, 'codex-desktop');
             console.log(JSON.stringify(out));
             """,
             ]
@@ -757,8 +767,40 @@ class ListenerTests(unittest.TestCase):
         self.assertNotIn(hint, out["waiting"]["title"])
         self.assertNotIn(messages["viewer.receiver.listener.exited"], out["offline"]["text"])
         self.assertNotIn(hint, out["offline"]["title"])
+        self.assertFalse(out["idle"]["warn"])
+        self.assertFalse(out["waiting"]["warn"])
         self.assertTrue(out["overviewStale"].endswith(" · " + messages["viewer.receiver.listener.stale"]))
         self.assertNotIn(" · ", out["overviewIdle"])
+        unconfirmed, unavailable = messages["viewer.receiver.unconfirmed"], messages["viewer.receiver.unavailable"]
+        exited = messages["viewer.receiver.listener.exited"]
+        self.assertTrue(out["unconfirmed"]["text"].endswith(f"{unconfirmed} · {exited}"))
+        self.assertIn("notes.py confirm 33333333", out["unconfirmed"]["title"])
+        self.assertNotIn("notes.py ensure-wait", out["unconfirmed"]["title"])
+        self.assertTrue(out["unconfirmed"]["warn"])
+        self.assertTrue(out["unavailable"]["text"].endswith(f"{unavailable} · {exited}"))
+        self.assertIn("notes.py ensure-wait 33333333", out["unavailable"]["title"])
+        self.assertNotIn("notes.py confirm", out["unavailable"]["title"])
+        self.assertTrue(out["unavailable"]["warn"])
+        self.assertTrue(out["desktopAck"]["text"].endswith(unconfirmed))
+        self.assertIn("wakeup.py ack", out["desktopAck"]["title"])
+        self.assertNotIn("notes.py", out["desktopAck"]["title"])
+        self.assertTrue(out["desktopBind"]["text"].endswith(unavailable))
+        self.assertIn("wakeup.py bind", out["desktopBind"]["title"])
+        self.assertNotIn("notes.py", out["desktopBind"]["title"])
+        event_mark = "经桌面事件"
+        self.assertIn(event_mark, messages["viewer.overview.receiver.event"])
+        self.assertIn(unconfirmed, out["overviewUnconfirmed"])
+        self.assertIn(exited, out["overviewUnconfirmed"])
+        self.assertNotIn(event_mark, out["overviewUnconfirmed"])
+        self.assertIn(unavailable, out["overviewUnavailable"])
+        self.assertIn(exited, out["overviewUnavailable"])
+        self.assertIn(unconfirmed, out["overviewDesktopAck"])
+        self.assertIn("wakeup.py ack", out["overviewDesktopAck"])
+        self.assertNotIn(event_mark, out["overviewDesktopAck"])
+        self.assertIn(unavailable, out["overviewDesktopBind"])
+        self.assertIn("wakeup.py bind", out["overviewDesktopBind"])
+        self.assertNotIn(event_mark, out["overviewDesktopBind"])
+        self.assertIn(event_mark, out["overviewDesktopEvent"])
 
     def test_explicit_stop_keeps_listener_stopped_until_start(self):
         proc = self.start_listener()

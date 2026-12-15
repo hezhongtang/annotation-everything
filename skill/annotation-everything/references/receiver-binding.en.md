@@ -35,12 +35,32 @@ After creating or changing a binding, restart this review service, refresh the p
 
 ## States and transfer
 
-- **Waiting**: a live claiming waiter belongs to the bound session. Read-only `--no-claim` does not indicate a receiver. Stopping the waiter changes the state to “Not waiting” and retains the binding.
-- **Processing**: the review has a claimed drafting or reviewing batch. This is batch state and does not prove the chat is still online.
+- **Waiting**: a live claiming waiter belongs to the bound session. Read-only `--no-claim` does not indicate a receiver. Stopping the waiter changes the state to “Receiving unavailable” and retains the binding. Only an older service that still reports idle shows “Not waiting”.
+- **Processing**: the in-progress batch has a takeover receipt that matches this binding.
+- **Takeover unconfirmed**: the batch is claimed, or the desktop accepted delivery, and the bound session has not written a takeover receipt. The submission is kept.
+- **Receiving unavailable**: a wait binding has no live listener, or the desktop connection was refused. A submission that is still open is kept.
 - **Event receiver bound**: Codex desktop event delivery is configured. Connecting, sending, desktop acceptance and actual chat receipt remain separate; lack of a waiter does not mean offline.
 - **Unknown receiver / binding error / service disconnected**: the current receiver cannot be confirmed. Upgrade, check the binding or restore the service as indicated; do not guess another harness.
 
 After the user explicitly chooses a new receiver, add `--replace` to its `bind` command. To switch to Codex desktop, use its event binding procedure for the target chat. Use `wakeup.py unbind REVIEW_DIR` to unbind. Finish and `done` any claimed drafting or reviewing batches first; transfer and unbinding are refused while they are active. Unclaimed batches remain available. Old waiters exit after detecting the binding change and never take it back automatically. Finally restart this review service and refresh the page.
+
+## Takeover receipt
+
+A claim only marks the batch in progress. The page shows “Processing” after the bound session writes a takeover receipt for this stage. Drafting and review are confirmed separately: after a review claim, run `confirm` again before processing.
+
+On a wait binding, after `wait`, `claim`, or `ensure-wait` exits 0, run this in the same session before processing:
+
+```bash
+python3 "$S/notes.py" confirm REVIEW_DIR --harness "<HARNESS>" --session CURRENT_SESSION_ID
+```
+
+In Windows PowerShell, use `python` instead of `python3`. The command reprints that batch's brief. It does not claim again and does not change the claim time. Running it again for the same stage still names that batch. Exit codes: 0 wrote the receipt or this binding already confirmed it; 2 the identity does not match, the binding is not a wait adapter, or the receipt belongs to another binding; 3 no batch is claimed; 4 the review is stopped; 5 more than one batch is in progress, so add `--seq N`. `--json` prints the result on stdout.
+
+When a waiter claimed a batch and then exited with nobody reading its output, continue that batch with `confirm`. Do not `claim` it again. After the user stops the review, it stays stopped: `confirm` and `ensure-wait` both exit 4 until an explicit start. After a rebind, the old session cannot confirm or claim.
+
+Desktop events do not run `confirm`. The bound chat runs the `wakeup.py ack` command in the message for the next event; `received` is that batch's takeover receipt. Accepted delivery still shows takeover unconfirmed. When the connection is refused, the submission is kept, the bound chat runs `wakeup.py bind`, and the page shows receiving unavailable.
+
+After the batch reaches drafted (stop for review) or `done`, run `ensure-wait` once more before ending the turn when the host has background completion notifications. A new submission that arrives during processing stays queued, is claimed in order, is not claimed twice, and does not pass a stop the reviewer requested at drafted. On a host without background notifications, tell the user to return to this chat. A batch with no takeover receipt shows as takeover unconfirmed.
 
 ## Listener restore
 
@@ -72,7 +92,7 @@ The listener is the claiming `wait` that receives all submissions: `--events ana
 - `legacy` lists older all-stage waits with unknown coverage, even alongside a new listener. If only these waits are present, the command exits with 8 (`legacy-waiter`). Match `pids` to background tasks in the original session. Once confirmed, end that session’s old wait in the host and run `ensure-wait` again. Report unclear ownership and leave the process alone.
 - When batches or analysis rounds are waiting to be received at start or continue, the report says so; `ensure-wait` receives them first. While a batch is in progress, the report says to run `ensure-wait` after it is finished.
 - The `listener` field of `serve.py status` gives `state`, `listener` (the liveness verdict) and `batch` (`none` / `pending` / `in-progress`), checked in the same order as `ensure-wait`.
-- A review service started from the overview home does not show this stderr report. The receiver state on the review page and the overview adds "Waiter exited", "Wait mark expired" or "Waiter unresponsive" after "Not waiting"; when the review continues in the bound session, the agent runs `ensure-wait`.
+- A review service started from the overview home does not show this stderr report. The review page and the overview add "Waiter exited", "Wait mark expired", or "Waiter unresponsive" after "Receiving unavailable". "Takeover unconfirmed" can include the same detail. Both states include an executable recovery step. An older service that still reports idle adds that detail after "Not waiting". When the review continues in the bound session, the agent runs `ensure-wait`; a claimed batch without a receipt runs `confirm` first.
 - Takeover through a real host's background notification depends on the host and has not been verified in the sandbox.
 
 ## Private reviews in the vault

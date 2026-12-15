@@ -120,10 +120,16 @@ def wait_command(review_id: str, *, hook: bool, receiver: Any) -> str | None:
     """
     if hook:
         return None
-    adapter = (receiver or {}).get("adapter") if isinstance(receiver, dict) else None
+    outer = receiver if isinstance(receiver, dict) else {}
+    adapter = outer.get("adapter")
+    inner = outer.get("receiver") if isinstance(outer.get("receiver"), dict) else outer
+    recovery = inner.get("recovery") if isinstance(inner, dict) else None
+    short = review_id[:8]
+    if adapter == "wait" and recovery == "confirm":
+        return f"notes.py confirm {short}"
     if adapter == "wait":
-        return f"notes.py ensure-wait {review_id[:8]}"
-    return f"notes.py wait {review_id[:8]}" if adapter is None else None
+        return f"notes.py ensure-wait {short}"
+    return f"notes.py wait {short}" if adapter is None else None
 
 
 def report_metadata(directory: Path, review_id: str) -> dict[str, Any]:

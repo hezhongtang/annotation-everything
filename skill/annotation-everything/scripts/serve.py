@@ -426,11 +426,9 @@ class _RequestReads:
     def waiting(self) -> Any:
         """这个绑定的监听状态（wakeup.waiting_state：监听锁与等待标记）；还没到读它那一步时返回 None。
 
-        None 的语义是「调用方确认还没到读等待标记那一步」：没有绑定（或读取失败）、有批次在
-        处理中、codex-desktop 三种情况都在读标记之前返回。当前这样是安全的——receiver_status
-        收到 None 时会自己读一次等待标记，而这三种情况它在读之前就先返回了（未配置 / error /
-        processing / event），既不会多开文件也不会漏判。将来新增分支时注意：只有在确认不可能
-        有代理在等时才返回 None，否则要真的去读一次等待标记。
+        None 的语义是「这次快照还没读等待标记」：没有绑定（或读取失败）、有批次在处理中、
+        codex-desktop 都先返回 None。receiver_status 只在未确认的等待型认领上把 None 当成
+        「还没读」并自己读一次；已确认的处理中、未配置和桌面事件不会把 None 当成没在等待。
         """
 
         def read():
@@ -3829,11 +3827,12 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
         delivery, stages = _receiver_waits(d, m, handoff)
         row["agentDelivery"] = delivery
         event = "review" if latest.get("status") in ("review", "reviewing") else "handoff"
+        receiver = delivery.get("receiver") if isinstance(delivery.get("receiver"), dict) else {}
         if (
             delivery.get("state") == "received"
             and delivery.get("seq") == latest.get("seq")
             and delivery.get("event") == event
-        ):
+        ) or (receiver.get("receipt") == "confirmed" and receiver.get("seq") == latest.get("seq")):
             row["receiptConfirmed"] = True
         # No receipt is unknown, never evidence that a claimed worker is offline.
     except (OSError, ValueError):
@@ -3846,6 +3845,26 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
         (row["pending"] and not takes_draft) or (row["review"] and not takes_review)
     )
     return row
+
+
+def _print_takeover_gap(row: dict[str, Any]) -> None:
+    """接手未确认或接收不可用时给出可执行的恢复说明。命令只用短形式，不写路径或套接字。"""
+    delivery = row.get("agentDelivery") or {}
+    if not isinstance(delivery, dict):
+        return
+    inner = delivery.get("receiver") if isinstance(delivery.get("receiver"), dict) else {}
+    state = inner.get("state")
+    short = str(row.get("reviewId") or "")[:8]
+    if state == "unconfirmed":
+        if inner.get("recovery") == "event-ack":
+            print(T("serve.listener.eventAck"))
+        else:
+            print(T("serve.listener.receiptUnconfirmed", command=f"notes.py confirm {short}"))
+    elif state == "unavailable" and inner.get("seq") is not None:
+        if inner.get("recovery") == "event-bind":
+            print(T("serve.listener.eventBind"))
+        else:
+            print(T("serve.listener.unavailable", command=f"notes.py ensure-wait {short}"))
 
 
 def _unattended_command(review_dir: Path) -> str:
@@ -3929,6 +3948,7 @@ def list_reviews(under: Path | None, as_json: bool, locale: str | None = None) -
         print(T("serve.msg.reviewHead", rid=r["reviewId"][:8], name=r["name"] or T("serve.msg.unknownName")))
         print(T("serve.msg.reviewLine", port=r["port"] or T("serve.msg.noPort"), state=state, sub=sub, who=who))
         print(T("serve.msg.reviewDir", dir=r["dir"]))
+        _print_takeover_gap(r)
         if r["unattended"]:
             delivery = r["agentDelivery"] or {}
             if delivery.get("state") == "error":

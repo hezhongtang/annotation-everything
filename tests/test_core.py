@@ -4175,13 +4175,15 @@ class OverviewHandoffTests(unittest.TestCase):
                 body["agentDelivery"]["receiver"]["sessionId"],
                 body["agentDelivery"]["receiver"]["state"],
             ),
-            ("Claude Code", "session-159", "idle"),
+            ("Claude Code", "session-159", "unavailable"),
         )
         self.assertEqual(body["waitCommand"], f"notes.py ensure-wait {self.rid[:8]}")
         self.assertEqual((self.review / wakeup.BINDING_FILE).read_bytes(), binding_before, "启动只读绑定")
         self.assertEqual(list(self.review.glob(ledger.WAIT_PREFIX + "*.json")), [], "启动不代挂等待进程")
         row = self.overview_row()
-        self.assertEqual((row["agentDelivery"]["adapter"], row["agentDelivery"]["receiver"]["state"]), ("wait", "idle"))
+        self.assertEqual(
+            (row["agentDelivery"]["adapter"], row["agentDelivery"]["receiver"]["state"]), ("wait", "unavailable")
+        )
         self.assertEqual(row["waitCommand"], f"notes.py ensure-wait {self.rid[:8]}")
         self.assertFalse(row["hook"])
 
@@ -4303,6 +4305,10 @@ class OverviewHandoffTests(unittest.TestCase):
         "viewer.overview.receiver.restartRequired",
         "viewer.overview.receiver.error",
         "viewer.overview.receiver.bound",
+        "viewer.overview.receiver.unconfirmed",
+        "viewer.overview.receiver.unavailable",
+        "viewer.overview.receiver.eventAck",
+        "viewer.overview.receiver.eventBind",
         "viewer.overview.receiverHook",
         "viewer.overview.copyWait",
         "viewer.overview.waitHint",

@@ -8,6 +8,7 @@
   python3 notes.py import <审阅目录> <文件> [--force]   # 页面导出的 JSON（含别处救回的未保存改动），或旧版 Markdown；
                                                        # JSON 带的审阅标识与目录不同时拒绝，确认要导就加 --force
   python3 notes.py wait <审阅目录> [--timeout 秒]   # 阻塞到用户点「交给 Agent」，输出提交内容与未处理批注
+  python3 notes.py confirm <审阅目录> [--seq N]   # 绑定会话确认接手当前处理中的批次，再次打印工作；不重新认领
   python3 notes.py claim <审阅目录>   # 不等待：有等待接收的提交就接收（输出 JSON，退出码 0），没有返回 3
   python3 notes.py done <审阅目录> --summary "处理摘要"   # 收尾这一批：记下解决了哪些、页面显示摘要
   python3 notes.py batches <审阅目录> [--last 3] [--json]   # 处理记录：每批解决了几条、处理摘要
@@ -20,7 +21,7 @@
 
 <审阅目录> 处也可以写审阅标识（或至少 4 位前缀），从本机审阅台账查目录。
 
-退出码：0 成功（wait：收到提交）；1 部分 id 不存在；2 参数或目录不对；3 wait 超时；4 审阅停止（不要重新挂起）。
+退出码：0 成功（wait：收到提交；confirm：已写下或已有本绑定的接手回执）；1 部分 id 不存在；2 参数、目录或绑定不对；3 wait 超时，或 confirm 没有可确认的批次；4 审阅停止（不要重新挂起）；5 confirm 有多个处理中的批次。
 处理人默认记为 claude（在 Claude Code 里运行时）或 agent，可用 --by 指定。
 """
 
@@ -1345,6 +1346,10 @@ def _main_locked(argv: list[str] | None = None) -> int:
     ew.add_argument("--timeout", type=float, default=0, help=t("cli.notes.help.wait.timeout"))
     ew.add_argument("--interval", type=float, default=1.0, help=t("cli.notes.help.wait.interval"))
     ew.add_argument("--by", default=default_agent(), help=t("cli.notes.help.wait.by"))
+    cf = sub.add_parser("confirm", help=t("cli.notes.help.command.confirm"))
+    cf.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
+    cf.add_argument("--seq", type=int, help=t("cli.notes.help.confirm.seq"))
+    cf.add_argument("--json", action="store_true", help=t("cli.notes.help.rawJson"))
     sk = sub.add_parser("skills", help=t("cli.notes.help.command.skills"))
     sk.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
     sk.add_argument(
@@ -1478,6 +1483,7 @@ def _main_locked(argv: list[str] | None = None) -> int:
         if name in (
             "wait",
             "ensure-wait",
+            "confirm",
             "claim",
             "resolve",
             "reopen",
@@ -1781,6 +1787,45 @@ def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -
             events=a.events,
             admitted=access.close if root is not None else None,
         )
+    if a.cmd == "confirm":
+        try:
+            outcome = wakeup.confirm_receipt(d, a.harness, a.session, seq=a.seq)
+        except ValueError as error:
+            text = str(error)
+            if text.startswith("review-stopped"):
+                print(t("cli.hand.reviewStopped"), file=sys.stderr)
+                return 4
+            if text.startswith("nothing-to-confirm"):
+                print(t("cli.hand.confirmNone"), file=sys.stderr)
+                return 3
+            if text.startswith("ambiguous-batches"):
+                print(t("cli.hand.confirmAmbiguous"), file=sys.stderr)
+                return 5
+            print(t("cli.hand.confirmRefused", reason=text), file=sys.stderr)
+            return 2
+        except OSError as error:
+            print(t("cli.hand.confirmRefused", reason=error), file=sys.stderr)
+            return 2
+        item = outcome["item"]
+        if a.json:
+            print(
+                json.dumps(
+                    {
+                        "confirmed": True,
+                        "already": outcome["already"],
+                        "replayed": False,
+                        "seq": item["seq"],
+                        "status": item["status"],
+                        "stage": item["stage"],
+                        "receipt": "confirmed",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        brief_manifest, sources = _claimed_context(d, item, lang)
+        emit_claimed_work(d, item, claim=True, lang=lang, manifest=brief_manifest, sources=sources)
+        return 0
     if a.cmd == "analysis":
         try:
             ctx = analysis_context_of(d, analysis=a.analysis, round_no=a.round)
@@ -2823,6 +2868,114 @@ def _poll_signature(path: Path) -> tuple[int, int, int, int] | None:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def _claimed_context(d: Path, item: dict[str, Any], lang: str | None):
+    """Load the brief context for a batch the session is continuing. Does not claim, snapshot, or confirm."""
+    if "wordSubmission" in item:
+        return None, None
+    t = cli_text(lang)
+    manifest = load_manifest(d)
+    _refuse_newer_format(manifest)
+    try:
+        sources = resolve_sources(d, manifest, locale=lang) if manifest else None
+    except BuildError as error:
+        print(t("cli.notes.warning", reason=error), file=sys.stderr)
+        sources = None
+    return manifest, sources
+
+
+def emit_claimed_work(d: Path, item: dict[str, Any], *, claim: bool, lang: str | None, manifest, sources) -> None:
+    """Print the claimed batch for the session that is continuing it. Does not claim or rewrite the batch."""
+    t = cli_text(lang)
+    sep = t("cli.hand.itemSep")
+    if "wordSubmission" in item:
+        if not claim:
+            print(json.dumps({"batch": item["seq"], "status": item["status"]}))
+            return
+        print(json.dumps(handoff_claim_payload(d, item), ensure_ascii=False))
+        print(
+            'Return {"summary": TEXT, "suggestions": [...]} with word_context.py return REVIEW --batch N '
+            "--input receipt.json; either key may be omitted"
+        )
+        return
+    sub_line = t("cli.hand.subLine.ok" if item.get("allowSubagents") else "cli.hand.subLine.no")
+    if item["stage"] == "review":
+        print(t("cli.hand.reviewHead", seq=item["seq"], by=item.get("claimedBy") or t("cli.hand.agentFallback")))
+        if item.get("reviewMessage"):
+            print(t("cli.hand.reviewNote", message=item["reviewMessage"]))
+        if message := store.handoff_user_message(item):
+            print(t("cli.hand.submitNote", message=message))
+        if item.get("summary"):
+            print(t("cli.hand.draftSummary", summary=item["summary"]))
+        print(sub_line)
+        if item.get("fullCheck"):
+            print(t("cli.hand.fullCheck").lstrip("；;").lstrip())
+            print(analysis_check_text(analysis_store.full_check_context(d), d, lang))
+        print(t("cli.hand.reviewerBrief", dir=d, seq=item["seq"]) + "\n")
+        doc = store.load(d)
+        print(
+            to_markdown(
+                doc,
+                manifest,
+                include_resolved=False,
+                page=None,
+                sources=sources,
+                only=batch_note_ids(d, doc["notes"], item["seq"]),
+                always=store.always_skills(d),
+                locale=lang,
+            ),
+            end="",
+        )
+        return
+    pages = sep.join(str(p) for p in item.get("pages") or []) or t("cli.hand.noPages")
+    print(t("cli.hand.head", seq=item["seq"], at=item.get("at")))
+    submitted = item.get("videoSubmission") or {}
+    if submitted:
+        manifest = {**manifest, "video": submitted["video"]}
+    if message := store.handoff_user_message(item):
+        print(t("cli.hand.userMessage", message=message))
+    video = manifest.get("format", {}).get("report") == "video"
+    print(t("cli.batch.requirement", target=target_text(item, lang, video=video)))
+    if item.get("fullCheck"):
+        print(analysis_check_text(analysis_store.full_check_context(d), d, lang))
+    print(sub_line)
+    alw = store.always_skills(d)
+    if alw:
+        print(t("cli.hand.alwaysLine", list=always_text(t, alw)))
+    doc = submitted or store.load(d)
+    open_ids = set(item.get("openIds") or [])
+    mine = {n["id"] for n in doc["notes"] if n.get("id") in open_ids and n.get("status", "open") == "open"}
+    needed_notes = (n for n in doc["notes"] if n.get("status", "open") == "open" and (not video or n["id"] in mine))
+    need = sorted({x for n in needed_notes for x in (n.get("skills") or [])})
+    if need:
+        print(t("cli.hand.moreSkills", list=sep.join(need)))
+    print(
+        t("cli.hand.openCount", count=item.get("openCount"), pages=pages)
+        + (t("cli.hand.claimedNote") if claim else t("cli.hand.noClaimNote"))
+    )
+    if video:
+        print(
+            t("cli.hand.videoFinish", dir=fsutil.quote_cli(str(d)), seq=item["seq"], review=manifest["reviewId"]) + "\n"
+        )
+    else:
+        end_hint = t("cli.hand.endReview" if item.get("target") == "review" else "cli.hand.endFinal")
+        print(t("cli.hand.finishLine", dir=d, seq=item["seq"], end=end_hint) + "\n")
+    others = [n for n in doc["notes"] if n.get("id") in open_ids and n.get("status") == "drafted"]
+    if others:  # 提交后被别的批次初改了的：等那一批复核，不要动
+        print(
+            t(
+                "cli.hand.otherBatch",
+                list=sep.join(t("cli.hand.otherBatchItem", id=n["id"], batch=n.get("draftBatch")) for n in others),
+            )
+            + "\n"
+        )
+    print(
+        to_markdown(
+            doc, manifest, include_resolved=False, page=None, sources=sources, only=mine, always=alw, locale=lang
+        ),
+        end="",
+    )
+
+
 def wait(
     d: Path,
     timeout: float,
@@ -2848,7 +3001,6 @@ def wait(
     stage="any"）的带绑定认领等待自己尝试持有，拿不到（已有别的监听者）、锁文件打不开或一直被占用时照常等待。
     只等批次或只等某一阶段的等待不持锁，不算监听者（见 listener.py）。"""
     t = cli_text(lang)
-    sep = t("cli.hand.itemSep")
     include_analysis = events == "analysis"
     if not review_stop.accepts_work(d, manifest=manifest):
         print(t("cli.hand.reviewStopped"), file=sys.stderr)
@@ -3005,102 +3157,10 @@ def wait(
         for sig, h in old_handlers.items():
             with contextlib.suppress(ValueError, OSError):
                 signal.signal(sig, h)
-    if "wordSubmission" in item:
-        if not claim:
-            print(json.dumps({"batch": item["seq"], "status": item["status"]}))
-            return 0
-        print(json.dumps(handoff_claim_payload(d, item), ensure_ascii=False))
-        print(
-            'Return {"summary": TEXT, "suggestions": [...]} with word_context.py return REVIEW --batch N '
-            "--input receipt.json; either key may be omitted"
-        )
-        return 0
-    manifest = load_manifest(d)
-    _refuse_newer_format(manifest)
-    try:
-        sources = resolve_sources(d, manifest, locale=lang) if manifest else None
-    except BuildError as e:
-        print(t("cli.notes.warning", reason=e), file=sys.stderr)
-        sources = None
-    if claim and item["stage"] == "draft":
+    brief_manifest, sources = _claimed_context(d, item, lang)
+    if "wordSubmission" not in item and claim and item["stage"] == "draft":
         snapshot(d, item, "base")
-    sub_line = t("cli.hand.subLine.ok" if item.get("allowSubagents") else "cli.hand.subLine.no")
-    if item["stage"] == "review":
-        print(t("cli.hand.reviewHead", seq=item["seq"], by=item.get("claimedBy") or t("cli.hand.agentFallback")))
-        if item.get("reviewMessage"):
-            print(t("cli.hand.reviewNote", message=item["reviewMessage"]))
-        if message := store.handoff_user_message(item):
-            print(t("cli.hand.submitNote", message=message))
-        if item.get("summary"):
-            print(t("cli.hand.draftSummary", summary=item["summary"]))
-        print(sub_line)
-        if item.get("fullCheck"):
-            print(t("cli.hand.fullCheck").lstrip("；;").lstrip())
-            print(analysis_check_text(analysis_store.full_check_context(d), d, lang))
-        print(t("cli.hand.reviewerBrief", dir=d, seq=item["seq"]) + "\n")
-        doc = store.load(d)
-        print(
-            to_markdown(
-                doc,
-                manifest,
-                include_resolved=False,
-                page=None,
-                sources=sources,
-                only=batch_note_ids(d, doc["notes"], item["seq"]),
-                always=store.always_skills(d),
-                locale=lang,
-            ),
-            end="",
-        )
-        return 0
-    pages = sep.join(str(p) for p in item.get("pages") or []) or t("cli.hand.noPages")
-    print(t("cli.hand.head", seq=item["seq"], at=item.get("at")))
-    submitted = item.get("videoSubmission") or {}
-    if submitted:
-        manifest = {**manifest, "video": submitted["video"]}
-    if message := store.handoff_user_message(item):
-        print(t("cli.hand.userMessage", message=message))
-    video = manifest.get("format", {}).get("report") == "video"
-    print(t("cli.batch.requirement", target=target_text(item, lang, video=video)))
-    if item.get("fullCheck"):
-        print(analysis_check_text(analysis_store.full_check_context(d), d, lang))
-    print(sub_line)
-    alw = store.always_skills(d)
-    if alw:
-        print(t("cli.hand.alwaysLine", list=always_text(t, alw)))
-    doc = submitted or store.load(d)
-    open_ids = set(item.get("openIds") or [])
-    mine = {n["id"] for n in doc["notes"] if n.get("id") in open_ids and n.get("status", "open") == "open"}
-    needed_notes = (n for n in doc["notes"] if n.get("status", "open") == "open" and (not video or n["id"] in mine))
-    need = sorted({x for n in needed_notes for x in (n.get("skills") or [])})
-    if need:
-        print(t("cli.hand.moreSkills", list=sep.join(need)))
-    print(
-        t("cli.hand.openCount", count=item.get("openCount"), pages=pages)
-        + (t("cli.hand.claimedNote") if claim else t("cli.hand.noClaimNote"))
-    )
-    if video:
-        print(
-            t("cli.hand.videoFinish", dir=fsutil.quote_cli(str(d)), seq=item["seq"], review=manifest["reviewId"]) + "\n"
-        )
-    else:
-        end_hint = t("cli.hand.endReview" if item.get("target") == "review" else "cli.hand.endFinal")
-        print(t("cli.hand.finishLine", dir=d, seq=item["seq"], end=end_hint) + "\n")
-    others = [n for n in doc["notes"] if n.get("id") in open_ids and n.get("status") == "drafted"]
-    if others:  # 提交后被别的批次初改了的：等那一批复核，不要动
-        print(
-            t(
-                "cli.hand.otherBatch",
-                list=sep.join(t("cli.hand.otherBatchItem", id=n["id"], batch=n.get("draftBatch")) for n in others),
-            )
-            + "\n"
-        )
-    print(
-        to_markdown(
-            doc, manifest, include_resolved=False, page=None, sources=sources, only=mine, always=alw, locale=lang
-        ),
-        end="",
-    )
+    emit_claimed_work(d, item, claim=claim, lang=lang, manifest=brief_manifest, sources=sources)
     return 0
 
 

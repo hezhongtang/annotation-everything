@@ -1,0 +1,518 @@
+"""Session takeover is a receipt, not a waiter claim. Synthetic reviews only."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skill/annotation-everything/scripts"
+sys.path.insert(0, str(SCRIPTS))
+os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")
+
+import listener  # noqa: E402
+import notes_store as store  # noqa: E402
+import review_overview  # noqa: E402
+import review_stop  # noqa: E402
+import serve  # noqa: E402
+import wakeup  # noqa: E402
+
+HARNESS, SESSION = "Claude Code", "session-a"
+CLEAN_ENV = {k: v for k, v in os.environ.items() if k not in ("AE_HARNESS", "AE_SESSION_ID", "CODEX_THREAD_ID")}
+
+
+class SessionReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="ae-receipt-")
+        self.addCleanup(self.temp.cleanup)
+        self.review = Path(self.temp.name) / "review"
+        self.review.mkdir()
+        (self.review / "review.json").write_text(json.dumps({"reviewId": "3" * 16}), encoding="utf-8")
+        self.binding = wakeup.bind_wait(self.review, HARNESS, SESSION)
+
+    def notes(self, *args):
+        run = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "notes.py"),
+                *args,
+                str(self.review),
+                "--harness",
+                HARNESS,
+                "--session",
+                SESSION,
+            ],
+            capture_output=True,
+            text=True,
+            env=CLEAN_ENV,
+            timeout=30,
+        )
+        return run
+
+    def claim_once(self, message="Synthetic batch"):
+        store.handoff_submit(self.review, message)
+        waited = self.notes("wait", "--timeout", "2", "--interval", "0.1")
+        self.assertEqual(waited.returncode, 0, waited.stdout + waited.stderr)
+        return waited
+
+    def claims(self):
+        log = self.review / store.LOG_FILE
+        if not log.exists():
+            return 0
+        return sum(1 for line in log.read_text(encoding="utf-8").splitlines() if '"op": "handoff-claim"' in line)
+
+    def batch(self):
+        return store.handoff_load(self.review)["items"][-1]
+
+    def test_waiter_claim_without_a_session_is_unconfirmed(self):
+        self.claim_once()
+        item = self.batch()
+        self.assertEqual(item["status"], "claimed")
+        receiver = wakeup.receiver_status(self.review)
+        self.assertEqual(receiver["state"], "unconfirmed")
+        self.assertEqual(receiver["receipt"], "unconfirmed")
+        self.assertNotEqual(receiver["state"], "processing")
+        self.assertIsNone(serve.review_row("3" * 16, {"dir": str(self.review), "port": None})["receiptConfirmed"])
+        self.assertFalse((self.review / wakeup.DELIVERY_FILE).exists())
+
+    def test_bound_session_confirms_without_claiming_again(self):
+        self.claim_once("Synthetic continuation")
+        before = self.batch()
+        claim_count = self.claims()
+        confirmed = self.notes("confirm")
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout + confirmed.stderr)
+        self.assertIn("Synthetic continuation", confirmed.stdout)
+        after = self.batch()
+        self.assertEqual(after["status"], "claimed")
+        self.assertEqual(after["claimedAt"], before["claimedAt"])
+        self.assertEqual(self.claims(), claim_count)
+        receiver = wakeup.receiver_status(self.review)
+        self.assertEqual((receiver["state"], receiver["receipt"], receiver["seq"]), ("processing", "confirmed", 1))
+        row = serve.review_row("3" * 16, {"dir": str(self.review), "port": None})
+        self.assertTrue(row["receiptConfirmed"])
+        again = self.notes("confirm")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(self.batch()["claimedAt"], before["claimedAt"])
+        self.assertEqual(self.claims(), claim_count)
+        self.assertFalse((self.review / wakeup.DELIVERY_FILE).exists())
+
+    def test_another_session_cannot_confirm(self):
+        self.claim_once()
+        other = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "notes.py"),
+                "confirm",
+                str(self.review),
+                "--harness",
+                "Codex",
+                "--session",
+                "session-b",
+            ],
+            capture_output=True,
+            text=True,
+            env=CLEAN_ENV,
+            timeout=30,
+        )
+        self.assertEqual(other.returncode, 2, other.stdout + other.stderr)
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "unconfirmed")
+
+    def test_stopped_review_cannot_confirm(self):
+        self.claim_once()
+        review_stop.begin(self.review)
+        stopped = self.notes("confirm")
+        self.assertEqual(stopped.returncode, 4, stopped.stdout + stopped.stderr)
+        self.assertEqual(self.batch()["status"], "claimed")
+        self.assertEqual(wakeup.receiver_status(self.review)["receipt"], "unconfirmed")
+
+    def test_confirm_without_a_claimed_batch_exits_3(self):
+        empty = self.notes("confirm")
+        self.assertEqual(empty.returncode, 3, empty.stdout + empty.stderr)
+
+    def test_wait_binding_without_a_listener_is_unavailable(self):
+        receiver = wakeup.receiver_status(self.review)
+        self.assertEqual((receiver["state"], receiver["recovery"]), ("unavailable", "ensure-wait"))
+        self.assertNotIn("listener", receiver)
+        self.assertNotIn("socketPath", receiver)
+        self.assertNotIn(str(self.review), json.dumps(receiver))
+
+    def test_overview_command_is_confirm_while_takeover_is_unconfirmed(self):
+        self.claim_once()
+        status = wakeup.public_status(self.review)
+        self.assertEqual(status["receiver"]["recovery"], "confirm")
+        self.assertEqual(
+            review_overview.wait_command("3" * 16, hook=False, receiver=status),
+            "notes.py confirm 33333333",
+        )
+
+    def test_desktop_connection_refused_keeps_the_submission_unavailable(self):
+        binding = self.write_desktop_binding()
+        store.handoff_submit(self.review, "Synthetic refused")
+        self.record_delivery(binding, "failed", errorCode="ConnectionRefusedError")
+        self.assertEqual(self.batch()["status"], "pending")
+        receiver = wakeup.receiver_status(self.review)
+        self.assertEqual((receiver["state"], receiver["recovery"], receiver["seq"]), ("unavailable", "event-bind", 1))
+        self.assertNotEqual(receiver["state"], "processing")
+        encoded = json.dumps(receiver)
+        self.assertNotIn("socketPath", encoded)
+        self.assertNotIn(str(self.review), encoded)
+        row = serve.review_row("3" * 16, {"dir": str(self.review), "port": None})
+        self.assertIsNone(row["receiptConfirmed"])
+        self.assertEqual(row["pending"], 1)
+        self.assertFalse(row["processing"])
+
+    def test_accepted_desktop_delivery_is_unconfirmed_until_the_chat_acks(self):
+        binding = self.write_desktop_binding()
+        store.handoff_submit(self.review, "Synthetic accepted")
+        self.record_delivery(binding, "accepted", messageId="msg-1")
+        receiver = wakeup.receiver_status(self.review)
+        self.assertEqual(
+            (receiver["state"], receiver["receipt"], receiver["recovery"]), ("unconfirmed", "unconfirmed", "event-ack")
+        )
+        self.assertEqual(self.batch()["status"], "pending")
+        row = serve.review_row("3" * 16, {"dir": str(self.review), "port": None})
+        self.assertIsNone(row["receiptConfirmed"])
+        wakeup.acknowledge(self.review, "handoff", 1, "msg-1", binding["threadId"])
+        self.assertEqual(self.batch()["status"], "pending")
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "event")
+        self.assertNotEqual(wakeup.receiver_status(self.review)["state"], "processing")
+        store.handoff_claim(self.review, by="Synthetic")
+        taken = wakeup.receiver_status(self.review)
+        self.assertEqual((taken["state"], taken["receipt"]), ("processing", "confirmed"))
+        self.assertTrue(serve.review_row("3" * 16, {"dir": str(self.review), "port": None})["receiptConfirmed"])
+
+    def test_desktop_claim_without_ack_is_not_processing(self):
+        binding = self.write_desktop_binding()
+        store.handoff_submit(self.review, "Synthetic claimed early")
+        self.record_delivery(binding, "accepted", messageId="msg-2")
+        store.handoff_claim(self.review, by="Synthetic")
+        receiver = wakeup.receiver_status(self.review)
+        self.assertEqual((receiver["state"], receiver["recovery"]), ("unconfirmed", "event-ack"))
+        self.assertIsNone(serve.review_row("3" * 16, {"dir": str(self.review), "port": None})["receiptConfirmed"])
+
+    def test_confirm_json_names_the_same_batch_and_a_second_confirm_is_already(self):
+        self.claim_once("Synthetic json")
+        first = self.notes("confirm", "--json")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        body = json.loads(first.stdout)
+        self.assertEqual(
+            body,
+            {
+                "confirmed": True,
+                "already": False,
+                "replayed": False,
+                "seq": 1,
+                "status": "claimed",
+                "stage": "draft",
+                "receipt": "confirmed",
+            },
+        )
+        again = self.notes("confirm", "--json")
+        self.assertTrue(json.loads(again.stdout)["already"])
+        self.assertEqual(self.claims(), 1)
+
+    def test_confirm_seq_selects_one_batch_and_rejects_a_foreign_receipt(self):
+        self.claim_once()
+        missing = self.notes("confirm", "--seq", "9")
+        self.assertEqual(missing.returncode, 3, missing.stdout + missing.stderr)
+        wakeup._write(
+            self.review / wakeup.RECEIPT_FILE,
+            {
+                "version": wakeup.SCHEMA,
+                "items": {
+                    "handoff:1:draft": {
+                        "bindingId": "99999999-9999-4999-8999-999999999999",
+                        "at": "2026-01-01T00:00:00Z",
+                        "harness": "Codex",
+                        "sessionId": "other",
+                    }
+                },
+            },
+        )
+        refused = self.notes("confirm", "--seq", "1")
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "unconfirmed")
+        self.assertEqual(self.claims(), 1)
+
+    def test_ambiguous_confirm_exits_5_until_seq_is_named(self):
+        self.claim_once("Synthetic first")
+        doc = store.handoff_load(self.review)
+        extra = {**doc["items"][0], "seq": 2, "status": "claimed", "message": "Synthetic second"}
+        doc["items"].append(extra)
+        doc["seq"] = 2
+        (self.review / store.HANDOFF_FILE).write_text(json.dumps(doc), encoding="utf-8")
+        ambiguous = self.notes("confirm")
+        self.assertEqual(ambiguous.returncode, 5, ambiguous.stdout + ambiguous.stderr)
+        named = self.notes("confirm", "--seq", "2")
+        self.assertEqual(named.returncode, 0, named.stdout + named.stderr)
+        self.assertIn("Synthetic second", named.stdout)
+        self.assertEqual(self.claims(), 1)
+        self.assertIsNone(wakeup.session_receipt(self.review, self.binding, 1, "draft"))
+        self.assertIsNotNone(wakeup.session_receipt(self.review, self.binding, 2, "draft"))
+
+    def test_three_batches_keep_order_and_stop_at_the_requested_review(self):
+        store.handoff_submit(self.review, "Batch one", target="review")
+        first = self.notes("wait", "--timeout", "2", "--interval", "0.1")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        store.handoff_submit(self.review, "Batch two")
+        blocked = self.notes("wait", "--timeout", "0.4", "--interval", "0.1")
+        self.assertEqual(blocked.returncode, 3, blocked.stdout + blocked.stderr)
+        self.assertEqual(self.statuses(), ["claimed", "pending"])
+        self.assertEqual(self.notes("confirm").returncode, 0)
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "processing")
+        drafted = self.notes("done", "--seq", "1", "--summary", "stopped for review")
+        self.assertEqual(drafted.returncode, 0, drafted.stdout + drafted.stderr)
+        self.assertEqual(self.statuses(), ["drafted", "pending"])
+        forbidden = self.notes("done", "--seq", "1", "--final")
+        self.assertNotEqual(forbidden.returncode, 0)
+        self.assertEqual(self.status_of(1), "drafted")
+        second = self.notes("wait", "--timeout", "2", "--interval", "0.1")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("Batch two", second.stdout)
+        store.handoff_submit(self.review, "Batch three")
+        self.assertEqual(self.statuses(), ["drafted", "claimed", "pending"])
+        still_busy = self.notes("wait", "--timeout", "0.4", "--interval", "0.1")
+        self.assertEqual(still_busy.returncode, 3, still_busy.stdout + still_busy.stderr)
+        self.assertEqual(self.status_of(3), "pending")
+        self.assertEqual(self.notes("confirm").returncode, 0)
+        self.assertEqual(self.notes("done", "--seq", "2", "--summary", "two").returncode, 0)
+        third = self.notes("wait", "--timeout", "2", "--interval", "0.1")
+        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
+        self.assertIn("Batch three", third.stdout)
+        self.assertEqual(self.claims(), 3)
+        store.handoff_request_review(self.review, 1, "please check")
+        self.assertEqual(self.status_of(1), "review")
+        still = self.notes("wait", "--timeout", "0.4", "--interval", "0.1")
+        self.assertEqual(still.returncode, 3, still.stdout + still.stderr)
+        self.assertEqual(self.status_of(1), "review")
+        self.assertEqual(self.status_of(3), "claimed")
+        self.assertEqual(self.notes("confirm").returncode, 0)
+        self.assertEqual(self.notes("done", "--seq", "3", "--summary", "three").returncode, 0)
+        review = self.notes("wait", "--timeout", "2", "--interval", "0.1")
+        self.assertEqual(review.returncode, 0, review.stdout + review.stderr)
+        self.assertEqual(self.status_of(1), "reviewing")
+        confirmed = self.notes("confirm")
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout + confirmed.stderr)
+        self.assertIn("please check", confirmed.stdout)
+        self.assertEqual(self.status_of(1), "reviewing")
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "processing")
+        self.assertEqual(self.claims(), 4)
+
+    def test_review_claim_stays_unconfirmed_until_its_own_receipt(self):
+        store.handoff_submit(self.review, "Synthetic draft", target="review")
+        claimed = self.notes("wait", "--timeout", "2", "--interval", "0.1")
+        self.assertEqual(claimed.returncode, 0, claimed.stdout + claimed.stderr)
+        draft = self.notes("confirm", "--json")
+        self.assertEqual(draft.returncode, 0, draft.stdout + draft.stderr)
+        self.assertFalse(json.loads(draft.stdout)["already"])
+        self.assertEqual(self.notes("done", "--seq", "1", "--summary", "stopped for review").returncode, 0)
+        store.handoff_request_review(self.review, 1, "please check the review stage")
+        reviewing = self.notes("wait", "--timeout", "2", "--interval", "0.1")
+        self.assertEqual(reviewing.returncode, 0, reviewing.stdout + reviewing.stderr)
+        self.assertEqual(self.status_of(1), "reviewing")
+        gap = wakeup.receiver_status(self.review)
+        self.assertEqual(
+            (gap["state"], gap["receipt"], gap.get("recovery"), gap["seq"]),
+            ("unconfirmed", "unconfirmed", "confirm", 1),
+        )
+        again = self.notes("confirm", "--json")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        body = json.loads(again.stdout)
+        self.assertFalse(body["already"])
+        self.assertEqual((body["stage"], body["status"]), ("review", "reviewing"))
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "processing")
+        stored = wakeup._receipts(self.review)["items"]
+        self.assertIn("handoff:1:draft", stored)
+        self.assertIn("handoff:1:review", stored)
+        self.assertNotIn("handoff:1", stored)
+        repeat = self.notes("confirm", "--json")
+        self.assertTrue(json.loads(repeat.stdout)["already"])
+        self.assertEqual(self.claims(), 2)
+
+    def test_killed_claim_is_continued_by_confirm_and_one_listener_returns(self):
+        store.handoff_submit(self.review, "Synthetic after kill")
+        proc = subprocess.Popen(
+            self.wait_cmd("--timeout", "5", "--interval", "0.1"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=CLEAN_ENV,
+        )
+        self.addCleanup(self.reap, proc)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.batch()["status"] != "claimed":
+            time.sleep(0.05)
+        self.assertEqual(self.batch()["status"], "claimed")
+        if proc.poll() is None:
+            os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "unconfirmed")
+        confirmed = self.notes("confirm")
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout + confirmed.stderr)
+        self.assertIn("Synthetic after kill", confirmed.stdout)
+        self.assertEqual(self.claims(), 1)
+        self.assertEqual(self.notes("done", "--seq", "1", "--summary", "continued").returncode, 0)
+        listener_proc = subprocess.Popen(
+            self.ensure_cmd(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=CLEAN_ENV
+        )
+        self.addCleanup(self.reap, listener_proc)
+        self.wait_until_listening(listener_proc)
+        duplicate = self.notes("ensure-wait", "--timeout", "1")
+        self.assertEqual(duplicate.returncode, 10, duplicate.stdout + duplicate.stderr)
+        state, pids = listener.listener_state(self.review, self.binding)
+        self.assertEqual(state, "alive")
+        self.assertEqual(pids, [listener_proc.pid])
+
+    def test_stop_stays_stopped_and_rebinding_blocks_the_old_session(self):
+        self.claim_once("Synthetic rebound")
+        review_stop.begin(self.review)
+        stopped = self.notes("ensure-wait", "--timeout", "1")
+        self.assertEqual(stopped.returncode, 4, stopped.stdout + stopped.stderr)
+        self.assertEqual(self.notes("confirm").returncode, 4)
+        self.assertFalse((self.review / wakeup.RECEIPT_FILE).exists())
+        review_stop.start(self.review)
+        self.assertEqual(self.notes("confirm").returncode, 0)
+        self.assertEqual(self.notes("done", "--seq", "1", "--summary", "done").returncode, 0)
+        wakeup.bind_wait(self.review, "Codex", "session-b", replace=True)
+        store.handoff_submit(self.review, "Synthetic for the new session")
+        old = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "notes.py"),
+                "claim",
+                str(self.review),
+                "--harness",
+                HARNESS,
+                "--session",
+                SESSION,
+            ],
+            capture_output=True,
+            text=True,
+            env=CLEAN_ENV,
+            timeout=30,
+        )
+        self.assertEqual(old.returncode, 2, old.stdout + old.stderr)
+        old_confirm = self.notes("confirm")
+        self.assertEqual(old_confirm.returncode, 2, old_confirm.stdout + old_confirm.stderr)
+        new = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "notes.py"),
+                "wait",
+                str(self.review),
+                "--timeout",
+                "2",
+                "--interval",
+                "0.1",
+                "--harness",
+                "Codex",
+                "--session",
+                "session-b",
+            ],
+            capture_output=True,
+            text=True,
+            env=CLEAN_ENV,
+            timeout=30,
+        )
+        self.assertEqual(new.returncode, 0, new.stdout + new.stderr)
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "unconfirmed")
+        taken = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "notes.py"),
+                "confirm",
+                str(self.review),
+                "--harness",
+                "Codex",
+                "--session",
+                "session-b",
+            ],
+            capture_output=True,
+            text=True,
+            env=CLEAN_ENV,
+            timeout=30,
+        )
+        self.assertEqual(taken.returncode, 0, taken.stdout + taken.stderr)
+        self.assertEqual(wakeup.receiver_status(self.review)["state"], "processing")
+        self.assertEqual(self.notes("confirm").returncode, 2)
+
+    def write_desktop_binding(self):
+        binding = {
+            "version": wakeup.SCHEMA,
+            "adapter": "codex-desktop",
+            "bindingId": "11111111-1111-4111-8111-111111111111",
+            "reviewId": "3" * 16,
+            "reviewDir": str(self.review.resolve()),
+            "threadId": "22222222-2222-4222-8222-222222222222",
+            "socketPath": str((self.review / "missing.sock").resolve()),
+            "boundAt": "2026-01-01T00:00:00Z",
+        }
+        wakeup._write(self.review / wakeup.BINDING_FILE, binding)
+        return binding
+
+    def record_delivery(self, binding, state, **fields):
+        wakeup._record(
+            self.review,
+            wakeup._key(binding, "handoff", 1),
+            {"bindingId": binding["bindingId"], "seq": 1, "event": "handoff", "state": state, **fields},
+        )
+
+    def statuses(self):
+        return [item["status"] for item in store.handoff_load(self.review)["items"]]
+
+    def status_of(self, seq):
+        return next(item["status"] for item in store.handoff_load(self.review)["items"] if item["seq"] == seq)
+
+    def wait_cmd(self, *args):
+        return [
+            sys.executable,
+            str(SCRIPTS / "notes.py"),
+            "wait",
+            *args,
+            str(self.review),
+            "--harness",
+            HARNESS,
+            "--session",
+            SESSION,
+        ]
+
+    def ensure_cmd(self):
+        return [
+            sys.executable,
+            str(SCRIPTS / "notes.py"),
+            "ensure-wait",
+            str(self.review),
+            "--harness",
+            HARNESS,
+            "--session",
+            SESSION,
+        ]
+
+    def wait_until_listening(self, proc):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state, pids = listener.listener_state(self.review, self.binding)
+            if state == "alive" and proc.pid in pids:
+                return
+            self.assertIsNone(proc.poll(), "ensure-wait exited before it became the listener")
+            time.sleep(0.05)
+        self.fail(listener.listener_state(self.review, self.binding))
+
+    def reap(self, proc):
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, ValueError):
+            proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

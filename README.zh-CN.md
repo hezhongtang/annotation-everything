@@ -180,6 +180,7 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 | `wakeup.py bind` / `status` / `check` / `ack` / `unbind` | 绑定接收 harness 与会话、查看身份与状态；Codex 桌面使用事件接收，其他 harness 可用 `--adapter wait`；显式交接用 `bind --replace`，处理中批次先收尾 |
 | `notes.py wait` / `claim` | 等待或领取任务；`--events analysis` 显式接收分析，默认不领取分析，也不能越过更早轮次。`--round N` 须带此开关，`--seq N` 只指批次，所有筛选均受全局队首约束 |
 | `notes.py ensure-wait <审阅目录> --harness H --session S` | 每次开始或继续服务后在绑定会话里运行。已有存活的等待进程时立即返回（退出码 10）；缺失、过期或已退出时由本进程成为认领型 `wait`。已停止、绑定不符或处理中的批次不接管 |
+| `notes.py confirm <审阅目录> --harness H --session S` | 等待型绑定每次领取成功后，在同一会话写下这一阶段的接手回执。重印这一批的办理说明，不重新领取。复核再次领取后再写一次。已领取而输出无人读取时用它续办。桌面事件改用 `wakeup.py ack` |
 | `notes.py analysis <审阅目录> --round N --json` / `analysis-writeback <审阅目录> --round N --base-rev R --proposals 文件` | 读取轮次上下文 / 写回 JSON 结构提议列表或含提议、假设、事实、批注更新和死局的对象；`-` 从标准输入读取，写回须匹配领取时基线 |
 | `notes.py suggest-analysis <审阅目录> <批注标识> --reason 原因` | 给未处理批注加「建议展开分析」提示，由审阅人决定是否发起 |
 | `notes.py analysis-check <审阅目录> --json` | 只读各分析当前线的有效结论与待确认信息，没有活动轮次也可读取 |
@@ -336,11 +337,11 @@ Markdown 的第一行是格式标记（`<!-- annotation-everything export v1 lan
 
 目前支持简体中文与英文。英文地区标签共用英文资源；`zh` / `zh-Hans` 映射到简体中文，不承诺繁体或其他语言。浏览器保存的选择优先于审阅默认值，`auto` 按浏览器语言偏好顺序匹配、不支持时回退英文。省略设置的新审阅和旧命令保持中文。界面、材料和批注语言相互独立，切换语言保留草稿与待补传改动。
 
-页面将「服务已连接」和「接收方已绑定」分开展示，常显 harness、会话短标识与等待／处理状态。停止等待保留绑定，不自动切换接收方；显式交接前先完成处理中批次。首次配置和切换会话见[接收方绑定与交接](skill/annotation-everything/references/receiver-binding.zh-CN.md)。
+页面将「服务已连接」和「接收方已绑定」分开展示，常显 harness、会话短标识与等待、处理、接手未确认或接收不可用。停止等待保留绑定，不自动切换接收方；显式交接前先完成处理中批次。领取本身不是接手回执。首次配置和切换会话见[接收方绑定与交接](skill/annotation-everything/references/receiver-binding.zh-CN.md)。
 
 服务模式可以实际提交，由已启动的等待机制或钩子接收；是否自动唤醒 Agent 取决于宿主支持。Codex 桌面可由 Agent 运行 `wakeup.py bind 审阅目录` 保存当前聊天绑定；此后正常启动或重启 `serve.py` 都会恢复事件接入。页面区分“已投递”和“聊天已确认接手”，用户无需修改 Codex 配置。适配边界与空闲验收见[Agent 机制](skill/annotation-everything/references/agent-mechanisms.zh-CN.md#codex-桌面审阅级事件接入)。直接打开 `index.html` 时，只提供浏览器批注、复制和导出，需导入后交给 Agent。JSON 保留完整批注结构与审阅身份；Markdown 不保留 id、页面键、时间戳或处理批次，并有旧文法的文本限制，详见[格式说明](skill/annotation-everything/references/formats.md)。[交付验收记录](docs/locale-delivery.zh-CN.md)列出三种语言组合的完整流程、兼容矩阵、验证环境与限制。
 
-[Codex 空闲唤醒验收](docs/codex-delivery.zh-CN.md)记录隔离合成网页的两次真实空闲提交、普通重启恢复及适配限制。
+[Codex 空闲唤醒验收](docs/codex-delivery.zh-CN.md)记录隔离合成网页的两次真实空闲提交、普通重启恢复及适配限制。[接手回执验收](docs/session-receipt-acceptance.zh-CN.md)记录自动化覆盖的状态和尚未在真实宿主上验证的唤醒。
 
 <details>
 <summary><b>双语界面与交换格式的覆盖范围</b></summary>
