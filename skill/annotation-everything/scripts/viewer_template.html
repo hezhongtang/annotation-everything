@@ -1120,7 +1120,8 @@ async function toggleFocus(on=!focusMode){
     catch(error){/* Fullscreen API 不可用时保留覆盖窗口的 CSS 专注模式。 */}
     if(!focusMode&&document.fullscreenElement){try{await document.exitFullscreen()}catch(error){}}
   }else{
-    applyFocus(false);keepFocusOnExit=false;
+    // 主动退出时先放下原生全屏标记：fullscreenchange 会晚一帧到，届时可能已经重新进入。
+    applyFocus(false);keepFocusOnExit=false;nativeFocus=false;
     if(document.fullscreenElement){try{await document.exitFullscreen()}catch(error){}}
   }
 }
@@ -3052,6 +3053,8 @@ document.addEventListener("pointerdown",e=>{if(!$("selbar").contains(e.target)&&
   if(!$("stylemenu").contains(e.target)&&e.target.id!=="styleBtn"&&!e.target.closest("#styleBtn"))closeStyleMenu()});
 document.addEventListener("mousedown",e=>{pptxDown=e.button===0?{x:e.clientX,y:e.clientY}:null});   // PPT 元素点击：区分单击与拖动/拖选
 document.addEventListener("mouseup",e=>{
+  // 点演示工具栏只是切换工具。稿件里留下的旧选区不能因此把选区条再弹出来，否则 R / B / M 会被选区快捷键接走。
+  if($("presenterBar").contains(e.target))return;
   if(Presenter.getTool()!=="off"&&$("slide").contains(e.target))return;
   if($("selbar").contains(e.target)||$("repbox").contains(e.target)||markMode)return;
   const got=selectedText(e);
@@ -6025,6 +6028,10 @@ const Presenter=(()=>{
   $("presenterNext").onclick=()=>go(i+1);
   $("presenterExit").onclick=()=>toggleFocus(false);
   picker.onclick=()=>menu.hidden?openMenu():closeMenu();
+  // 款式菜单的外点关闭挂在捕获阶段，会比演示层更早执行。先记下这一下开始时有没有浮层，
+  // 否则菜单先被关掉，演示层再问 focusLayerOpen() 时已经是假，画笔会留下一个圆点。
+  let dismissPointer=false;
+  document.addEventListener("pointerdown",()=>{dismissPointer=focusLayerOpen()},true);
   document.addEventListener("pointerdown",e=>{
     if(!menu.hidden&&!picker.contains(e.target)&&!menu.contains(e.target))closeMenu();
   },true);
@@ -6092,6 +6099,9 @@ const Presenter=(()=>{
   }
   layer.addEventListener("pointerdown",e=>{
     if(!active||tool==="off"||gesture||e.button!==0||e.isPrimary===false)return;
+    // 这一下是在关浮层（选区条、批注预览、说明、指针款式菜单）。画笔不该顺手留下一个永久圆点。
+    // dismissPointer 记的是捕获阶段开始时的状态：款式菜单会在那之前被关掉。
+    if(focusLayerOpen()||dismissPointer)return;
     const point=clientToNorm(e.clientX,e.clientY);
     if(!point.inside)return;
     trackPointer(e);e.preventDefault();layer.setPointerCapture(e.pointerId);
@@ -6274,14 +6284,23 @@ const Presenter=(()=>{
       const mark=box(start,point),full=Presenter.normToCanvas({x:1,y:1},Presenter.getCanvas("marks"));draft=start=null;
       if(mark.w*full.x>=4||mark.h*full.y>=4)add(mark);   // 手抖出的小框不算：宽、高都不到 4 CSS px 就丢弃
       draw();Presenter.syncToolbar()},   // 「清除本页」是否可用取决于本页有没有标记
-    onGestureCancel(){draft=start=null;draw()},
+    onGestureCancel({reason,point}){
+      // 移动时左键已经松开，但页面没收到松手：这一笔按松手提交，不整笔丢掉。
+      if(reason==="buttons"&&start){
+        const mark=box(start,point),full=Presenter.normToCanvas({x:1,y:1},Presenter.getCanvas("marks"));
+        draft=start=null;
+        if(mark.w*full.x>=4||mark.h*full.y>=4)add(mark);
+        draw();Presenter.syncToolbar();return}
+      draft=start=null;draw()},
     iconSvg:`<svg ${ICON} stroke-width="1.3"><rect x="4.5" y="5.5" width="11" height="9"/><g fill="currentColor" stroke="none">`
       +[[4.5,5.5],[15.5,5.5],[4.5,14.5],[15.5,14.5]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="1.9"/>`).join("")+"</g></svg>"});
   Presenter.registerTool({id:"pen",key:"b",labelKey:"viewer.presenter.pen",titleKey:"viewer.presenter.penTitle",cursor:DOT_CURSOR,
     onGestureStart({point}){draft={kind:"pen",points:[]};addPoint(draft,point);draw()},
     onGestureMove({point}){addPoint(draft,point);draw()},
     onGestureEnd({point}){addPoint(draft,point);add(draft);draft=null;draw();Presenter.syncToolbar()},
-    onGestureCancel(){draft=null;draw()},
+    onGestureCancel({reason,point}){
+      if(reason==="buttons"&&draft){addPoint(draft,point);add(draft);draft=null;draw();Presenter.syncToolbar();return}
+      draft=null;draw()},
     iconSvg:`<svg ${ICON} stroke-width="1.5" stroke-linecap="round"><g transform="rotate(45 10 10)">`
       +'<rect x="7.8" y="2.5" width="4.4" height="10" rx="1"/><path d="M7.8 12.5 10 16.6l2.2-4.1"/></g></svg>'});
   Presenter.registerAction({id:"clear-page",labelKey:"viewer.presenter.clearPage",titleKey:"viewer.presenter.clearPageTitle",

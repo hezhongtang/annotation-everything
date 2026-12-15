@@ -206,6 +206,47 @@ def _source() -> str:
     return TEMPLATE.read_text(encoding="utf-8")
 
 
+# 宿主提供或只在注释、样式字符串里出现的大写词，不是页面自己声明的常量。
+_HOST_CONSTANTS = {
+    "JSON",
+    "CSS",
+    "URL",
+    "DOM",
+    "HTML",
+    "HTTP",
+    "GET",
+    "POST",
+    "PATCH",
+    "DELETE",
+    "SELECT",
+    "INPUT",
+    "TEXTAREA",
+    "CJK",
+    "CSP",
+    "ROOTFS",
+    "API",
+    "HOME",
+    "PPT",
+}  # PPT 是格式名，只出现在注释与样式字符串里；页面常量是已声明的 PPTX
+
+
+def _undeclared_constants(script: str) -> list[str]:
+    """列出脚本里用到却没声明的大写常量名。"""
+    # 脚本字符串里的 SVG 路径数据（如 d="M11.5 7.75v4.5"）是「命令字母 + 数字」，不是常量。
+    # 只去掉不含插值的路径；带 ${…} 的属性仍参与扫描。
+    script = re.sub(r'\bd="[^"$]*"', 'd=""', script)
+    declared: set[str] = set()
+    for stmt in re.findall(r"\b(?:const|let|var)\s+([^;]+);", script):
+        for part in stmt.split(","):
+            head = re.match(r"\s*([A-Za-z_$][A-Za-z0-9_$]*)", part)
+            if head:
+                declared.add(head.group(1))
+    declared |= set(re.findall(r"\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)", script))
+    declared |= set(re.findall(r"__([A-Z_]+)__", script))
+    used = set(re.findall(r"\b([A-Z][A-Z0-9_]{2,})\b", script))
+    return sorted(used - declared - _HOST_CONSTANTS)
+
+
 class CatalogTests(unittest.TestCase):
     """#30 要用的消息在两种语言里都齐，英文不含中文。"""
 
@@ -686,37 +727,17 @@ class OfflineHintTests(unittest.TestCase):
         """改名后漏改引用只是运行时的 ReferenceError，端到端才暴露，太贵；这里提前查。"""
         # 只扫描脚本；页面的内联 SVG 路径（如 M12）不是 JavaScript 常量。
         source = _between(_source(), "<script>", "</script>")
-        declared: set[str] = set()
-        for stmt in re.findall(r"\b(?:const|let|var)\s+([^;]+);", source):
-            for part in stmt.split(","):
-                head = re.match(r"\s*([A-Za-z_$][A-Za-z0-9_$]*)", part)
-                if head:
-                    declared.add(head.group(1))
-        declared |= set(re.findall(r"\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)", source))
-        declared |= set(re.findall(r"__([A-Z_]+)__", source))
-        used = set(re.findall(r"\b([A-Z][A-Z0-9_]{2,})\b", source))
-        host = {
-            "JSON",
-            "CSS",
-            "URL",
-            "DOM",
-            "HTML",
-            "HTTP",
-            "GET",
-            "POST",
-            "PATCH",
-            "DELETE",
-            "SELECT",
-            "INPUT",
-            "TEXTAREA",
-            "CJK",
-            "CSP",
-            "ROOTFS",
-            "API",
-            "HOME",
-            "PPT",
-        }  # PPT 是格式名，只出现在注释与样式字符串里；页面常量是已声明的 PPTX
-        self.assertEqual(sorted(used - declared - host), [], "页面里用了没声明的常量，跑起来会是 ReferenceError")
+        self.assertEqual(_undeclared_constants(source), [], "页面里用了没声明的常量，跑起来会是 ReferenceError")
+
+    def test_constant_guard_skips_svg_path_data_but_flags_real_constants(self):
+        """脚本字符串里的 SVG 路径（如 M11）不算常量；真正漏声明的常量仍要报出来。"""
+        script = (
+            "const KNOWN_TABLE={};\n"
+            'const icon=\'<rect width="11"/><path d="M11.5 7.75v4.5"/>\';\n'
+            'const dyn=`<path d="M${MISSING_SIZE} 0"/>`;\n'
+            "KNOWN_TABLE.x=MISSING_TABLE;\n"
+        )
+        self.assertEqual(_undeclared_constants(script), ["MISSING_SIZE", "MISSING_TABLE"])
 
     def test_locale_switch_refreshes_in_flight_controls(self):
         """风格优化、标注模式、删除待确认和连接徽标进行中切语言，都要按当前语言重刷。"""

@@ -180,6 +180,58 @@ class PresenterMarksGestureTests(unittest.TestCase):
             BOX=self.BOX,
         )
 
+    def test_missing_pointerup_still_keeps_the_rect(self):
+        # 移动事件里左键已经松开，但没收到 pointerup：按松手提交，不把整笔丢掉。
+        _marks(
+            """
+            focusMode=true; Presenter.syncFocus(); fit(); Presenter.setTool("rect");
+            const layer=sr.getElementById("ae-presenter-layer");
+            layer.dispatch("pointerdown",{clientX:300,clientY:162.5});
+            layer.dispatch("pointermove",{clientX:700,clientY:387.5});
+            layer.dispatch("pointermove",{clientX:700,clientY:387.5,buttons:0});
+            assert.deepEqual(marksVisible(),[BOX],"左键已松开时，这一框按松手留下");
+            layer.dispatch("pointerup",{clientX:700,clientY:387.5});
+            assert.deepEqual(marksVisible(),[BOX],"随后迟到的松手不另画一框");
+            """,
+            BOX=self.BOX,
+        )
+
+    def test_pen_click_while_overlay_is_open_leaves_no_dot(self):
+        _marks(
+            """
+            focusMode=true; Presenter.syncFocus(); fit(); Presenter.setTool("pen");
+            const layer=sr.getElementById("ae-presenter-layer");
+            $("pinpop").classList.add("on");
+            layer.dispatch("pointerdown",{clientX:300,clientY:162.5});
+            layer.dispatch("pointerup",{clientX:300,clientY:162.5});
+            assert.deepEqual(marksVisible(),[],"浮层还开着时，点稿件只是关浮层，不留圆点");
+            $("pinpop").classList.remove("on");
+            layer.dispatch("pointerdown",{clientX:300,clientY:162.5});
+            layer.dispatch("pointerup",{clientX:300,clientY:162.5});
+            assert.deepEqual(marksVisible(),[["dot",200,112.5,2.5,"#ff354b"]],"浮层关掉之后，单击仍留下圆点");
+            """,
+        )
+
+    def test_pen_click_that_closes_the_style_menu_leaves_no_dot(self):
+        # 款式菜单在捕获阶段先关掉。测试按这个顺序派发：先 document，再图层。
+        _marks(
+            """
+            focusMode=true; Presenter.syncFocus(); fit(); Presenter.setTool("pen");
+            const layer=sr.getElementById("ae-presenter-layer");
+            Presenter.openMenu();
+            assert.ok(Presenter.isMenuOpen());
+            document.dispatch("pointerdown",{target:layer,clientX:300,clientY:162.5});
+            layer.dispatch("pointerdown",{clientX:300,clientY:162.5});
+            layer.dispatch("pointerup",{clientX:300,clientY:162.5});
+            assert.ok(!Presenter.isMenuOpen());
+            assert.deepEqual(marksVisible(),[],"点稿件关掉指针款式菜单时不留圆点");
+            document.dispatch("pointerdown",{target:layer,clientX:500,clientY:275});
+            layer.dispatch("pointerdown",{clientX:500,clientY:275});
+            layer.dispatch("pointerup",{clientX:500,clientY:275});
+            assert.deepEqual(marksVisible(),[["dot",400,225,2.5,"#ff354b"]],"菜单关掉之后，单击仍留下圆点");
+            """,
+        )
+
     def test_pen_drag_leaves_a_freehand_red_5px_round_line(self):
         _marks(
             """
@@ -226,6 +278,12 @@ class PresenterMarksGestureTests(unittest.TestCase):
               layer.dispatch("pointerup",{clientX:700,clientY:387.5});
               assert.deepEqual(marksVisible(),[],"中断的那一笔不留笔迹，迟到的松手也不补画");
             }
+            focusMode=true; Presenter.syncFocus(); fit(); Presenter.setTool("pen");
+            layer.dispatch("pointerdown",{clientX:300,clientY:162.5});
+            layer.dispatch("pointermove",{clientX:700,clientY:387.5});
+            layer.dispatch("pointermove",{clientX:700,clientY:387.5,buttons:0});
+            assert.deepEqual(marksVisible(),[["line",[[200,112.5],[600,337.5]],"#ff354b",5,"round","round"]],
+              "左键已松开时，这一笔按松手留下");
             """,
         )
 

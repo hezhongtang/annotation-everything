@@ -65,7 +65,7 @@ def _run_presenter_program(parts: list[tuple[str, str]], setup: str, expression:
       before(node){node.nextElementSibling=this}
       append(...children){this.children.push(...children)}
       replaceChildren(...children){this.children=children}
-      contains(node){return node===this||this.children.includes(node)}
+      contains(node){return node===this||this.children.some(child=>child===node||(child.contains&&child.contains(node)))}
       addEventListener(type,fn){(this.handlers[type]??=[]).push(fn)}
       dispatch(type,extra={}){
         const e={target:this,button:0,pointerId:1,preventDefault(){this.defaultPrevented=true},
@@ -117,6 +117,10 @@ def _run_presenter_program(parts: list[tuple[str, str]], setup: str, expression:
     const syncPair=()=>{};
     const chooseStyle=scope=>sideEffects.styleChosen.push(scope),selAction=act=>sideEffects.selActions.push(act);
     const setMarkMode=on=>{if(on)Presenter.setTool('off');markMode=on};
+    function focusLayerOpen(){
+      return !!document.querySelector('.modal.on,#skillList.on,#selbar.on,#repbox.on,#pinpop.on,#stylemenu.on')
+        ||(typeof Presenter!=='undefined'&&Presenter.isMenuOpen())||markMode||focusComposer;
+    }
     const go=k=>{i=k;Presenter.syncPage()};
     """
 
@@ -338,6 +342,66 @@ class PresenterStateMachineAndShortcutsTests(unittest.TestCase):
             assert.equal(Presenter.getTool(),"off");
             """,
             ("function openComposer(", '$("focusBtn").onclick='),
+        )
+
+    def test_late_native_exit_event_does_not_close_reentered_focus(self):
+        # 浏览器先清空 fullscreenElement，下一帧才派发 fullscreenchange。
+        # 用户点「退出全屏」后立刻按 F，晚到的退出事件不能把刚进入的专注模式关掉。
+        _check_contract(
+            """
+            let finishEnter=null;
+            document.documentElement.requestFullscreen=()=>new Promise(resolve=>{
+              finishEnter=()=>{document.fullscreenElement=document.documentElement;document.dispatch("fullscreenchange");resolve()};
+            });
+            document.exitFullscreen=async()=>{document.fullscreenElement=null};
+            const entering=toggleFocus(true);
+            finishEnter();await entering;
+            assert.ok(focusMode&&!$("presenterBar").hidden);
+            await toggleFocus(false);
+            assert.ok(!focusMode&&document.fullscreenElement===null);
+            const reentering=toggleFocus(true);
+            assert.ok(focusMode);
+            document.dispatch("fullscreenchange");
+            assert.ok(focusMode&&!$("presenterBar").hidden,"晚到的退出事件关掉了重新进入的专注模式");
+            finishEnter();await reentering;
+            assert.ok(focusMode&&!$("presenterBar").hidden);
+            // 浏览器自己退出原生全屏（例如系统快捷键）时，仍然一起退出专注模式。
+            document.fullscreenElement=null;document.dispatch("fullscreenchange");
+            assert.ok(!focusMode&&$("presenterBar").hidden);
+            """,
+            ("function openComposer(", '$("focusBtn").onclick='),
+        )
+
+    def test_toolbar_mouseup_does_not_reopen_an_existing_text_selection(self):
+        # 稿件里还有旧选区时，点工具栏只切换工具，不能把选区条再弹出来接走 R / B / M。
+        _run_presenter_program(
+            [
+                (CORE_START, CORE_END),
+                (
+                    'document.addEventListener("mouseup",e=>{',
+                    "// 报告 ↔ 讲稿对应句",
+                ),
+            ],
+            """
+            const selectedText=()=>({text:"合成标题",from:"报告"});
+            const setQuote=()=>{},docxBlocked=()=>false,pptxBlocked=()=>false;
+            const docxReadonly=()=>null,docxQuoteAnchor=()=>null,pptxQuoteAnchor=()=>null;
+            const findCounterpart=()=>null,updatePairText=()=>{};
+            let quote="",quoteDocx=null,quotePptx=null,PPTX=false,selShown=0;
+            function showSelbar(){selShown++;$("selbar").classList.add("on")}
+            const assert=require("assert").strict;
+            """,
+            """
+            focusMode=true; Presenter.syncFocus();
+            $("presenterToolSlot").append($("presenterPointerBtn"));
+            $("presenterBar").append($("presenterToolSlot"));
+            document.dispatch("mouseup",{target:$("presenterPointerBtn"),clientX:20,clientY:20});
+            assert.equal(selShown,0,"点演示工具栏重新弹出了选区条");
+            assert.ok(!$("selbar").classList.contains("on"));
+            document.dispatch("mouseup",{target:$("slide"),clientX:400,clientY:300});
+            assert.equal(selShown,1,"在稿件上松开仍应弹出选区条");
+            return true;
+            """,
         )
 
 

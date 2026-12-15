@@ -666,8 +666,8 @@ def presenter_trail_checks(page):
     # 退出全屏再进入：拖线不恢复。
     draw(y1)
     bar.get_by_role("button", name="退出全屏").click()
-    # 退出会先摘掉专注样式，再等原生全屏的 fullscreenchange。样式一消失就按 F，
-    # 迟到的退出事件会把刚进入的专注模式再次关掉。
+    # 等原生全屏真正退出后再按 F，重新进入仍走原生全屏。主动退出后晚一帧到的
+    # fullscreenchange 由页面忽略，见 test_late_native_exit_event_does_not_close_reentered_focus。
     ok(
         wait_dom(page, "() => !document.fullscreenElement", 3)
         and not page.evaluate("document.body.classList.contains('focus-mode')")
@@ -1041,6 +1041,14 @@ def presenter_marks_checks(page, review):
     pen.click()
     rect.click()
     ok(marks_ink(page)["ink"] == 0 and pressed() == ["false", "true", "false"], "点击工具栏按钮不绘图")
+    rect.click()
+    drag_select(page, page.locator("#host h1").first)
+    ok(page.is_visible("#selbar"), "关掉绘制工具后，稿件上仍能拖出文字选区")
+    rect.click()
+    ok(
+        page.is_hidden("#selbar") and page.is_hidden("#repbox") and pressed() == ["false", "true", "false"],
+        "有旧选区时点击工具栏不重新弹出选区条",
+    )
 
     box = page.locator("#host #ae-stage").bounding_box()
     drag([(0.7, 0.7), (0.25, 0.3)])
@@ -1087,6 +1095,14 @@ def presenter_marks_checks(page, review):
         and pen_cursor.startswith('url("data:image/svg+xml,')
         and pen_cursor.endswith('") 10 10, crosshair'),
         "B 选中画笔，稿件上换成圆点光标",
+    )
+    before_menu = marks_ink(page)
+    page.click("#presenterStyleBtn")
+    ok(page.locator("#presenterStyleMenu").is_visible(), "画笔开启时可以打开指针款式菜单")
+    page.mouse.click(*at(0.50, 0.20))
+    ok(
+        page.locator("#presenterStyleMenu").is_hidden() and same_marks(marks_ink(page), before_menu),
+        "点稿件关掉指针款式菜单时不留下圆点",
     )
     drag([(0.15, 0.78), (0.15, 0.92), (0.35, 0.8), (0.5, 0.92), (0.65, 0.8)])
     x, y = at(0.85, 0.15)
@@ -1232,6 +1248,112 @@ def presenter_marks_checks(page, review):
     page.remove_listener("console", on_console)
     if not page.evaluate("FILE"):
         ok(disk_notes(review) == disk_before, "画框、书写和清除本页都没有改动落盘批注")
+    presenter_combined_checks(page, review)
+
+
+def presenter_combined_checks(page, review):
+    """#245 组合验证：#247 的拖线与 #248 的按页标记同处一页。
+
+    画框和书写后按 M 拖线：拖线自己淡出，框与笔迹还在；翻页返回后框与笔迹仍在；
+    第二页画框后回第一页「清除本页」，只清掉第一页，第二页与正式批注不变。
+    拖线在不在取页面截图的像素，演示标记取标记画布的读数。结束时停在第一页、全屏内、工具全关。
+    """
+    bar = page.get_by_role("toolbar", name="演示工具栏")
+    pointer = bar.get_by_role("button", name="演示指针", exact=True)
+    clear = bar.get_by_role("button", name="清除本页", exact=True)
+    served = page.url.startswith("http")
+
+    def at(fx, fy):
+        box = page.locator("#host #ae-stage").bounding_box()
+        return box["x"] + box["width"] * fx, box["y"] + box["height"] * fy
+
+    def redness(fx, fy):
+        x, y = at(fx, fy)
+        rgb = _png_center_rgb(page.screenshot(clip={"x": x - 1, "y": y - 1, "width": 3, "height": 3}))
+        return rgb[0] - max(rgb[1], rgb[2])
+
+    def trail_redness():
+        # 采样点在拖线上、框与笔迹之外，也避开标点（0.40, 0.50）。
+        return [redness(0.30, 0.55), redness(0.60, 0.55)]
+
+    def drag(points):
+        x, y = at(*points[0])
+        page.mouse.move(x, y)
+        page.mouse.down()
+        for point in points[1:]:
+            x, y = at(*point)
+            page.mouse.move(x, y, steps=6)
+        page.mouse.up()
+
+    def park():
+        # 自定义指针有 60 px 大：停到稿件右侧空白，不压住采样点和演示标记。
+        page.mouse.move(*at(0.93, 0.55))
+
+    def go(key, heading):
+        page.keyboard.press(key)
+        page.get_by_role("heading", name=heading).first.wait_for(state="visible", timeout=3000)
+
+    def pins():
+        return page.locator("#host .ae-pin, #host .ae-region").evaluate_all(
+            "els => els.map(el => [el.dataset.id, el.style.left, el.style.top, el.style.width, el.style.height])"
+        )
+
+    first_pins, disk_before = pins(), disk_notes(review) if served else None
+
+    # 第一页留下一个框（第 0.30 到 0.45 行）和一笔笔迹（第 0.72 行以下）。
+    page.keyboard.press("r")
+    drag([(0.20, 0.30), (0.60, 0.45)])
+    page.keyboard.press("b")
+    drag([(0.20, 0.80), (0.60, 0.85), (0.70, 0.72)])
+    park()
+    marks = marks_ink(page)
+    ok(marks["ink"] > 0 and redness(0.40, 0.30) >= 140, "组合检查起点：第一页有框和笔迹")
+
+    # 按 M 在第 0.55 行拖一条线：不压着框和笔迹，穿过两者之间的空白。
+    page.keyboard.press("m")
+    park()
+    blank = trail_redness()
+    drag([(0.25, 0.55), (0.65, 0.55)])
+    park()
+    seen = trail_redness()
+    faded = wait_until(
+        lambda: max(trail_redness()) <= max(blank) + 5, page, 4.0, condition="组合检查里的拖线淡出并移除"
+    )
+    ok(
+        min(seen) - max(blank) >= 140 and faded,
+        f"画框和书写后按 M 拖线，拖线照常淡出（背景 {blank}，画后 {seen}）",
+    )
+    ok(
+        same_marks(marks_ink(page), marks) and redness(0.40, 0.30) >= 140,
+        "拖线淡出后只剩框与笔迹",
+    )
+
+    # 正式标注按页各记一份：标点和框只属于所在页，换页后不能拿另一页的来比。
+    go("ArrowRight", "目录")
+    second_pins = pins()
+    go("ArrowLeft", "示例咖啡")
+    ok(same_marks(marks_ink(page), marks) and pins() == first_pins, "翻页返回后，框、笔迹和正式标注仍在")
+
+    go("ArrowRight", "目录")
+    page.keyboard.press("r")
+    drag([(0.30, 0.35), (0.70, 0.55)])
+    page.keyboard.press("m")
+    other = marks_ink(page)
+    go("ArrowLeft", "示例咖啡")
+    ok(same_marks(marks_ink(page), marks) and not clear.is_disabled(), "回到第一页：框与笔迹仍在，可以清除本页")
+    clear.click()
+    ok(marks_ink(page)["ink"] == 0 and pins() == first_pins, "清除本页只移除第一页的演示标记")
+    go("ArrowRight", "目录")
+    ok(same_marks(marks_ink(page), other) and pins() == second_pins, "清除本页不影响第二页的演示标记和正式标注")
+    ok(
+        disk_before is None or disk_notes(review) == disk_before,
+        "拖线、画框和清除本页都不改变落盘批注",
+    )
+
+    clear.click()
+    go("ArrowLeft", "示例咖啡")
+    page.keyboard.press("m")
+    ok(pointer.get_attribute("aria-pressed") == "false", "组合检查结束：回到第一页，工具全关")
 
 
 def inline_handoff_checks(browser, tmp: Path):
