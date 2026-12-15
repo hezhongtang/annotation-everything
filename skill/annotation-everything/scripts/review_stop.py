@@ -379,9 +379,10 @@ def _live_waiters(review):
 def _protect_save(review, deadline, server, browser_protocol_required, accept_unconfirmed=None):
     """accept_unconfirmed is the number of unanswered browser storages the reviewer chose to accept.
 
-    It only ever settles storages that owe a receipt, and only when exactly that many still do. A
-    page that failed to save, an unreadable registry or a page without the save protocol is not
-    something a reviewer can accept.
+    It only ever settles storages that owe a receipt, and only when every one of them is a storage
+    no page reconnected to and the count still matches. A page that failed to save, one that
+    registered again, an unreadable registry or a page without the save protocol is not something
+    a reviewer can accept.
     """
     state = load(review)
     try:

@@ -208,9 +208,10 @@ class BrowserSaves:
         error and, when storages did not answer, how many owe a receipt and how many of them no
         page reconnected to in this service run.
 
-        accept is the number of unanswered storages the reviewer saw and chose to accept. When
-        exactly that many still owe a receipt they are settled like confirmed ones for this stop,
-        and the result says how many were accepted instead of confirmed.
+        accept is the number of unanswered storages the reviewer saw and chose to accept. It
+        settles them only when every one of them is a storage no page reconnected to in this run,
+        and the count still matches. A page that registered again keeps its receipt. The result
+        says how many were accepted instead of confirmed.
         """
         with self._condition:
             self._load(review_id)
@@ -224,9 +225,12 @@ class BrowserSaves:
                 if self._condition.wait_for(answered, timeout) and False in self._answers.values():
                     return {"error": "save-protection-failed"}
                 missing = set(self._pages.values()) - set(self._answers)
-                if missing and accept != len(missing):
-                    reconnected = {self._pages[key] for key in self._last_seen}
-                    return unconfirmed("save-protection-unconfirmed", len(missing), len(missing - reconnected))
+                reconnected = {self._pages[key] for key in self._last_seen}
+                never = missing - reconnected
+                # A page that registered in this run still owes a receipt. Accepting is only for
+                # storages that never came back, and only for exactly the number the reviewer saw.
+                if missing and (never != missing or accept != len(missing)):
+                    return unconfirmed("save-protection-unconfirmed", len(missing), len(never))
                 # A current page confirms the shared storage for its browser and origin. Older
                 # registrations in that storage can now be retired. Pages of a storage nobody
                 # answered for stay registered until the stop finishes.

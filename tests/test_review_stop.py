@@ -662,6 +662,40 @@ class ReviewStopTests(unittest.TestCase):
         self.assertIsNone(serve.probe(restarted["port"]))
         self.assertEqual(serve.probe(host_info["port"]).get("reviewId"), host_rid)
 
+    def test_overview_stops_a_restarted_review_when_no_page_is_open(self):
+        host_rid, target_rid = "1a" * 8, "2b" * 8
+        host, target = self.review("host", host_rid), self.review("target", target_rid)
+        host_info, _ = self.start_server(host)
+        target_info, _ = self.start_server(target)
+        page = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        self.assertEqual(self.request(target_info, "POST", "/api/server/save-protection", page, target_rid)[0], 200)
+        body = {"reviewId": target_rid, "scope": "workspace"}
+
+        def stop_from_overview():
+            return self.request(host_info, "POST", "/api/overview/stop", body, host_rid, timeout=12)[2]
+
+        # Browser A confirms the save and the target service exits before that page can disconnect.
+        first = self.stop_with_page_receipt(target_info, page, target_rid, stop_from_overview)
+        self.assertEqual((first["state"], first["stop"]["components"]["save"]["state"]), ("stopped", "stopped"), first)
+        self.assertIsNone(serve.probe(target_info["port"]))
+
+        # The same address comes back with no page open. The overview can stop it.
+        restarted, _ = self.start_server(target)
+        self.assertEqual(restarted["port"], target_info["port"])
+        second = stop_from_overview()
+        self.assertEqual(
+            (
+                second["state"],
+                second["stop"]["components"]["save"]["state"],
+                second["stop"]["components"]["http"]["state"],
+            ),
+            ("stopped", "stopped", "stopped"),
+            second,
+        )
+        self.assertIsNone(serve.probe(restarted["port"]))
+        self.assertEqual(serve.probe(host_info["port"]).get("reviewId"), host_rid)
+        self.assertEqual(ledger.get(target_rid)["port"], target_info["port"])
+
     def test_page_still_open_after_the_restart_is_asked_to_save_again(self):
         rid = "2b" * 8
         target = self.review("target", rid)
@@ -1020,6 +1054,52 @@ class ReviewStopTests(unittest.TestCase):
             self.assertNotIn(identifier, reported)
         self.assertIsNone(serve.probe(restarted["port"]))
         self.assertEqual(serve.probe(host_info["port"]).get("reviewId"), host_rid)
+
+    def test_accept_cannot_skip_a_page_that_reconnected_without_a_receipt(self):
+        rid = "2b" * 8
+        target = self.review("target", rid)
+        info, _ = self.start_server(target)
+        page = {"pageId": "3c" * 16, "clientId": "4d" * 16}
+        self.assertEqual(self.request(info, "POST", "/api/server/save-protection", page, rid)[0], 200)
+        self.processes[0].kill()
+        self.processes[0].wait(timeout=5)
+        restarted, _ = self.start_server(target)
+        # The same storage registers again in this run, then does not answer the save request.
+        self.assertEqual(self.request(restarted, "POST", "/api/server/save-protection", page, rid)[0], 200)
+        counted = self.assert_save_unconfirmed(self.cli("serve.py", "stop", str(target), "--timeout", ".4"))
+        save = counted["components"]["save"]
+        self.assertEqual((save["unconfirmed"], save["unseen"]), (1, 0), counted)
+
+        code, _, refused = self.request(
+            restarted,
+            "POST",
+            "/api/server/stop",
+            {"timeout": 0.4, "acceptUnconfirmed": 1},
+            rid,
+            timeout=8,
+        )
+        refused_save = refused["stop"]["components"]["save"]
+        self.assertEqual(
+            (code, refused["state"], refused_save.get("error"), refused_save.get("accepted")),
+            (200, "incomplete", "save-protection-unconfirmed", None),
+            refused,
+        )
+        self.assertFalse(refused["stop"].get("saveAcceptances"))
+        self.assertEqual(serve.probe(restarted["port"]).get("reviewId"), rid)
+
+        cli_refused = self.cli("serve.py", "stop", str(target), "--timeout", "3", "--accept-unconfirmed-saves")
+        self.assertEqual(cli_refused.returncode, 2, cli_refused.stdout + cli_refused.stderr)
+        self.assertIn("已经重新连接", cli_refused.stderr)
+        self.assertEqual(serve.probe(restarted["port"]).get("reviewId"), rid)
+        status = json.loads(self.cli("serve.py", "stop", rid, "--status").stdout)
+        self.assertEqual(status["components"]["save"]["error"], "save-protection-unconfirmed")
+        self.assertNotIn("accepted", status["components"]["save"])
+
+        # The reconnected page can still confirm. That receipt is what finishes the stop.
+        final = self.stop_with_page_receipt(
+            restarted, page, rid, lambda: self.cli("serve.py", "stop", str(target), "--timeout", "3")
+        )
+        self.assertEqual((final.returncode, json.loads(final.stdout)["state"]), (0, "stopped"), final.stdout)
 
     def test_failed_page_save_stays_unconfirmed_after_the_service_is_terminated(self):
         rid = "2b" * 8

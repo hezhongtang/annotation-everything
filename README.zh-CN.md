@@ -173,7 +173,7 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 | `http://127.0.0.1:<端口>/#overview`（浏览器地址） | 打开审阅总览，切换范围、查看详情、打开、启动或归档审阅，并可逐份或按范围停止审阅。先启动一份本机服务，或用 `serve.py overview` 打开总览首页 |
 | `serve.py list [--json]` | 列出本机全部审阅，包含归档项；人读输出和 JSON 都带归档标记 |
 | `serve.py status 审阅目录或审阅标识` | 查看一份审阅的运行状态 |
-| `serve.py stop 审阅目录或审阅标识 [--timeout 秒] [--accept-unconfirmed-saves]` / `stop 审阅目录或审阅标识 --status` | 按审阅标识协调保存保护、等待者、Agent 轮次与 HTTP 服务停止，或查询持久状态。JSON 状态为 `stopping` / `stopped` / `incomplete`；退出码 0 表示全部停止，1 表示未完全停止，2 表示目标无效或有歧义。`--accept-unconfirmed-saves` 只接受上一次停止已经数出的尚未确认浏览器存储，数量变化则不接受。`stop-status` 是 `--status` 的别名 |
+| `serve.py stop 审阅目录或审阅标识 [--timeout 秒] [--accept-unconfirmed-saves]` / `stop 审阅目录或审阅标识 --status` | 按审阅标识协调保存保护、等待者、Agent 轮次与 HTTP 服务停止，或查询持久状态。JSON 状态为 `stopping` / `stopped` / `incomplete`；退出码 0 表示全部停止；1 表示未完全停止，停止过程中数量变化因而没有接受时也是 1；2 表示目标无效、有歧义，或在发出停止前拒绝接受（本轮已有浏览器存储重新连接）。`--accept-unconfirmed-saves` 只接受上一次停止已经数出、且本轮都没有重新连接的尚未确认浏览器存储；已有页面重新连接，或数量变化，则不接受。`stop-status` 是 `--status` 的别名 |
 | `serve.py forget <短标识>` | 移除确认不再需要的单条台账记录并释放专属端口；保留审阅目录与元数据。总览对失效项提供这条命令 |
 | `serve.py prune --stale [--list] [--under 目录 \| --all]` | 批量预览或清理失效台账条目并释放专属端口。默认只清 `/tmp/`、`/private/tmp/`、`/var/folders/`（或 Windows `%TEMP%` / `%TMP%` / `tempfile.gettempdir()`）下目录不在的条目；`--under` 清范围内全部失效项，`--all` 清全部失效项。`--delete-metadata` 显式删除可安全处理目录的归档、绑定、投递、等待和停止状态元数据，其他有效审阅的元数据保留；不删批注、材料或审阅目录 |
 | `serve.py check` | 运行服务安全自检 |
@@ -299,7 +299,7 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 
 在对照页顶部选择「停止审阅」。确认时可核对活动 Agent 工作的停止范围和重新启动方式。页面先补传待保存改动。保存失败时，恢复改动后重试。服务缺少停止状态查询能力时，按页面指引升级。见[审阅流程](skill/annotation-everything/references/workflow.zh-CN.md#2-启动服务并挂起等待)。
 
-对照页与同一审阅地址的其他标签页同步显示「停止中」「已停止」或「未完全停止」。展开「停止组件」查看结果。处理未完成的组件后，选择「重试停止」。原浏览器存储已经不在、尚未确认的数量已经显示时，总览提供「接受这 N 个并继续停止」，命令行用 `--accept-unconfirmed-saves`；这不是页面保存回执，数量变化后不接受。如果页面在确认结果前断线，用 `serve.py stop <审阅标识> --status` 查询持久状态。
+对照页与同一审阅地址的其他标签页同步显示「停止中」「已停止」或「未完全停止」。展开「停止组件」查看结果。处理未完成的组件后，选择「重试停止」。原浏览器存储已经不在、这些存储本轮都没有重新连接、尚未确认的数量已经显示时，总览提供「接受这 N 个并继续停止」，命令行用 `--accept-unconfirmed-saves`；这不是页面保存回执。已有页面重新连接，或数量变化，则不接受。如果页面在确认结果前断线，用 `serve.py stop <审阅标识> --status` 查询持久状态。
 
 停止保留材料、批注、提交和处理记录、接收方绑定、专属端口及打开的标签页。其他审阅和共享 Agent 会话继续运行。用页面显示的 `serve.py <审阅标识>` 命令显式重新启动这份审阅。
 </details>

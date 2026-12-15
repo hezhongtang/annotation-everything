@@ -3802,9 +3802,15 @@ function stopReasonParams(code,item){
   const count=code==="save-protection-not-reconnected"?item?.unseen:code==="save-protection-unconfirmed"?item?.unconfirmed:null;
   return Number.isInteger(count)?{count}:null
 }
+function unconfirmedSaveKey(base,item){
+  // Accepting is offered only when every unconfirmed storage never reconnected in this run.
+  if(!Number.isInteger(item?.unconfirmed))return base+".uncounted";
+  if(item.unseen!==item.unconfirmed)return base+".connected";
+  return base;
+}
 function reviewStopReason(code,item){
   const key="viewer.stop.reason."+code,params=stopReasonParams(code,item);
-  const chosen=!params&&code==="save-protection-unconfirmed"?key+".uncounted":key;
+  const chosen=code==="save-protection-unconfirmed"?unconfirmedSaveKey(key,item):key;
   return Object.hasOwn(CATALOGS[uiLocale]||{},chosen)?tMsg(chosen,params||undefined):tMsg("viewer.stop.reason.unknown",{code})
 }
 function latestSaveAcceptance(snapshot){
@@ -5164,7 +5170,10 @@ function overviewStopIssue(code,item){
   if(!key)return reviewStopReason(code,item);
   const params=stopReasonParams(code,item);
   // 只有「未确认」带数量；旧版留下的停止状态没有计数时改用不带数量的说法。
-  const chosen="viewer.overview.stopIssue."+key+(!params&&key==="unconfirmedStorages"?".uncounted":"");
+  // 本轮已重新连接的存储不提供接受，文案与按钮用同一条件。
+  const chosen=key==="unconfirmedStorages"
+    ?unconfirmedSaveKey("viewer.overview.stopIssue.unconfirmedStorages",item)
+    :"viewer.overview.stopIssue."+key;
   return tMsg(chosen,params||undefined);
 }
 function overviewStopFeedback(row,label){
@@ -5233,6 +5242,7 @@ function confirmOverviewStop(row){
 function overviewAcceptCount(row){
   const save=overviewStopStatus(row)?.components?.save;
   return save?.error==="save-protection-unconfirmed"&&Number.isInteger(save.unconfirmed)&&save.unconfirmed>=1
+    &&save.unseen===save.unconfirmed
     ?save.unconfirmed:0
 }
 function confirmOverviewAccept(row){

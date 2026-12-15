@@ -4727,6 +4727,9 @@ def stop_review_command(review_dir: Path, *, query: bool, timeout: float, accept
             counted = None
         elif save.get("error") != "save-protection-unconfirmed" or type(counted) is not int:
             raise ValueError(T("serve.err.stopAcceptUnavailable"))
+        elif save.get("unseen") != counted:
+            # A storage that registered again still owes a receipt. Accepting cannot skip it.
+            raise ValueError(T("serve.err.stopAcceptReconnected"))
     result = (
         review_stop.status(review_dir)
         if query
