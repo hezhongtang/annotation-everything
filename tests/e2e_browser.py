@@ -2146,7 +2146,10 @@ def receiver_binding_checks(browser, tmp: Path):
         if not visible:
             return
         text = page.inner_text("#receiver")
-        ok("Claude Code" in text and "browser-" in text and "未等待" in text, "harness、会话短标识与未等待状态同时可见")
+        ok(
+            "Claude Code" in text and "browser-" in text and "接收不可用" in text,
+            "harness、会话短标识与接收不可用状态同时可见",
+        )
         page.click("#handBtn")
         ok("Claude Code" in page.inner_text("#handReceiver"), "提交前再次明确接收方")
         page.keyboard.press("Escape")
@@ -2196,8 +2199,20 @@ def receiver_binding_checks(browser, tmp: Path):
         ok(waiter.returncode == 0, "页面提交由绑定会话接收：" + (err if waiter.returncode else "batch 1"))
         page.clock.fast_forward(poll_interval_ms)
         ok(
+            wait_dom(page, "() => document.getElementById('receiver').textContent.includes('Takeover unconfirmed')", 8),
+            "仅等待进程领取而未确认接手时显示接手未确认",
+        )
+        confirmed = subprocess.run(
+            [sys.executable, str(SCRIPTS / "notes.py"), "confirm", str(d), *identity_flags],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        ok(confirmed.returncode == 0, "绑定会话确认接手 batch 1")
+        page.clock.fast_forward(poll_interval_ms)
+        ok(
             wait_dom(page, "() => document.getElementById('receiver').textContent.includes('Processing')", 8),
-            "领取后显示接收方与处理中状态",
+            "确认接手后显示接收方与处理中状态",
         )
         shown = subprocess.run(
             [sys.executable, str(SCRIPTS / "notes.py"), "show", str(d), "--json"],
@@ -2218,8 +2233,10 @@ def receiver_binding_checks(browser, tmp: Path):
         )
         page.clock.fast_forward(poll_interval_ms)
         ok(
-            wait_dom(page, "() => document.getElementById('receiver').textContent.includes('Not waiting')", 8),
-            "批次收尾后保留接收方，显示未等待",
+            wait_dom(
+                page, "() => document.getElementById('receiver').textContent.includes('Receiving unavailable')", 8
+            ),
+            "批次收尾后保留接收方，无监听时显示接收不可用",
         )
         page.select_option("#localePick", "zh-CN")
         waiter = start_waiter()
@@ -2230,12 +2247,12 @@ def receiver_binding_checks(browser, tmp: Path):
         waiter = None
         page.clock.fast_forward(poll_interval_ms)
         ok(
-            wait_dom(page, "() => document.getElementById('receiver').textContent.includes('未等待')", 8)
+            wait_dom(page, "() => document.getElementById('receiver').textContent.includes('接收不可用')", 8)
             and "Claude Code" in page.inner_text("#receiver"),
             "停止等待不解除绑定、不自动改接收方",
         )
         ok(
-            wait_dom(page, "() => document.getElementById('handReceiver').textContent.includes('未等待')", 4),
+            wait_dom(page, "() => document.getElementById('handReceiver').textContent.includes('接收不可用')", 4),
             "同一绑定停止等待后，已打开的提交窗口也更新接收状态",
         )
         page.keyboard.press("Escape")
@@ -2743,6 +2760,217 @@ def review_overview_stop_scope_checks(browser, tmp: Path):
         ctx.close()
         for process in services.values():
             stop(process)
+
+
+def review_stop_after_restart_checks(browser, tmp: Path):
+    review = tmp / "restart-review"
+    build(review, name="Synthetic restart review")
+    port = free_port()
+    base = f"http://127.0.0.1:{port}/"
+
+    def registration(response):
+        return (
+            response.url.endswith("/api/server/save-protection")
+            and response.ok
+            and set(response.request.post_data_json or {}) == {"pageId", "clientId"}
+        )
+
+    def open_in(context):
+        page = context.new_page()
+        with page.expect_response(registration):
+            page.goto(base)
+        wait_mode(page, "server")
+        return page
+
+    def stop_state(page, text):
+        return wait_dom(
+            page,
+            "text => document.getElementById('stopState').textContent===text",
+            20,
+            arg=text,
+            condition="停止状态为 %r" % text,
+        )
+
+    def stop_from_page(page, process):
+        """Stop from the review page and wait until the page shows a final state and the service exits."""
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.locator("header #stopReviewBtn").click()
+        return wait_dom(
+            page,
+            "() => ['stopped', 'incomplete'].includes(document.getElementById('stopPanel').dataset.state)",
+            20,
+            condition="页面停止显示终态",
+        ) and wait_until(lambda: process.poll() is not None, page, 10, condition="停止后服务自行退出")
+
+    # Round 1: browser A opens the page, registers without editing and stops. It closes after the
+    # service exited, so its closing notice cannot be delivered.
+    first = start_server(review, port)
+    storage_a = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        page_a = open_in(storage_a)
+        ok(stop_from_page(page_a, first) and stop_state(page_a, "已停止"), "浏览器 A 停止后页面显示已停止，服务退出")
+    finally:
+        storage_a.close()
+        stop(first)
+
+    # Round 2: the same review restarts at the same address. Another browser storage opens it
+    # without editing and stops.
+    second = start_server(review, port)
+    storage_b = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        page_b = open_in(storage_b)
+        finished = stop_from_page(page_b, second)
+        ok(
+            finished
+            and stop_state(page_b, "已停止")
+            and "未完全停止" not in page_b.inner_text("#stopPanel")
+            and "没有确认保存" not in page_b.inner_text("#stopPanel"),
+            "换一个浏览器存储后停止同样显示已停止，不再等待上一轮的浏览器",
+        )
+    finally:
+        storage_b.close()
+        stop(second)
+
+    # Round 3: restart again and stop from the command line before any page is opened.
+    third = start_server(review, port)
+    try:
+        stopped = subprocess.run(
+            [sys.executable, str(SCRIPTS / "serve.py"), "stop", str(review), "--timeout", "3"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        ok(
+            stopped.returncode == 0 and json.loads(stopped.stdout)["state"] == "stopped",
+            "重启后未打开任何页面时命令行可停止",
+        )
+    finally:
+        stop(third)
+
+    # Round 4: a change the page queues after its receipt is not covered by that receipt. The
+    # review write lock keeps the stop in its save stage until the page has reported the change.
+    def save_body(request):
+        """The JSON body of a save protection request; empty for any other request."""
+        if not request.url.endswith("/api/server/save-protection"):
+            return {}
+        return request.post_data_json or {}
+
+    queued = "合成批注：回执之后又排进的改动"
+    fourth = start_server(review, port)
+    storage_c = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        page_c = open_in(storage_c)
+        notices = []
+        page_c.on("request", lambda request: notices.append(request) if save_body(request).get("changed") else None)
+        with fsutil.flocked(review / ".notes.lock", exclusive=True):
+            page_c.once("dialog", lambda dialog: dialog.accept())
+            with page_c.expect_response(
+                lambda response: "saved" in save_body(response.request) and response.ok, timeout=15000
+            ):
+                page_c.locator("header #stopReviewBtn").click()
+            add_note(page_c, queued)
+            ok(wait_until(lambda: bool(notices), page_c, 8), "页面把回执之后排进的改动通知了服务")
+        ok(
+            stop_state(page_c, "已停止")
+            and wait_until(lambda: fourth.poll() is not None, page_c, 10, condition="服务在停止后退出"),
+            "页面回执后又排进新改动，这次停止仍正常完成并退出",
+        )
+        ok(queued not in [n["text"] for n in disk_notes(review)], "回执之后排进的改动留在浏览器，停止前没有写进审阅")
+        # The browser closes with the change still queued, so it sends no closing notice.
+        state = storage_c.storage_state()
+    finally:
+        storage_c.close()
+        stop(fourth)
+
+    # That page still owes a receipt after the restart; retrying without it cannot confirm.
+    fifth = start_server(review, port)
+    storage_c = browser.new_context(storage_state=state, viewport={"width": 1280, "height": 900})
+    try:
+        silent = subprocess.run(
+            [sys.executable, str(SCRIPTS / "serve.py"), "stop", str(review), "--timeout", "2"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        ok(
+            silent.returncode == 1
+            and json.loads(silent.stdout)["components"]["save"]["error"] == "save-protection-unconfirmed",
+            "回执之后另有新改动的页面在重启后仍须确认，登记没有被释放",
+        )
+
+        # The original browser storage reopens at the same address. Retrying the stop asks it
+        # for a receipt again, which saves the change it queued after the earlier one.
+        page = open_in(storage_c)
+        ok(
+            stop_from_page(page, fifth)
+            and stop_state(page, "已停止")
+            and queued in [n["text"] for n in disk_notes(review)],
+            "原浏览器存储重新打开后重试停止：补传了排队的改动并显示已停止",
+        )
+    finally:
+        storage_c.close()
+        stop(fifth)
+
+    # Round 6: a registration left by an earlier run is reported for what it is. Browser D
+    # opens the page, the service dies without a stop, and D closes before the restart.
+    sixth = start_server(review, port)
+    storage_d = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        open_in(storage_d)
+        sixth.kill()
+        sixth.wait()
+    finally:
+        storage_d.close()
+        stop(sixth)
+    seventh = start_server(review, port)
+    storage_e = browser.new_context(viewport={"width": 1280, "height": 900})
+    try:
+        page_e = storage_e.new_page()
+        with page_e.expect_response(registration):
+            page_e.goto(base + "#overview")
+        wait_mode(page_e, "server")
+        rid = json.loads((review / "review.json").read_text())["reviewId"]
+        page_e.locator('[data-review-id="%s"]' % rid).click()
+        page_e.once("dialog", lambda dialog: dialog.accept())
+        page_e.locator("#overviewStop").click()
+        ok(
+            wait_dom(
+                page_e,
+                "() => document.getElementById('overviewStopStatus')?.dataset.state === 'incomplete'",
+                25,
+                condition="总览停止结果显示未完全停止",
+            )
+            and seventh.poll() is None,
+            "有失联登记时停止报告未完全停止，服务保留",
+        )
+        shown = page_e.inner_text("#overviewStopStatus")
+        ok(
+            "1 个浏览器存储尚未确认保存" in shown
+            and "其中 1 个登记于之前的运行，此后没有重新连接，不是当前打开的标签页" in shown
+            and "已连接的标签页" not in shown
+            and "{count}" not in shown,
+            "总览说明尚未确认的浏览器存储数量，并把失联登记与当前连接的标签页区分开",
+        )
+
+        # The review page's own stop panel gives the same count and the way to recover.
+        page_e.locator("#overviewBack").click()
+        wait_dom(page_e, "() => document.getElementById('stopPanel').dataset.state === 'incomplete'", 8)
+        shown = page_e.inner_text("#stopComponents")
+        ok(
+            "1 个浏览器存储尚未确认保存" in shown
+            and "在原来使用的浏览器里打开本地址" in shown
+            and "已连接的标签页" not in shown,
+            "对照页的停止组件给出同样的数量与恢复步骤",
+        )
+        page_e.select_option("#localePick", "en")
+        shown = page_e.inner_text("#stopComponents")
+        ok(
+            "1 browser storage context has not confirmed saving" in shown and "It is not an open tab" in shown,
+            "英文界面按数量使用单数说法",
+        )
+    finally:
+        storage_e.close()
+        stop(seventh)
 
 
 class DesktopStub:
@@ -12987,6 +13215,7 @@ SCENARIO_RUNNERS = {
     "review-overview": review_overview_checks,
     "review-overview-stop": review_overview_stop_checks,
     "review-overview-stop-scope": review_overview_stop_scope_checks,
+    "review-stop-after-restart": review_stop_after_restart_checks,
     "css-fidelity": css_fidelity_checks,
     "pptx-review": pptx_review_checks,
     "word-pane-launch": word_pane_launch_checks,

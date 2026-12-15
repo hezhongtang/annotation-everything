@@ -28,6 +28,7 @@ import analysis_store
 
 BINDING_FILE = ".agent-binding.json"
 DELIVERY_FILE = ".agent-deliveries.json"
+RECEIPT_FILE = ".session-receipts.json"
 DISPATCH_LOCK = ".agent-dispatch.lock"
 SCHEMA = 1
 MAX_FRAME = 16 * 1024 * 1024
@@ -512,6 +513,8 @@ def prompt(binding, event, seq, message_id):
         return (
             "The reviewer has submitted selected Word passages and attached Word comments.\n"
             f"Event metadata: {metadata}\nFirst acknowledge receipt: {ack}\nThen claim this exact batch: {claim}\n"
+            "If this batch is already claimed and not finished, acknowledge when receipt is missing, continue that "
+            "same batch, and do not claim it again or request another delivery.\n"
             f"{queue_hint}Use only wordSubmission.paragraphs and the reviewer's userMessage in the claim. "
             "Preserve uncertain attribution. Quote the attached Word comments where relevant. "
             'Draft a JSON object {"summary": TEXT, "suggestions": [{n,from,to,reason}]}. '
@@ -546,8 +549,10 @@ def prompt(binding, event, seq, message_id):
             f"{check_hint}"
             "This is a video review batch: inspect the claimed JSON's sourceProject, video manifest, userMessage, "
             "and per-annotation materials[] (original version, frame/range, optional mark, media). Do not process "
-            "another agent's claimed batch. If already claimed, inspect its ownership and completion before resuming; "
-            "never repeat finished work. Edit the linked source project, render a new cut with that project's own "
+            "another agent's claimed batch. If already claimed and not finished, acknowledge receipt when it is not "
+            "yet received, then continue that same seq. Do not claim it again and do not request another delivery. "
+            "If already claimed, inspect its ownership and completion before resuming; never repeat finished work. "
+            "Edit the linked source project, render a new cut with that project's own "
             f"engine, and submit per-annotation outcomes with: {receipt_cmd} --receipt-id <key> --receipt <file.json> "
             "--movie <rendered.mp4> (or --render-error <reason> if rendering fails). Never call resolve, review, done "
             "--final, or document rebuild on a video review; every fixed/deleted item stops at pending_review for "
@@ -567,8 +572,10 @@ def prompt(binding, event, seq, message_id):
         f"{queue_hint}"
         f"{check_hint}"
         "Use the accepted batch's userMessage, target, allowSubagents, fullCheck and applicable skills. "
-        "Do not process another agent's claimed batch. If already claimed, inspect its ownership and completion "
-        "before resuming; never repeat finished work. Edit upstream sources and paired speaker notes, rebuild the "
+        "Do not process another agent's claimed batch. If already claimed and not finished, acknowledge receipt "
+        "when it is not yet received, then continue that same seq. Do not claim it again and do not request another "
+        "delivery. If already claimed, inspect its ownership and completion before resuming; never repeat finished "
+        "work. Edit upstream sources and paired speaker notes, rebuild the "
         "same review, resolve/review each annotation and done with explicit --seq. target=review stops at drafted "
         "awaiting user review. Delegate only when the accepted batch permits it. Preserve this chat's data and "
         "permission constraints. Report completed work, errors or decisions in the user's language.\n"
@@ -669,9 +676,198 @@ def deliver(review, event, seq, *, expected_binding=_ANY_BINDING):
             raise
 
 
+def _receipt_stage(item):
+    """初改与复核各算一次接手。复核领取不改条目上的 claimedAt，不能用时间比较代替阶段。"""
+    return "review" if isinstance(item, dict) and item.get("status") in ("review", "reviewing") else "draft"
+
+
+def _receipt_key(seq, stage):
+    if stage == "analysis":
+        return "analysis:" + str(int(seq))
+    if stage not in ("draft", "review"):
+        raise ValueError("invalid-receipt-stage")
+    return "handoff:" + str(int(seq)) + ":" + stage
+
+
+def _claimed_analysis_rounds(review):
+    import analysis_store
+
+    claimed = []
+    for aid in analysis_store._analyses_ids(Path(review)):
+        for item in analysis_store.load(Path(review), aid)["rounds"]:
+            if item.get("status") == "claimed":
+                claimed.append({"analysis": aid, **item, "_event": "analysis"})
+    return claimed
+
+
+def _queued_analysis_rounds(review):
+    import analysis_store
+
+    return [{**item, "_event": "analysis"} for item in analysis_store.queue(Path(review))]
+
+
+def _receipts(review):
+    path = Path(review) / RECEIPT_FILE
+    if not path.exists() and not path.is_symlink():
+        return {"version": SCHEMA, "items": {}}
+    value = _read(path)
+    if not isinstance(value.get("items"), dict):
+        raise ValueError("invalid-session-receipts")
+    return value
+
+
+def session_receipt(review, binding, seq, stage):
+    """The bound session's takeover receipt for one batch stage or analysis round, or None."""
+    if not binding or seq is None or stage not in ("draft", "review", "analysis"):
+        return None
+    try:
+        item = _receipts(review)["items"].get(_receipt_key(seq, stage))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if isinstance(item, dict) and item.get("bindingId") == binding.get("bindingId"):
+        return item
+    return None
+
+
+def _delivery_item(review, binding, event, seq, *, deliveries=None):
+    """Active (uncancelled) delivery record for this binding, event and seq, or None."""
+    if not binding or seq is None:
+        return None
+    if deliveries is None:
+        try:
+            deliveries = _deliveries(review)["items"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+    item = deliveries.get(_key(binding, event, seq))
+    if (
+        isinstance(item, dict)
+        and item.get("bindingId") == binding.get("bindingId")
+        and item.get("event") == event
+        and item.get("seq") == seq
+    ):
+        return None if item.get("cancelState") == "confirmed" else item
+    for candidate in deliveries.values():
+        if (
+            isinstance(candidate, dict)
+            and candidate.get("bindingId") == binding.get("bindingId")
+            and candidate.get("event") == event
+            and candidate.get("seq") == seq
+            and candidate.get("cancelState") != "confirmed"
+        ):
+            return candidate
+    return None
+
+
+def _desktop_received(review, binding, event, seq, *, deliveries=None):
+    item = _delivery_item(review, binding, event, seq, deliveries=deliveries)
+    return isinstance(item, dict) and item.get("state") == "received"
+
+
+def _delivery_state(review, binding, event, seq, *, deliveries=None):
+    """Uncancelled delivery state for this binding and batch, or None when no active delivery exists."""
+    item = _delivery_item(review, binding, event, seq, deliveries=deliveries)
+    return item.get("state") if isinstance(item, dict) else None
+
+
+def _latest_queued(items):
+    queued = [batch for batch in items if batch.get("status") in ("pending", "review")]
+    if not queued:
+        return None
+    return max(queued, key=lambda batch: int(batch.get("seq") or 0))
+
+
+def _item_stage(item):
+    if isinstance(item, dict) and (item.get("_event") == "analysis" or "analysis" in item):
+        return "analysis"
+    return _receipt_stage(item)
+
+
+def _item_event(item):
+    stage = _item_stage(item)
+    if stage == "analysis":
+        return "analysis"
+    return "review" if stage == "review" else "handoff"
+
+
+def takeover_receipt(review, binding, item, *, deliveries=None):
+    """confirmed only after the bound session acknowledges the batch. A waiter claim is not a receipt."""
+    if not binding or not isinstance(item, dict):
+        return None
+    stage = _item_stage(item)
+    if binding.get("adapter") == "codex-desktop":
+        event = _item_event(item)
+        return (
+            "confirmed"
+            if _desktop_received(review, binding, event, item.get("seq"), deliveries=deliveries)
+            else "unconfirmed"
+        )
+    return "confirmed" if session_receipt(review, binding, item.get("seq"), stage) else "unconfirmed"
+
+
+def confirm_receipt(review, harness, session, seq=None):
+    """Record that the bound wait session has the claimed batch or analysis round.
+
+    A second confirm of the same stage by the same binding is idempotent. A draft receipt does not
+    confirm a later review claim. Another session, a stopped review, and a batch that is not claimed
+    are refused. The stored batch is left unchanged.
+    """
+    review = Path(review).resolve()
+    import review_stop
+
+    with store.locked(review):
+        review_stop.assert_accepts_work(review)
+        assert_claim_owner(review, harness, session)
+        binding = load_binding(review)
+        if not binding or binding.get("adapter") != "wait":
+            raise ValueError("wait-adapter-required")
+        items = store.handoff_load(review)["items"]
+        active = [item for item in items if item.get("status") in ("claimed", "reviewing")]
+        analysis_active = _claimed_analysis_rounds(review)
+        all_active = active + analysis_active
+        if seq is not None:
+            matches = [candidate for candidate in all_active if int(candidate.get("seq", -1)) == int(seq)]
+            if not matches:
+                raise ValueError("nothing-to-confirm")
+            if len(matches) > 1:
+                raise ValueError("ambiguous-batches")
+            item = matches[0]
+        elif len(all_active) == 1:
+            item = all_active[0]
+        elif not all_active:
+            raise ValueError("nothing-to-confirm")
+        else:
+            raise ValueError("ambiguous-batches")
+        history = _receipts(review)
+        stage = _item_stage(item)
+        key = _receipt_key(item["seq"], stage)
+        existing = history["items"].get(key)
+        already = isinstance(existing, dict) and existing.get("bindingId") == binding["bindingId"]
+        if isinstance(existing, dict) and not already:
+            raise ValueError("receipt-other-binding")
+        if not already:
+            who = binding_identity(binding)
+            history["items"][key] = {
+                "bindingId": binding["bindingId"],
+                "at": store.now_iso(),
+                "harness": who["harness"],
+                "sessionId": who["sessionId"],
+            }
+            _write(review / RECEIPT_FILE, history)
+        if stage == "analysis":
+            clean = {k: v for k, v in item.items() if k != "_event"}
+            return {"already": already, "event": "analysis", "item": {**clean, "stage": "analysis"}}
+        return {
+            "already": already,
+            "item": {**item, "stage": stage, "userMessage": store.handoff_user_message(item)},
+        }
+
+
 def acknowledge(review, event, seq, message_id, thread):
     review = Path(review).resolve()
+    import review_stop
+
     with store.locked(review):
+        review_stop.assert_accepts_work(review)
         binding = load_binding(review)
         if not binding or thread != binding["threadId"]:
             raise ValueError("acknowledgement-thread-mismatch")
@@ -681,6 +877,7 @@ def acknowledge(review, event, seq, message_id, thread):
         if (
             not item
             or item.get("messageId") != message_id
+            or item.get("cancelState") == "confirmed"
             or item.get("state") not in ("sending", "accepted", "received", "unconfirmed")
         ):
             raise ValueError("acknowledgement-delivery-mismatch")
@@ -755,7 +952,7 @@ def waiting_state(review, binding) -> str:
     return listener.listener_state(review, binding, scope="any")[0]
 
 
-# 页面上「未等待」时附带的监听细节：只报异常退出、标记过期与无响应，正常停止等待（missing）不另加说明
+# 接手未确认或接收不可用时附带的监听细节：只报异常退出、标记过期与无响应，正常缺失不另加说明
 LISTENER_DETAILS = ("exited", "stale", "unresponsive")
 
 
@@ -764,10 +961,9 @@ def receiver_status(review, active_binding=_ANY_BINDING, *, binding=_ANY_BINDING
 
     binding / handoff / waiting：调用方已读好的接收方绑定、批次记录与监听状态（waiting_state；旧调用方传布尔值也认）
     （一次请求里只读一次时传入，见 serve.py 的请求快照）；都不传就自己读，读取失败时的降级结果与原来一致。
-    waiting 为 None 表示调用方确认还没到读等待标记的那一步（没有绑定、有批次在处理中、
-    codex-desktop 三种情况都会在读标记之前返回，见 serve.py 的请求快照），此时本函数自己读
-    一次；将来新增分支时注意：早返回的分支必须都排在读等待标记之前，否则 None 会被当成
-    「没读」而多开一次文件，或把没读到的等待状态误判成 idle。
+    waiting 为 None 表示这次调用还没读过等待标记。未确认的认领会自己读一次，用来附上监听细节；
+    已确认正在处理、没有绑定、以及桌面事件绑定都不会把 None 当成「没在等待」。
+    等待型绑定没有存活监听、也没有已确认的处理中批次时，状态是 unavailable，不是 idle。
     """
     try:
         binding = store.pre_read(binding, _ANY_BINDING, lambda: load_binding(review))
@@ -779,17 +975,105 @@ def receiver_status(review, active_binding=_ANY_BINDING, *, binding=_ANY_BINDING
         if active_binding is not _ANY_BINDING and (active_binding or {}).get("bindingId") != binding["bindingId"]:
             return {**result, "state": "restart-required"}
         items = store.pre_read(handoff, None, lambda: store.handoff_load(Path(review)))["items"]
-        active = [b for b in items if b.get("status") in ("claimed", "reviewing")]
-        if active:
-            return {**result, "state": "processing"}
+        deliveries = None
         if binding["adapter"] == "codex-desktop":
+            try:
+                deliveries = _deliveries(review)["items"]
+            except (OSError, ValueError, KeyError, TypeError):
+                deliveries = {}
+        active = [b for b in items if b.get("status") in ("claimed", "reviewing")] + _claimed_analysis_rounds(review)
+        if active:
+            # A claim, a live process, or an accepted delivery is not the session taking the batch.
+            # Never hide an unconfirmed claimed item behind another confirmed item.
+            evaluated = [(b, takeover_receipt(review, binding, b, deliveries=deliveries)) for b in active]
+            unconfirmed = [b for b, r in evaluated if r != "confirmed"]
+            if unconfirmed:
+                if binding["adapter"] == "codex-desktop":
+                    with_state = [
+                        (b, _delivery_state(review, binding, _item_event(b), b.get("seq"), deliveries=deliveries))
+                        for b in unconfirmed
+                    ]
+                    failed = [b for b, st in with_state if st == "failed"]
+                    if failed:
+                        item = max(failed, key=lambda batch: int(batch.get("seq") or 0))
+                        return {
+                            **result,
+                            "state": "unavailable",
+                            "receipt": "unconfirmed",
+                            "seq": item.get("seq"),
+                            "recovery": "event-bind",
+                        }
+                    item = max(unconfirmed, key=lambda batch: int(batch.get("seq") or 0))
+                    return {
+                        **result,
+                        "state": "unconfirmed",
+                        "receipt": "unconfirmed",
+                        "seq": item.get("seq"),
+                        "recovery": "event-ack",
+                    }
+                item = max(unconfirmed, key=lambda batch: int(batch.get("seq") or 0))
+                reported = {
+                    **result,
+                    "state": "unconfirmed",
+                    "receipt": "unconfirmed",
+                    "seq": item.get("seq"),
+                    "recovery": "confirm",
+                }
+                listening = store.pre_read(waiting, None, lambda: waiting_state(review, binding))
+                if listening in LISTENER_DETAILS:
+                    reported["listener"] = listening
+                return reported
+            item = max(active, key=lambda batch: int(batch.get("seq") or 0))
+            return {
+                **result,
+                "state": "processing",
+                "receipt": "confirmed",
+                "seq": item.get("seq"),
+            }
+        if binding["adapter"] == "codex-desktop":
+            queued_all = [b for b in items if b.get("status") in ("pending", "review")] + _queued_analysis_rounds(
+                review
+            )
+            if queued_all:
+                with_state = [
+                    (b, _delivery_state(review, binding, _item_event(b), b.get("seq"), deliveries=deliveries))
+                    for b in queued_all
+                ]
+                failed = [b for b, st in with_state if st == "failed"]
+                if failed:
+                    chosen = max(failed, key=lambda batch: int(batch.get("seq") or 0))
+                    return {
+                        **result,
+                        "state": "unavailable",
+                        "receipt": "unconfirmed",
+                        "seq": chosen.get("seq"),
+                        "recovery": "event-bind",
+                    }
+                pending_ack = [b for b, st in with_state if st in ("sending", "accepted", "unconfirmed")]
+                if pending_ack:
+                    chosen = max(pending_ack, key=lambda batch: int(batch.get("seq") or 0))
+                    return {
+                        **result,
+                        "state": "unconfirmed",
+                        "receipt": "unconfirmed",
+                        "seq": chosen.get("seq"),
+                        "recovery": "event-ack",
+                    }
             return {**result, "state": "event"}
         listening = store.pre_read(waiting, None, lambda: waiting_state(review, binding))
         if listening is True or listening == "alive":  # 旧调用方仍可能传布尔值
             return {**result, "state": "waiting"}
+        reported = {**result, "state": "unavailable", "recovery": "ensure-wait"}
+        queued = _latest_queued(items)
+        if queued is None:
+            queued_rounds = _queued_analysis_rounds(review)
+            if queued_rounds:
+                queued = max(queued_rounds, key=lambda batch: int(batch.get("seq") or 0))
+        if queued:
+            reported["seq"] = queued.get("seq")
         if listening in LISTENER_DETAILS:
-            return {**result, "state": "idle", "listener": listening}
-        return {**result, "state": "idle"}
+            reported["listener"] = listening
+        return reported
     except (OSError, ValueError, KeyError, TypeError):
         return {"state": "error"}
 

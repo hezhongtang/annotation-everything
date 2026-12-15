@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Optional
 
 SCHEMA = "ae-verify-selection/1"
-STRATEGY_VERSION = 22
+STRATEGY_VERSION = 23
 
 # 覆盖映射的环境变量（只记「用了覆盖」这个事实，路径不进记录）
 OVERRIDE_ENV = "AE_SELECTION_MAP"
@@ -219,6 +219,7 @@ SELECTION_RULES = (
             "tests/test_agent_delivery.py",
             "tests/test_receiver_binding.py",
             "tests/test_review_listener.py",
+            "tests/test_session_receipt.py",
         ),
         scenarios=("analysis-smoke", "analysis-ui", "receiver-binding", "full-check"),
         serve_check=True,

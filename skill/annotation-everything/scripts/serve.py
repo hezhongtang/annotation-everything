@@ -426,11 +426,9 @@ class _RequestReads:
     def waiting(self) -> Any:
         """这个绑定的监听状态（wakeup.waiting_state：监听锁与等待标记）；还没到读它那一步时返回 None。
 
-        None 的语义是「调用方确认还没到读等待标记那一步」：没有绑定（或读取失败）、有批次在
-        处理中、codex-desktop 三种情况都在读标记之前返回。当前这样是安全的——receiver_status
-        收到 None 时会自己读一次等待标记，而这三种情况它在读之前就先返回了（未配置 / error /
-        processing / event），既不会多开文件也不会漏判。将来新增分支时注意：只有在确认不可能
-        有代理在等时才返回 None，否则要真的去读一次等待标记。
+        None 的语义是「这次快照还没读等待标记」：没有绑定（或读取失败）、有批次在处理中、
+        codex-desktop 都先返回 None。receiver_status 只在未确认的等待型认领上把 None 当成
+        「还没读」并自己读一次；已确认的处理中、未配置和桌面事件不会把 None 当成没在等待。
         """
 
         def read():
@@ -1081,6 +1079,10 @@ class Handler(BaseHTTPRequestHandler):
             timeout = review_stop.validate_timeout(body.get("timeout", 10.0))
         except ValueError:
             raise Reject(400, "bad-request", self._t("serve.err.badStopTimeout")) from None
+        # How many unconfirmed browser storages the reviewer chose to accept; only a counted number.
+        accept_unconfirmed = body.get("acceptUnconfirmed")
+        if accept_unconfirmed is not None and (type(accept_unconfirmed) is not int or accept_unconfirmed < 1):
+            raise Reject(400, "bad-request", self._t("serve.err.badStopAccept"))
         expected = body.get("expectedStop")
         if expected is not None and (
             not isinstance(expected, dict)
@@ -1108,12 +1110,22 @@ class Handler(BaseHTTPRequestHandler):
                         self._stop_response(review_stop.load(d))
                         return
                     raise review_stop.OperationBusy
+                current = review_stop.load(d)
                 if expected is not None:
-                    current = review_stop.load(d)
                     stop_id = current["stopId"]
                     if expected != {"stopId": stop_id, "attempts": current.get("attempts", 0) if stop_id else 0}:
                         self._stop_response(current, legacy=not wait_for_exit)
                         return
+                effective_accept = None
+                if accept_unconfirmed is not None:
+                    save = current["components"]["save"]
+                    if (
+                        current["state"] == "incomplete"
+                        and save.get("error") == "save-protection-unconfirmed"
+                        and save.get("unconfirmed") == accept_unconfirmed
+                        and save.get("unseen") == accept_unconfirmed
+                    ):
+                        effective_accept = accept_unconfirmed
                 self.server.log("info", "review stop requested")
                 review_stop.begin(d, http={"pid": os.getpid(), "port": self.server.port})
                 result = review_stop.coordinate(
@@ -1121,6 +1133,7 @@ class Handler(BaseHTTPRequestHandler):
                     server=self.server,
                     deadline=deadline,
                     browser_protocol_required=body.get("requirePageSave") is True,
+                    accept_unconfirmed=effective_accept,
                 )
                 ready = review_stop.ready_for_http(result) and self.server.commit_stop(result["stopId"])
                 if ready and wait_for_exit:
@@ -2033,14 +2046,7 @@ class Handler(BaseHTTPRequestHandler):
             if not claimed:
                 raise Reject(409, "review-mismatch", self._t("serve.err.reviewMismatch"))
             body = self._body()
-            if (
-                not isinstance(body, dict)
-                or set(body) != {"reviewId", "scope"}
-                or not isinstance(body["reviewId"], str)
-                or not ledger.RID.fullmatch(body["reviewId"])
-            ):
-                raise Reject(400, "bad-overview-stop", self._t("serve.err.overviewStopBody"))
-            rid, scope = body["reviewId"], body["scope"]
+            rid, scope, accept_unconfirmed = _overview_stop_request(body, self._t)
             if scope not in ("workspace", "all"):
                 raise Reject(400, "bad-scope", self._t("serve.err.overviewScope"))
             target, _entry = overview_start_target(rid, self._t)
@@ -2058,10 +2064,13 @@ class Handler(BaseHTTPRequestHandler):
                         "waitForExit": True,
                         "requirePageSave": True,
                         "expectedStop": {"stopId": current["stopId"], "attempts": current["attempts"]},
+                        "acceptUnconfirmed": accept_unconfirmed,
                     }
                 )
             else:
-                result = review_stop.public_snapshot(stop_overview_review(target, rid, self._t))
+                result = review_stop.public_snapshot(
+                    stop_overview_review(target, rid, self._t, accept_unconfirmed=accept_unconfirmed)
+                )
                 self._json(200, {"app": APP, "reviewId": rid, "state": result["state"], "stop": result})
         elif path == "/api/overview/start" and cmd == "POST":
             body = self._body()
@@ -2443,21 +2452,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"app": APP, **result})
             return
         # /api/overview/stop
-        body = self._body()
-        if (
-            not isinstance(body, dict)
-            or set(body) != {"reviewId", "scope"}
-            or not isinstance(body["reviewId"], str)
-            or not ledger.RID.fullmatch(body["reviewId"])
-        ):
-            raise Reject(400, "bad-overview-stop", self._t("serve.err.overviewStopBody"))
-        rid, scope = body["reviewId"], body["scope"]
+        rid, scope, accept_unconfirmed = _overview_stop_request(self._body(), self._t)
         if scope not in ("workspace", "all"):
             raise Reject(400, "bad-scope", self._t("serve.err.overviewScope"))
         if scope == "workspace":
             raise Reject(400, "bad-scope", self._t("serve.err.overviewScopeHome"))
         target, _entry = overview_start_target(rid, self._t, under=server.overview_under)
-        result = review_stop.public_snapshot(stop_overview_review(target, rid, self._t))
+        result = review_stop.public_snapshot(
+            stop_overview_review(target, rid, self._t, accept_unconfirmed=accept_unconfirmed)
+        )
         self._json(200, {"app": APP, "reviewId": rid, "state": result["state"], "stop": result})
 
     def _expect_obj(self, body: Any) -> dict[str, Any]:
@@ -2468,12 +2471,14 @@ class Handler(BaseHTTPRequestHandler):
     def _save_protection(self, rid: str) -> None:
         body = self._body()
         identity = {"pageId", "clientId"}
+        notice = identity | {"changed"}
         receipt = identity | {"stopId", "token", "saved"}
         if (
             not isinstance(body, dict)
-            or set(body) not in (identity, identity | {"closing"}, receipt)
+            or set(body) not in (identity, identity | {"closing"}, notice, receipt)
             or any(not isinstance(body[key], str) or not review_save.PAGE_ID.fullmatch(body[key]) for key in identity)
             or ("closing" in body and body["closing"] is not True)
+            or ("changed" in body and body["changed"] is not True)
             or (
                 set(body) == receipt
                 and (
@@ -2488,7 +2493,15 @@ class Handler(BaseHTTPRequestHandler):
             result = self.server.browser_saves.update(rid, self.headers["Origin"].lower(), body)
         except review_save.SaveConflict:
             raise Reject(409, "save-protection-conflict", self._t("serve.err.saveProtectionConflict")) from None
-        self._json(200, {"app": APP, "reviewId": rid, "request": result})
+        self._json(
+            200,
+            {
+                "app": APP,
+                "reviewId": rid,
+                "request": result,
+                "active": review_stop.accepts_work(self.server.review_dir),
+            },
+        )
 
 
 # ---------- 端口与状态文件 ----------
@@ -2926,7 +2939,24 @@ def overview_health(found: dict[str, Any] | None, rid: str, directory: Path, por
     return bool(found and same_dir(found, directory) and found.get("reviewId") == rid and found.get("port") == port)
 
 
-def stop_overview_review(directory: Path, rid: str, translate: Any) -> dict[str, Any]:
+def _overview_stop_request(body: Any, translate: Any) -> tuple[str, str, int | None]:
+    """The review, the scope and, when the reviewer confirmed it, the number of unconfirmed browser
+    storages to accept. The number travels in the body like every other write, never in a query."""
+    accept = body.get("acceptUnconfirmedSaves") if isinstance(body, dict) else None
+    if (
+        not isinstance(body, dict)
+        or not {"reviewId", "scope"} <= set(body) <= {"reviewId", "scope", "acceptUnconfirmedSaves"}
+        or not isinstance(body["reviewId"], str)
+        or not ledger.RID.fullmatch(body["reviewId"])
+        or ("acceptUnconfirmedSaves" in body and (type(accept) is not int or accept < 1))
+    ):
+        raise Reject(400, "bad-overview-stop", translate("serve.err.overviewStopBody"))
+    return body["reviewId"], body["scope"], accept
+
+
+def stop_overview_review(
+    directory: Path, rid: str, translate: Any, *, accept_unconfirmed: int | None = None
+) -> dict[str, Any]:
     """Only dispatch to the live service verified for this ledger entry."""
     deadline = time.monotonic() + 10.0
     state = review_stop.load(directory)
@@ -2963,7 +2993,9 @@ def stop_overview_review(directory: Path, rid: str, translate: Any) -> dict[str,
         state = review_stop.status(directory)
         if state["state"] == "stopping":
             return state
-    state = _request_live_review_stop(directory, port, state, deadline, wait_for_exit=True)
+    state = _request_live_review_stop(
+        directory, port, state, deadline, wait_for_exit=True, accept_unconfirmed=accept_unconfirmed
+    )
     if state["state"] == "active":
         return unconfirmed("http", "stop-status-unconfirmed")
     return state
@@ -3707,13 +3739,26 @@ def _report_listener(review_dir: Path) -> None:
         command = _ensure_wait_cli(review_dir, binding)
         # 只等批次或只等某一阶段的等待在跑：它接收一部分提交，分析轮次或另一阶段没人领
         limited = result["state"] in listener.RESTORABLE and bool(result["limited"])
+        unconfirmed = False
+        if result["state"] == "in-progress":
+            receiver = wakeup.receiver_status(review_dir, binding=binding)
+            if receiver.get("state") == "unconfirmed":
+                unconfirmed = True
+                command = _confirm_cli(review_dir, binding)
     except Exception as exc:  # 监听检查失败不能拖垮服务启动，但要说明无法确认
         print(T("serve.listener.checkFailed", reason=type(exc).__name__), file=sys.stderr)
         return
-    key = "serve.listener.limited" if limited else LISTENER_NOTICE.get(result["state"])
+    key = (
+        "serve.listener.limited"
+        if limited
+        else "serve.listener.receiptUnconfirmed"
+        if unconfirmed
+        else LISTENER_NOTICE.get(result["state"])
+    )
     if key:
         pids = result["limited"] if limited else result["pids"]
-        print(T(key, command=command, pids=", ".join(str(p) for p in pids)), file=sys.stderr)
+        text = T(key, command=command, pids=", ".join(str(p) for p in pids))
+        print(text.lstrip() if unconfirmed else text, file=sys.stderr)
         if result["batch"] == "pending":
             print(T("serve.listener.backlog"), file=sys.stderr)
     if result["limited"] and not limited:  # 监听进程之外，这些等待仍会抢先领取批次
@@ -3726,6 +3771,22 @@ def _ensure_wait_cli(review_dir: Path, binding: dict[str, Any]) -> str:
     """绑定会话照原样运行的 ensure-wait 命令。解释器写成 python3 / python：带空格的解释器路径要加引号，
     放在行首时 PowerShell 会把它当成表达式，不能直接运行。"""
     return f"{fsutil.python_cli()} {fsutil.join_cli(listener.ensure_command(review_dir, binding)[1:])}"
+
+
+def _confirm_cli(review_dir: Path, binding: dict[str, Any]) -> str:
+    """绑定会话照原样运行的 confirm 命令，参数格式与 _ensure_wait_cli 一致。"""
+    identity = wakeup.binding_identity(binding)
+    notes_py = str(Path(__file__).resolve().with_name("notes.py"))
+    args = [
+        notes_py,
+        "confirm",
+        str(Path(review_dir).resolve()),
+        "--harness",
+        identity["harness"],
+        "--session",
+        identity["sessionId"],
+    ]
+    return f"{fsutil.python_cli()} {fsutil.join_cli(args)}"
 
 
 # ---------- 审阅台账：list / forget ----------
@@ -3829,8 +3890,12 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
         delivery, stages = _receiver_waits(d, m, handoff)
         row["agentDelivery"] = delivery
         event = "review" if latest.get("status") in ("review", "reviewing") else "handoff"
-        if (
-            delivery.get("state") == "received"
+        receiver = delivery.get("receiver") if isinstance(delivery.get("receiver"), dict) else {}
+        if receiver.get("state") == "processing" and receiver.get("receipt") == "confirmed":
+            row["receiptConfirmed"] = True
+        elif (
+            not row["processing"]
+            and delivery.get("state") == "received"
             and delivery.get("seq") == latest.get("seq")
             and delivery.get("event") == event
         ):
@@ -3846,6 +3911,39 @@ def review_row(rid: str, e: dict[str, Any]) -> dict[str, Any]:
         (row["pending"] and not takes_draft) or (row["review"] and not takes_review)
     )
     return row
+
+
+def _print_takeover_gap(row: dict[str, Any]) -> bool:
+    """接手未确认或接收不可用时给出可执行的恢复说明；已输出时返回 True，避免 list 重复提示。"""
+    delivery = row.get("agentDelivery") or {}
+    if not isinstance(delivery, dict):
+        return False
+    inner = delivery.get("receiver") if isinstance(delivery.get("receiver"), dict) else {}
+    state = inner.get("state")
+    short = str(row.get("reviewId") or "")[:8]
+    review_dir = Path(row["dir"])
+    if state == "unconfirmed":
+        if inner.get("recovery") == "event-ack":
+            print(T("serve.listener.eventAck"))
+        else:
+            try:
+                binding = wakeup.load_binding(review_dir)
+            except (OSError, ValueError, KeyError):
+                binding = None
+            command = (
+                _confirm_cli(review_dir, binding)
+                if binding and binding.get("adapter") == "wait"
+                else f"notes.py confirm {short}"
+            )
+            print(T("serve.listener.receiptUnconfirmed", command=command))
+        return True
+    if state == "unavailable" and inner.get("seq") is not None:
+        if inner.get("recovery") == "event-bind":
+            print(T("serve.listener.eventBind"))
+        else:
+            print(T("serve.listener.unavailable", command=_unattended_command(review_dir)))
+        return True
+    return False
 
 
 def _unattended_command(review_dir: Path) -> str:
@@ -3929,7 +4027,8 @@ def list_reviews(under: Path | None, as_json: bool, locale: str | None = None) -
         print(T("serve.msg.reviewHead", rid=r["reviewId"][:8], name=r["name"] or T("serve.msg.unknownName")))
         print(T("serve.msg.reviewLine", port=r["port"] or T("serve.msg.noPort"), state=state, sub=sub, who=who))
         print(T("serve.msg.reviewDir", dir=r["dir"]))
-        if r["unattended"]:
+        printed_gap = _print_takeover_gap(r)
+        if r["unattended"] and not printed_gap:
             delivery = r["agentDelivery"] or {}
             if delivery.get("state") == "error":
                 print(T("serve.listener.receiverError"))
@@ -4617,7 +4716,9 @@ def check(locale: str | None = None) -> int:
     return 1 if failed else 0
 
 
-def _stop_review_from_cli(review_dir: Path, timeout: float, *, wait_for_exit: bool = False) -> dict[str, Any]:
+def _stop_review_from_cli(
+    review_dir: Path, timeout: float, *, wait_for_exit: bool = False, accept_unconfirmed: int | None = None
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     with review_stop.stop_attempt(review_dir, deadline=deadline) as owns_attempt:
         state = review_stop.load(review_dir)
@@ -4639,16 +4740,24 @@ def _stop_review_from_cli(review_dir: Path, timeout: float, *, wait_for_exit: bo
                 return review_stop.mark(review_dir, "http", "incomplete", "upgrade-required")
             if not alive:
                 review_stop.mark(review_dir, "http", "stopped")
-                return review_stop.coordinate(review_dir, deadline=deadline)
+                return review_stop.coordinate(review_dir, deadline=deadline, accept_unconfirmed=accept_unconfirmed)
             review_stop.coordinate(review_dir, deadline=deadline)
             review_stop.mark(review_dir, "hooks", "incomplete", "background-hooks-unconfirmed")
             return review_stop.mark(review_dir, "http", "incomplete", "http-status-unconfirmed")
 
-    return _request_live_review_stop(review_dir, port, state, deadline, wait_for_exit=wait_for_exit)
+    return _request_live_review_stop(
+        review_dir, port, state, deadline, wait_for_exit=wait_for_exit, accept_unconfirmed=accept_unconfirmed
+    )
 
 
 def _request_live_review_stop(
-    review_dir: Path, port: int, state: dict[str, Any], deadline: float, *, wait_for_exit: bool = False
+    review_dir: Path,
+    port: int,
+    state: dict[str, Any],
+    deadline: float,
+    *,
+    wait_for_exit: bool = False,
+    accept_unconfirmed: int | None = None,
 ) -> dict[str, Any]:
     # The live server owns coordination, including the last state write after the socket closes.
     try:
@@ -4661,6 +4770,8 @@ def _request_live_review_stop(
         }
         if wait_for_exit:
             body["waitForExit"] = True
+        if accept_unconfirmed is not None:
+            body["acceptUnconfirmed"] = accept_unconfirmed
         code, _, raw = _review_request(port, state["reviewId"], "/api/server/stop", body, remaining + 1)
         response = json.loads(raw)
         stop = response.get("stop") if isinstance(response, dict) else None
@@ -4682,14 +4793,41 @@ def _request_live_review_stop(
     return review_stop.load(review_dir)
 
 
-def stop_review_command(review_dir: Path, *, query: bool, timeout: float) -> int:
+def stop_review_command(review_dir: Path, *, query: bool, timeout: float, accept_unconfirmed: bool = False) -> int:
     review_dir = review_dir.resolve()
     try:
         timeout = review_stop.validate_timeout(timeout)
     except ValueError:
         raise ValueError(T("serve.err.badStopTimeout")) from None
-    result = review_stop.status(review_dir) if query else _stop_review_from_cli(review_dir, timeout)
+    counted = None
+    if accept_unconfirmed:
+        if query:
+            raise ValueError(T("serve.err.stopAcceptUnavailable"))
+        # Only what an earlier stop counted can be confirmed, never the flag on its own.
+        # Saying it again after that stop already finished changes nothing.
+        current = review_stop.status(review_dir)
+        save = current["components"]["save"]
+        counted = save.get("unconfirmed")
+        if current["state"] == "stopped":
+            counted = None
+        elif save.get("error") != "save-protection-unconfirmed" or type(counted) is not int:
+            raise ValueError(T("serve.err.stopAcceptUnavailable"))
+        elif save.get("unseen") != counted:
+            # A storage that registered again still owes a receipt. Accepting cannot skip it.
+            raise ValueError(T("serve.err.stopAcceptReconnected"))
+    result = (
+        review_stop.status(review_dir)
+        if query
+        else _stop_review_from_cli(review_dir, timeout, accept_unconfirmed=counted)
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    save = result["components"]["save"]
+    if counted is not None and save.get("error") == "save-protection-unconfirmed":
+        if save.get("unconfirmed") != counted:
+            # Nothing was accepted: the live count is no longer the one the reviewer confirmed.
+            print(T("serve.stopAcceptChanged", confirmed=counted, count=save.get("unconfirmed", 0)), file=sys.stderr)
+        elif save.get("unseen") != counted:
+            print(T("serve.err.stopAcceptReconnected"), file=sys.stderr)
     return 0 if query or result["state"] == "stopped" else 1
 
 
@@ -4743,12 +4881,18 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument("dir", type=str, help=T("serve.opt.dirOrId"))
         ap.add_argument("--status", action="store_true", help=T("serve.opt.stopStatus"))
         ap.add_argument("--timeout", type=float, default=10.0, help=T("serve.opt.stopTimeout"))
+        ap.add_argument("--accept-unconfirmed-saves", action="store_true", help=T("serve.opt.stopAcceptUnconfirmed"))
         a = ap.parse_args(rest[1:])
         try:
             d = vault_reviews.resolve_dir(a.dir)
             with vault_reviews.operation(d):
                 set_locale(cli_locale(locale_choice, d))
-                return stop_review_command(d, query=a.status or rest[0] == "stop-status", timeout=a.timeout)
+                return stop_review_command(
+                    d,
+                    query=a.status or rest[0] == "stop-status",
+                    timeout=a.timeout,
+                    accept_unconfirmed=a.accept_unconfirmed_saves,
+                )
         except (ledger.LedgerError, OSError, ValueError) as error:
             print(T("serve.msg.error", detail=error), file=sys.stderr)
             return 2

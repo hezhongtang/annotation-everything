@@ -114,7 +114,8 @@ class ReceiverCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         receiver = json.loads(result.stdout)["receiver"]
         self.assertEqual(
-            (receiver["harness"], receiver["sessionId"], receiver["state"]), ("Claude Code", "session-a", "idle")
+            (receiver["harness"], receiver["sessionId"], receiver["state"]),
+            ("Claude Code", "session-a", "unavailable"),
         )
 
     def test_check_supports_a_wait_binding_without_a_desktop_socket(self):
@@ -189,7 +190,8 @@ class ReceiverCliTests(unittest.TestCase):
         self.assertEqual(code, 200)
         receiver = data["receiver"]
         self.assertEqual(
-            (receiver["harness"], receiver["sessionId"], receiver["state"]), ("Claude Code", "session-a", "idle")
+            (receiver["harness"], receiver["sessionId"], receiver["state"]),
+            ("Claude Code", "session-a", "unavailable"),
         )
         self.assertNotIn(str(self.review), json.dumps(receiver))
         self.assertNotIn("socketPath", receiver)
@@ -220,13 +222,19 @@ class ReceiverCliTests(unittest.TestCase):
         self.assertEqual(code, 200, result)
         stdout, stderr = process.communicate(timeout=5)
         self.assertEqual(process.returncode, 0, stdout + stderr)
+        claimed = self.request(server)[1]["receiver"]
+        self.assertEqual(claimed["state"], "unconfirmed")
+        confirmed = self.cli(
+            "notes.py", "confirm", str(self.review), AE_HARNESS="Claude Code", AE_SESSION_ID="session-a"
+        )
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout + confirmed.stderr)
         self.assertEqual(self.request(server)[1]["receiver"]["state"], "processing")
         done = self.cli(
             "notes.py", "done", str(self.review), "--seq", "1", AE_HARNESS="Claude Code", AE_SESSION_ID="session-a"
         )
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         after = self.request(server)[1]["receiver"]
-        self.assertEqual((after["bindingId"], after["state"]), (receiver["bindingId"], "idle"))
+        self.assertEqual((after["bindingId"], after["state"]), (receiver["bindingId"], "unavailable"))
 
     def test_waiter_exits_after_transfer_and_cannot_claim_for_its_old_session(self):
         self.bind()

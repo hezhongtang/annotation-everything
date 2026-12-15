@@ -60,6 +60,7 @@ FULL_ORDER = (
     "review-overview",
     "review-overview-stop",
     "review-overview-stop-scope",
+    "review-stop-after-restart",
     "css-fidelity",
     "pptx-review",
     "word-pane-launch",

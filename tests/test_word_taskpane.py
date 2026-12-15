@@ -458,7 +458,8 @@ class TaskpaneTests(unittest.TestCase):
         self.assertEqual(status, 200)
         received = opened["receiver"]
         self.assertEqual(
-            (received["state"], received["harness"], received["sessionId"]), ("idle", "Codex", "first-session")
+            (received["state"], received["harness"], received["sessionId"]),
+            ("unavailable", "Codex", "first-session"),
         )
         wakeup.bind_wait(review, "Codex", "other-session", replace=True)
         for path, request in (

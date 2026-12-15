@@ -72,8 +72,8 @@ SCENARIOS: list[Scenario] = [
     Scenario(
         parallel_safe=True,
         id="receiver-binding",
-        title="接收方身份：harness、会话和等待／处理／未等待状态常显，双语与旧服务提示一致",
-        fixture="fixtures/sample 合成审阅；显式等待会话绑定；notes.py wait/claim/done 真实子进程",
+        title="接收方身份：harness、会话和等待／未确认／处理／接收不可用状态常显，双语与旧服务提示一致",
+        fixture="fixtures/sample 合成审阅；显式等待会话绑定；notes.py wait/confirm/done 真实子进程",
         isolation="独立审阅目录、端口与浏览器上下文；等待者与服务全部登记回收",
     ),
     Scenario(
@@ -254,6 +254,16 @@ SCENARIOS: list[Scenario] = [
         title="总览批量停止：范围与固定目标、逐项结果、刷新与双语、部分完成后只重试失败项",
         fixture="fixtures/sample 构建的两个独立工作区；真实回环服务与合成保存失败；停止期间另启动审阅",
         isolation="独立台账、审阅目录、端口与浏览器上下文，服务在场景结束时回收",
+    ),
+    Scenario(
+        parallel_safe=True,
+        id="review-stop-after-restart",
+        title="换浏览器停止：浏览器 A 正常停止并退出后，同一地址重启，独立浏览器存储 B 停止时两次均显示已停止；"
+        "重启后未打开页面时命令行可停止；回执之后排进的改动仍受保护；"
+        "失联登记的提示说明数量与原因，不把它说成当前连接的标签页",
+        fixture="fixtures/sample 构建的一份合成审阅；真实回环服务在同一端口多次重启；多组独立浏览器存储；"
+        "回执之后排进的一条合成批注；服务异常退出留下的登记",
+        isolation="独立审阅目录、端口与浏览器存储，每轮服务在结束后回收",
     ),
     Scenario(
         parallel_safe=True,
