@@ -372,13 +372,42 @@ class PresenterStateMachineAndShortcutsTests(unittest.TestCase):
             ("function openComposer(", '$("focusBtn").onclick='),
         )
 
+    def test_reenter_while_fullscreen_exit_is_pending_requests_fullscreen_again(self):
+        # exitFullscreen() 只登记退出，元素要到下一帧才清空。这一帧里再按 F，
+        # 退出完成后必须重新请求原生全屏，不能停在只有 CSS 的专注模式。
+        _check_contract(
+            """
+            let finishExit=null;
+            document.documentElement.requestFullscreen=()=>new Promise(resolve=>{
+              document.fullscreenElement=document.documentElement;
+              document.dispatch("fullscreenchange");
+              resolve();
+            });
+            document.exitFullscreen=()=>new Promise(resolve=>{
+              finishExit=()=>{document.fullscreenElement=null;document.dispatch("fullscreenchange");resolve()};
+            });
+            await toggleFocus(true);
+            assert.ok(focusMode&&document.fullscreenElement);
+            const leaving=toggleFocus(false);
+            assert.ok(!focusMode&&document.fullscreenElement,"退出已登记，元素仍在");
+            const reentering=toggleFocus(true);
+            assert.ok(focusMode,"退出未完成时按 F 应重新打开专注模式");
+            finishExit();
+            await leaving;await reentering;
+            assert.ok(focusMode&&document.fullscreenElement,"退出完成后应重新进入原生全屏");
+            document.fullscreenElement=null;document.dispatch("fullscreenchange");
+            assert.ok(!focusMode&&$("presenterBar").hidden,"之后浏览器自己退出，仍应关闭专注模式");
+            """,
+            ("function openComposer(", '$("focusBtn").onclick='),
+        )
+
     def test_toolbar_mouseup_does_not_reopen_an_existing_text_selection(self):
         # 稿件里还有旧选区时，点工具栏只切换工具，不能把选区条再弹出来接走 R / B / M。
         _run_presenter_program(
             [
                 (CORE_START, CORE_END),
                 (
-                    'document.addEventListener("mouseup",e=>{',
+                    "let presenterPressOnBar=false;",
                     "// 报告 ↔ 讲稿对应句",
                 ),
             ],
@@ -395,11 +424,15 @@ class PresenterStateMachineAndShortcutsTests(unittest.TestCase):
             focusMode=true; Presenter.syncFocus();
             $("presenterToolSlot").append($("presenterPointerBtn"));
             $("presenterBar").append($("presenterToolSlot"));
+            document.dispatch("mousedown",{target:$("presenterPointerBtn"),clientX:20,clientY:20});
             document.dispatch("mouseup",{target:$("presenterPointerBtn"),clientX:20,clientY:20});
             assert.equal(selShown,0,"点演示工具栏重新弹出了选区条");
             assert.ok(!$("selbar").classList.contains("on"));
+            document.dispatch("mousedown",{target:$("slide"),clientX:400,clientY:280});
+            document.dispatch("mouseup",{target:$("presenterPointerBtn"),clientX:20,clientY:20});
+            assert.equal(selShown,1,"从稿件拖到工具栏松开仍应弹出选区条");
             document.dispatch("mouseup",{target:$("slide"),clientX:400,clientY:300});
-            assert.equal(selShown,1,"在稿件上松开仍应弹出选区条");
+            assert.equal(selShown,2,"在稿件上松开仍应弹出选区条");
             return true;
             """,
         )

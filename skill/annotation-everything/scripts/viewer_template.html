@@ -1112,21 +1112,40 @@ function applyFocus(on){
   focusMode=on;document.body.classList.toggle("focus-mode",on);$("focusBtn").setAttribute("aria-pressed",String(on));
   closeComposer();Presenter.syncFocus();fit();if(typeof renderAddHand==="function")renderAddHand();
 }
+let nativeExitPending=false,pendingNativeEnter=false;
 async function toggleFocus(on=!focusMode){
   if(on){
     if(overviewShown())return;
     applyFocus(true);
+    // 退出只是先登记，元素要到下一帧才清空。这一帧里再按 F，等退出事件之后再请求原生全屏。
+    if(nativeExitPending&&document.fullscreenElement){pendingNativeEnter=true;return}
     try{if(!document.fullscreenElement&&document.documentElement.requestFullscreen)await document.documentElement.requestFullscreen()}
     catch(error){/* Fullscreen API 不可用时保留覆盖窗口的 CSS 专注模式。 */}
     if(!focusMode&&document.fullscreenElement){try{await document.exitFullscreen()}catch(error){}}
   }else{
     // 主动退出时先放下原生全屏标记：fullscreenchange 会晚一帧到，届时可能已经重新进入。
-    applyFocus(false);keepFocusOnExit=false;nativeFocus=false;
-    if(document.fullscreenElement){try{await document.exitFullscreen()}catch(error){}}
+    applyFocus(false);keepFocusOnExit=false;nativeFocus=false;pendingNativeEnter=false;
+    if(document.fullscreenElement&&!nativeExitPending){
+      nativeExitPending=true;
+      try{await document.exitFullscreen()}catch(error){}
+      nativeExitPending=false;
+      if(pendingNativeEnter&&!document.fullscreenElement&&document.documentElement.requestFullscreen){
+        pendingNativeEnter=false;
+        try{await document.documentElement.requestFullscreen()}catch(error){}
+      }
+    }
   }
 }
 document.addEventListener("fullscreenchange",()=>{
-  if(document.fullscreenElement){nativeFocus=focusMode;return}
+  if(document.fullscreenElement){nativeFocus=focusMode;pendingNativeEnter=false;return}
+  if(pendingNativeEnter){
+    pendingNativeEnter=false;
+    try{
+      const request=document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();
+      if(request&&request.then)request.then(()=>{},()=>{});
+    }catch(error){}
+    return;
+  }
   if(!nativeFocus)return;
   nativeFocus=false;
   // 浏览器也可能用 Esc 退出原生全屏；浮层关闭后仍保留 CSS 专注模式，下一次 Esc 再退出。
@@ -3051,10 +3070,15 @@ function clearSelection(){try{getSelection().removeAllRanges();if(sr.getSelectio
 document.addEventListener("pointerdown",e=>{if(!$("selbar").contains(e.target)&&!$("repbox").contains(e.target))hideSelbar();
   if(!$("pinpop").contains(e.target))closePinPop();
   if(!$("stylemenu").contains(e.target)&&e.target.id!=="styleBtn"&&!e.target.closest("#styleBtn"))closeStyleMenu()});
-document.addEventListener("mousedown",e=>{pptxDown=e.button===0?{x:e.clientX,y:e.clientY}:null});   // PPT 元素点击：区分单击与拖动/拖选
+let presenterPressOnBar=false;
+document.addEventListener("mousedown",e=>{
+  pptxDown=e.button===0?{x:e.clientX,y:e.clientY}:null;   // PPT 元素点击：区分单击与拖动/拖选
+  presenterPressOnBar=$("presenterBar").contains(e.target);
+});
 document.addEventListener("mouseup",e=>{
-  // 点演示工具栏只是切换工具。稿件里留下的旧选区不能因此把选区条再弹出来，否则 R / B / M 会被选区快捷键接走。
-  if($("presenterBar").contains(e.target))return;
+  // 按下和松开都在工具栏上，才是点击工具栏。旧选区不能因此把选区条再弹出来，否则 R / B / M 会被接走。
+  // 从稿件拖选、只是在工具栏上松开，这一次新选区仍要弹出选区条。
+  if(presenterPressOnBar&&$("presenterBar").contains(e.target))return;
   if(Presenter.getTool()!=="off"&&$("slide").contains(e.target))return;
   if($("selbar").contains(e.target)||$("repbox").contains(e.target)||markMode)return;
   const got=selectedText(e);
