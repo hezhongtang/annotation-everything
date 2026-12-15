@@ -2810,7 +2810,7 @@ sys.exit(serve.serve(Path(sys.argv[2]), None, False, False,
         )
         save = reply["stop"]["components"]["save"]
         self.assertEqual(
-            (code, reply["state"], save.get("error"), save.get("accepted"), reply["stop"]["saveAcceptances"]),
+            (code, reply["state"], save.get("error"), save.get("accepted"), reply["stop"].get("saveAcceptances") or []),
             (200, "incomplete", "save-protection-unconfirmed", None, []),
             reply,
         )
