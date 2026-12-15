@@ -483,6 +483,231 @@ def presenter_pointer_checks(page):
     page.keyboard.press("m")
 
 
+def _png_center_rgb(raw: bytes) -> tuple[int, int, int]:
+    """解码 8 位 RGB/RGBA PNG 截图切片，返回中心像素 (r, g, b)。"""
+    import zlib
+
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    pos = 8
+    width = height = color_type = 0
+    idat = bytearray()
+    while pos < len(raw):
+        length, kind = struct.unpack(">I4s", raw[pos : pos + 8])
+        data = raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", data[:10])
+            assert bit_depth == 8 and color_type in (2, 6), (bit_depth, color_type)
+        elif kind == b"IDAT":
+            idat.extend(data)
+        elif kind == b"IEND":
+            break
+    bpp = 4 if color_type == 6 else 3
+    stride = width * bpp
+    raw_rows = zlib.decompress(bytes(idat))
+    prev = bytearray(stride)
+    rows: list[bytes] = []
+    offset = 0
+    for _ in range(height):
+        flt = raw_rows[offset]
+        offset += 1
+        cur = bytearray(raw_rows[offset : offset + stride])
+        offset += stride
+        if flt == 1:
+            for j in range(bpp, stride):
+                cur[j] = (cur[j] + cur[j - bpp]) & 0xFF
+        elif flt == 2:
+            for j in range(stride):
+                cur[j] = (cur[j] + prev[j]) & 0xFF
+        elif flt == 3:
+            for j in range(stride):
+                left = cur[j - bpp] if j >= bpp else 0
+                cur[j] = (cur[j] + ((left + prev[j]) >> 1)) & 0xFF
+        elif flt == 4:
+            for j in range(stride):
+                a = cur[j - bpp] if j >= bpp else 0
+                b = prev[j]
+                c = prev[j - bpp] if j >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                cur[j] = (cur[j] + pr) & 0xFF
+        elif flt != 0:
+            raise AssertionError(f"unsupported PNG filter {flt}")
+        rows.append(bytes(cur))
+        prev = cur
+    cx, cy = width // 2, height // 2
+    px = rows[cy][cx * bpp : cx * bpp + 3]
+    return px[0], px[1], px[2]
+
+
+def presenter_trail_checks(page):
+    """#247 指针拖线：箭尖对齐、停留后淡出、连续两笔互不打断、翻页与退出清除、关指针恢复选区。
+
+    结果取自页面截图的中心像素：redness = r - max(g, b)，红色拖线（#ff354b）约 180，白底与深色页约 0。
+    采样前把鼠标移到稿件右上角，避免自定义指针遮住采样点。时间相关的结论都用逐次采样推出，不写固定睡等。
+    """
+    bar = page.get_by_role("toolbar", name="演示工具栏")
+    pointer = bar.get_by_role("button", name="演示指针", exact=True)
+    box = page.locator("#host #ae-frame").bounding_box()
+    x0 = round(box["x"] + box["width"] * 0.25)
+    xm = round(box["x"] + box["width"] * 0.45)
+    x1 = round(box["x"] + box["width"] * 0.65)
+    y1 = round(box["y"] + box["height"] * 0.55)
+    y2 = round(box["y"] + box["height"] * 0.72)
+    park = (round(box["x"] + box["width"] * 0.85), round(box["y"] + box["height"] * 0.20))
+
+    def redness(x: int, y: int) -> int:
+        rgb = _png_center_rgb(page.screenshot(clip={"x": x - 1, "y": y - 1, "width": 3, "height": 3}))
+        return rgb[0] - max(rgb[1], rgb[2])
+
+    def draw(y: int, x_end: int = x1, steps: int = 6) -> None:
+        page.mouse.move(x0, y)
+        page.mouse.down()
+        page.mouse.move(x_end, y, steps=steps)
+        page.mouse.up()
+        page.mouse.move(*park)
+
+    # 单纯移动、点击工具栏与款式菜单都不落笔。菜单向上展开，压在稿件下沿上方，所以也要采菜单项所在位置。
+    page.keyboard.press("1")
+    page.mouse.move(x0, y1)
+    page.mouse.move(x1, y1, steps=6)
+    page.mouse.move(*park)
+    plain = [redness(x0, y1), redness(xm, y1)]
+    ok(max(plain) <= 5, f"演示指针单纯移动不留线（{plain}）")
+    bar.get_by_role("button", name="指针款式").click()
+    item = bar.get_by_role("menu", name="选择指针款式").get_by_role("menuitem", name="珊瑚折纸")
+    item_box = item.bounding_box()
+    item.click()
+    page.mouse.move(*park)
+    clicked = [
+        redness(x0, y1),
+        redness(xm, y1),
+        redness(round(item_box["x"] + item_box["width"] / 2), round(item_box["y"] + 14)),
+    ]
+    ok(max(clicked) <= 5, f"点击演示工具栏与款式菜单不落笔（{clicked}）")
+
+    # 按住拖动：起笔在箭尖，拖到哪画到哪，线宽正常，且不触发选区或批注输入框。
+    page.mouse.move(x0, y1)
+    page.mouse.down()
+    page.mouse.move(x1, y1, steps=8)
+    at_tip = redness(x0, y1)
+    before_tip = redness(x0 - 5, y1)
+    at_mid = redness(xm, y1)
+    above_line = redness(xm, y1 - 8)
+    ok(
+        at_tip >= 140 and before_tip <= 5 and at_mid >= 140 and above_line <= 5,
+        f"落笔与箭尖对齐，拖动时连续画出红线（tip={at_tip}, before={before_tip}, mid={at_mid}, above={above_line}）",
+    )
+    page.mouse.up()
+    t_up = time.monotonic()
+    page.mouse.move(*park)
+    ok(page.locator("#selbar").is_hidden() and page.locator("#nform").is_hidden(), "拖线不触发文本选区或批注输入")
+
+    # 松手后先停留、再逐渐淡出、最后移除。全程逐次采样，从样本推出三个阶段的时刻。
+    samples: list[tuple[float, int]] = []
+
+    def gone() -> bool:
+        value = redness(xm, y1)
+        samples.append((time.monotonic() - t_up, value))
+        return value <= 5
+
+    cleared = wait_until(gone, page, 4.0, condition="指针拖线淡出并完全移除")
+    held = [t for t, value in samples if value >= 140]
+    fading = [t for t, value in samples if 15 < value < 140]
+    removed = samples[-1][0] if cleared else 0.0
+    ok(
+        cleared
+        and bool(held)
+        and held[-1] >= 0.5
+        and bool(fading)
+        and fading[0] <= 1.15
+        and 1.25 <= removed <= 2.2
+        and redness(x0, y1) <= 5,
+        f"拖线松手后停留约 600 ms，再用约 900 ms 淡出并移除（最后全显 {held[-1] if held else None}s，"
+        f"首次变淡 {fading[0] if fading else None}s，移除 {removed:.2f}s）",
+    )
+
+    # 连续两笔：第一笔开始淡出后再画第二笔，第二笔不重置也不清掉第一笔；第一笔按时移除时第二笔还在。
+    page.keyboard.press("1")
+    draw(y1)
+    ok(
+        wait_until(lambda: redness(xm, y1) < 135, page, 2.5, condition="第一笔进入淡出阶段"),
+        "第一笔按自己的时间开始淡出",
+    )
+    page.keyboard.press("6")
+    draw(y2)
+    first_after = redness(xm, y1)
+    second_fresh = redness(xm, y2)
+    first_removed = wait_until(lambda: redness(xm, y1) <= 5, page, 2.5, condition="第一笔完全移除")
+    second_kept = redness(xm, y2)
+    second_removed = wait_until(lambda: redness(xm, y2) <= 5, page, 3.0, condition="第二笔随后完全移除")
+    ok(
+        40 <= first_after <= 150 and second_fresh >= 140 and first_removed and second_kept >= 100 and second_removed,
+        f"连续两笔各按自己的时间淡出，互不打断（第一笔 {first_after}→移除，第二笔 {second_fresh}→{second_kept}→移除）",
+    )
+
+    # 翻页立即清掉拖线，不串到新页；深色页上同样能画；回到原页不恢复。
+    draw(y1)
+    ok(redness(xm, y1) >= 140, "翻页前拖线可见")
+    page.keyboard.press("ArrowRight")
+    page.get_by_role("heading", name="目录").first.wait_for(state="visible", timeout=3000)
+    next_page_clean = redness(xm, y1)
+    draw(y2)
+    dark_trail = redness(xm, y2)
+    page.keyboard.press("ArrowLeft")
+    page.get_by_role("heading", name="示例咖啡").first.wait_for(state="visible", timeout=3000)
+    back = [redness(xm, y1), redness(xm, y2)]
+    ok(
+        next_page_clean <= 5 and dark_trail >= 140 and max(back) <= 5,
+        f"翻页清除拖线不串页，深色页可画，回到原页不恢复（新页 {next_page_clean}，深色页 {dark_trail}，返回 {back}）",
+    )
+
+    # 退出全屏再进入：拖线不恢复。
+    draw(y1)
+    bar.get_by_role("button", name="退出全屏").click()
+    # 退出会先摘掉专注样式，再等原生全屏的 fullscreenchange。样式一消失就按 F，
+    # 迟到的退出事件会把刚进入的专注模式再次关掉。
+    ok(
+        wait_dom(page, "() => !document.fullscreenElement", 3)
+        and not page.evaluate("document.body.classList.contains('focus-mode')")
+        and bar.is_hidden(),
+        "退出全屏收起工具栏",
+    )
+    page.keyboard.press("f")
+    bar.wait_for(state="visible", timeout=3000)
+    after_return = redness(xm, y1)
+    ok(after_return <= 5, f"退出全屏再进入不恢复拖线（{after_return}）")
+
+    # 拖到一半按 M：立即停笔，不粘笔；已画的部分照常淡出。
+    page.keyboard.press("m")
+    page.mouse.move(x0, y1)
+    page.mouse.down()
+    page.mouse.move(xm, y1, steps=5)
+    page.keyboard.press("m")
+    page.mouse.move(x1, y1, steps=5)
+    page.mouse.up()
+    page.mouse.move(*park)
+    drawn = redness((x0 + xm) // 2, y1)
+    after_switch = redness(x1, y1)
+    partial_removed = wait_until(
+        lambda: redness((x0 + xm) // 2, y1) <= 5, page, 3.5, condition="切换工具时结束的拖线完全移除"
+    )
+    ok(
+        pointer.get_attribute("aria-pressed") == "false" and drawn >= 140 and after_switch <= 5 and partial_removed,
+        f"拖动中按 M 立即停笔不粘笔，已画部分照常淡出（已画 {drawn}，之后 {after_switch}）",
+    )
+
+    # 指针已关闭：拖动恢复为文本选区。
+    drag_select(page, page.locator("#host h1").first)
+    selbar_shown = page.is_visible("#selbar")
+    page.keyboard.press("Escape")
+    ok(
+        selbar_shown and page.locator("#selbar").is_hidden() and bar.is_visible(),
+        "指针关闭后拖动恢复文本选区，Esc 关闭选区条并保持全屏",
+    )
+
+
 def focus_mode_checks(browser, tmp: Path):
     review = tmp / "focus"
     report = tmp / "focus-contrast.html"
@@ -536,6 +761,8 @@ def focus_mode_checks(browser, tmp: Path):
             before = disk_notes(review)
             presenter_pointer_checks(page)
             ok(disk_notes(review) == before, "演示指针不改变落盘批注")
+            presenter_trail_checks(page)
+            ok(disk_notes(review) == before, "指针拖线不改变落盘批注")
             page.keyboard.press("c")
             page.keyboard.type("m146")
             ok(page.input_value("#ntext") == "m146", "浮动输入框正常接收指针快捷键")
