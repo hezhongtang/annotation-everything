@@ -401,8 +401,7 @@ class VideoPagePureTests(unittest.TestCase):
         actual = interaction_program(
             [
                 ("const sameReview=", "function mirror()"),
-                ("function send(op,", "// 总览和命令行"),
-                ("let handPollKey=", "function applyServer("),
+                ("function send(op,", "function applyServer("),
                 ("async function poll(){", "// ---------- 服务不在时"),
                 ("const BATCH_STATUS=", "const DELIVERY_LABEL="),
             ],
@@ -410,6 +409,7 @@ class VideoPagePureTests(unittest.TestCase):
             const APP="ae",RID="synthetic",FILE=false,DOCX=null,PPTX=null,VIDEO=true,navigator={},document={hidden:false};
             const storage=new Map(),K={pending:"p",legacyPending:"l",failed:"f"};
             const LS={get:(k,v)=>storage.get(k)??v,set:(k,v)=>{storage.set(k,v);return true}};
+            const PRIVATE=false,localStorage={getItem:key=>JSON.stringify(storage.get(key))};
             let busy=0,mode="offline",rev=1,srvNoVideo=false,srvNoFullCheck=false,analysisUpgradePoll=null,handQueued=true;
             const toast=text=>{$("toast").textContent=text},renderDocxBlock=()=>{},renderPptxBlock=()=>{},renderVideoBlock=()=>{};
             const updateMode=()=>{},setHand=()=>{},applyServer=()=>{},posts=[];
@@ -417,6 +417,10 @@ class VideoPagePureTests(unittest.TestCase):
               "video-source","video-receipt","video-decisions","video-evidence-revision","full-check"]};
             const api=async(method,path,body)=>{
               if(method==="GET"&&path==="/api/notes")return doc;
+              if(method==="POST"&&path===SAVE_PATH){
+                if(body.changed===true){posts.push("changed");return {reviewId:RID,changeToken:"a".repeat(32)}}
+                if(body.drained==="a".repeat(32)){posts.push("drained");return {reviewId:RID}}
+              }
               if(method==="POST"&&path==="/api/handoff"){
                 posts.push(body.submitId);
                 return {doc,seq:1,merged:true,status:"claimed",handoff:{latest:{seq:2,status:"pending"}}};
@@ -425,12 +429,13 @@ class VideoPagePureTests(unittest.TestCase):
             };
             """,
             """
+            savePage={pageId:"1".repeat(32),clientId:"2".repeat(32)};savePageCanReadStorage=true;
             pend.push({kind:"handoff",opId:"op1",noteIds:["n1"],submitId:"lost-response"});
             await poll();return [posts,pend.get(),$("toast").textContent];
             """,
             locale="zh-CN",
         )
-        self.assertEqual(actual[:2], [["lost-response"], []])
+        self.assertEqual(actual[:2], [["changed", "lost-response", "drained"], []])
         self.assertIn("第 1 批", actual[2])
         self.assertIn("处理中", actual[2])
 
