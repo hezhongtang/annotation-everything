@@ -175,7 +175,7 @@ def public_snapshot(value):
             if causes:
                 public["causes"] = causes
         # Counts travel; the registrations they describe do not.
-        for count in ("unconfirmed", "unseen"):
+        for count in review_save.COUNTS:
             if type(component.get(count)) is int:
                 public[count] = component[count]
     reasons = {name: item["error"] for name, item in components.items() if "error" in item}
@@ -249,7 +249,7 @@ def begin(review, *, http=None):
             component = value["components"][name]
             if component["state"] == "incomplete":
                 component["state"] = "pending"
-                for key in ("error", "failures", "detail", "unconfirmed", "unseen"):
+                for key in ("error", "failures", "detail", *review_save.COUNTS):
                     component.pop(key, None)
         running = http if http is not None else value["components"]["http"]
         if running.get("state") != "stopped":
@@ -274,27 +274,33 @@ def mark(review, name, state, error=None, *, stop_id=None, **details):
         else:
             component.pop("error", None)
         if name == "save" and state in ("stopping", "incomplete"):
-            for key in ("failures", "detail", "unconfirmed", "unseen"):
+            for key in ("failures", "detail", *review_save.COUNTS):
                 if key not in details:
                     component.pop(key, None)
         if state == "stopped":
             component.pop("failures", None)
             component.pop("detail", None)
-            component.pop("unconfirmed", None)
-            component.pop("unseen", None)
+            for count in review_save.COUNTS:
+                component.pop(count, None)
             component["stoppedAt"] = component.get("stoppedAt") or _now()
             if name == "save" and "accepted" not in details:
                 component.pop("accepted", None)
                 component.pop("acceptedAt", None)
                 component.pop("acceptedBy", None)
-            accepted = component.get("accepted")
-            if name == "save" and type(accepted) is int and accepted > 0:
-                # The components are rebuilt by the next start; what the reviewer accepted is not.
-                history = value.setdefault("saveAcceptances", [])
-                entry = {"stopId": value["stopId"], "at": component["acceptedAt"], "accepted": accepted}
-                if not any(isinstance(item, dict) and item.get("stopId") == value["stopId"] for item in history):
-                    history.append(entry)
-                value["saveAcceptances"] = history[-ACCEPTANCE_HISTORY:]
+        cleared = component.pop("cleared", 0)
+        accepted = cleared or (component.get("accepted") if state == "stopped" else None)
+        if name == "save" and type(accepted) is int and accepted > 0:
+            history = value.setdefault("saveAcceptances", [])
+            entry = {
+                "stopId": value["stopId"],
+                "at": _now() if cleared else component["acceptedAt"],
+                "accepted": accepted,
+            }
+            if cleared:
+                entry["kind"] = "history"
+            if cleared or entry not in history:
+                history.append(entry)
+            value["saveAcceptances"] = history[-ACCEPTANCE_HISTORY:]
         value["components"][name] = component
         components = value["components"]
         if any(components[item]["state"] == "incomplete" for item in COMPONENTS):
@@ -394,13 +400,7 @@ def _live_waiters(review):
 
 
 def _protect_save(review, deadline, server, browser_protocol_required, accept_unconfirmed=None):
-    """accept_unconfirmed is the number of unanswered browser storages the reviewer chose to accept.
-
-    It only ever settles storages that owe a receipt, and only when every one of them is a storage
-    no page reconnected to and the count still matches. A page that failed to save, one that
-    registered again, an unreadable registry or a page without the save protocol is not something
-    a reviewer can accept.
-    """
+    """The live service rechecks scoped decisions. Offline stops only accept clean history."""
     state = load(review)
     try:
         rid = state["reviewId"]
@@ -428,16 +428,17 @@ def _protect_save(review, deadline, server, browser_protocol_required, accept_un
         accepted_at = None
         if server is None:
             if registered:
-                storages = len(set(review_save.registered_pages(review, rid).values()))
+                counts = review_save.offline_counts(review, rid)
+                storages = counts["unconfirmed"]
                 if prior_accepted == storages and review_save.is_settled_for(review, rid, state["stopId"]):
                     accepted = prior_accepted
                     accepted_at = prior_save.get("acceptedAt") or _now()
-                elif accept_unconfirmed != storages:
+                elif accept_unconfirmed != storages or counts["changed"]:
                     mark(
                         review,
                         "save",
                         "incomplete",
-                        **review_save.unconfirmed("save-protection-unconfirmed", storages, storages),
+                        **counts,
                     )
                     return
                 else:
@@ -446,7 +447,9 @@ def _protect_save(review, deadline, server, browser_protocol_required, accept_un
             failure = server.browser_saves.protect(
                 rid,
                 state["stopId"],
-                remaining(deadline),
+                # A confirmed abandonment waits for missing receipts by design. Leave time
+                # to drain waiters and commit HTTP shutdown after that wait.
+                remaining(deadline) * (0.6 if accept_unconfirmed else 1),
                 accept=accept_unconfirmed,
                 already_accepted=bool(prior_accepted),
             )

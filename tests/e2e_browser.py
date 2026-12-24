@@ -2808,6 +2808,11 @@ def review_stop_after_restart_checks(browser, tmp: Path):
     storage_a = browser.new_context(viewport={"width": 1280, "height": 900})
     try:
         page_a = open_in(storage_a)
+        page_a.locator("#saveNow").click()
+        ok(
+            wait_dom(page_a, "() => document.getElementById('saveStatus').dataset.state==='saved'", 8),
+            "立即保存后显示本浏览器已保存",
+        )
         ok(stop_from_page(page_a, first) and stop_state(page_a, "已停止"), "浏览器 A 停止后页面显示已停止，服务退出")
     finally:
         storage_a.close()
@@ -2968,6 +2973,18 @@ def review_stop_after_restart_checks(browser, tmp: Path):
             "1 browser storage context has not confirmed saving" in shown and "It is not an open tab" in shown,
             "英文界面按数量使用单数说法",
         )
+        page_e.select_option("#localePick", "zh-CN")
+        page_e.goto(base + "#overview")
+        page_e.locator('[data-review-id="%s"]' % rid).click()
+        dialogs = []
+
+        def decline(dialog):
+            dialogs.append(dialog.message)
+            dialog.dismiss()
+
+        page_e.once("dialog", decline)
+        page_e.locator("#overviewStopAccept").click()
+        ok(dialogs and "找不回" in dialogs[0] and seventh.poll() is None, "取消历史登记风险确认时服务保留")
     finally:
         storage_e.close()
         stop(seventh)

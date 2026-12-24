@@ -154,6 +154,7 @@ body.panel-off #panelBody{display:none}
 #statusbar button{padding:var(--ae-gap-4) var(--ae-gap-10)}
 #statusbar select{max-width:110px;cursor:pointer}
 #statusbar select option{color:var(--ae-ink);background:var(--ae-panel)}
+#statusbar #saveNow{border:1px solid currentColor;border-radius:4px;padding:1px 7px}
 #statusbar #stat{margin-left:auto}
 #statusbar #receiver{cursor:help}
 #agentDelivery{max-width:200px;overflow:hidden;text-overflow:ellipsis}
@@ -730,7 +731,9 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
 <div class="row"><button id="repCancel"><span data-msg="viewer.cancel">取消</span><kbd>Esc</kbd></button><button class="primary" id="repOk"><span data-msg="viewer.repOk">确定</span><kbd>↵</kbd></button></div></div>
 </main>
 <footer id="statusbar" data-aria="viewer.layout.status">
-  <span id="mode" class="file"></span><span id="receiver" role="status" aria-live="polite"></span><button id="handState"></button><button id="videoRecoveryBtn" type="button" data-msg="viewer.video.recovery.button" hidden></button><span id="agentDelivery" role="status" aria-live="polite"></span>
+  <span id="mode" class="file"></span><span id="saveStatus" role="status"></span>
+  <button id="saveNow" type="button" data-msg="viewer.save.now" data-title="viewer.save.hint"></button>
+  <span id="receiver" role="status" aria-live="polite"></span><button id="handState"></button><button id="videoRecoveryBtn" type="button" data-msg="viewer.video.recovery.button" hidden></button><span id="agentDelivery" role="status" aria-live="polite"></span>
   <!-- 分析队列由 #111 接入，默认不显示。 -->
   <span id="analysisQueue" hidden></span>
   <button id="legacyBtn" data-title="viewer.legacyTitle" data-msg="viewer.legacy"></button><button id="strayBtn" data-title="viewer.strayTitle" data-msg="viewer.stray"></button>
@@ -1620,7 +1623,7 @@ const sameReview=d=>!!d&&d.app===APP&&d.reviewId===RID&&Array.isArray(d.notes);
 async function getNotes(){const d=await api("GET","/api/notes");
   if(!sameReview(d))throw Object.assign(new Error(tMsg("viewer.error.mismatch")),{status:0,mismatch:true});return d}
 const hasFeature=(d,name)=>Array.isArray(d.features)&&d.features.includes(name);
-function mirror(){if(!FILE)return;if(!LS.set(K.notes,notes))toast(tMsg("viewer.recovery.fileSaveFailed"));LS.set(K.meta,{title:unH(document.title),name:NAME,ns:NS})}
+function mirror(){if(!FILE)return;fileSaveFailed=!LS.set(K.notes,notes);if(fileSaveFailed)toast(tMsg("viewer.recovery.fileSaveFailed"));renderSaveStatus();LS.set(K.meta,{title:unH(document.title),name:NAME,ns:NS})}
 function setDoc(d){notes=d.notes;rev=d.rev}
 function stamp(x){const t=Array.isArray(x.trail)&&x.trail.length?x.trail[x.trail.length-1]:null;
   return Math.max(0,...["updatedAt","resolvedAt","draftedAt","at"].map(k=>Date.parse(x[k]||"")||0),Date.parse((t&&t.at)||"")||0)}
@@ -1709,7 +1712,7 @@ function send(op,fullCheckSupported=true,saveRequest=null){
 // 任何写入都立即作废快照，之后按最新的读（别的标签页在同一轮里写进的改动不会被漏掉）。
 let queueSnap=null;
 const pend={get(){if(queueSnap)return queueSnap.p;const v=LS.get(K.pending,[]);return Array.isArray(v)?v:[]},
-  set(v){queueSnap=null;if(!LS.set(K.pending,v))toast(tMsg("viewer.recovery.storageFull"),6000)},
+  set(v){queueSnap=null;if(!LS.set(K.pending,v)){queueWriteFailed=true;toast(tMsg("viewer.recovery.storageFull"),6000)}},
   push(op){const v=pend.get();v.push(op);pend.set(v)},remove(id){if(!id)return;pend.set(pend.get().filter(o=>o.opId!==id))}};
 // 0.2 版页面用旧键名暂存改动、且没有操作 id：挪到新队列并补上 id（初始化和每次轮询都检查，旧标签页还开着也不丢）
 function migrateLegacyQueue(){const old=LS.get(K.legacyPending,null);if(!Array.isArray(old)||!old.length)return;
@@ -1840,7 +1843,7 @@ function initSavePage(){
   addEventListener("pageshow",event=>{if(event.persisted)pollSavePage()});
 }
 function savePageQueueEmpty(){
-  queueSnap=null;
+  if(queueWriteFailed)return false;
   if(PRIVATE)return [K.pending,K.legacyPending,K.failed].every(key=>{
     const value=LS.get(key,[]);
     return Array.isArray(value)&&value.length===0;
@@ -1853,15 +1856,15 @@ function savePageQueueEmpty(){
   }catch(error){return false}
 }
 async function registerSavePage(){
-  const data=await api("POST",SAVE_PATH,savePage,2000);
+  const data=await api("POST",SAVE_PATH,savePageQueueEmpty()?savePage:{...savePage,changed:true},2000);
   if(data.reviewId!==RID)throw new Error("save-protection-identity");
   savePageRegistered=true;
   if(data.active===true&&!data.request&&LS.get(saveAnsweredKey,null))LS.del(saveAnsweredKey);   // 审阅已回到活动状态
   return data.request;
 }
-// 回执之后页面又排进新改动：这次确认不再覆盖它。服务在线时通知服务；服务已退出时改动留在浏览器里，显式重新启动后补传。
+// 首次回执之前也要报告排队，断连后不能把它当作只读访问。
 function reportQueuedChange(){
-  if(mode!=="server"||!savePage||!LS.get(saveAnsweredKey,null))return;
+  if(mode!=="server"||!savePage)return;
   return api("POST",SAVE_PATH,{...savePage,changed:true},2000).catch(()=>{});
 }
 async function pollSavePage(){
@@ -2011,6 +2014,33 @@ $("srvClose").onclick=()=>{barClosedFor=mode;$("srvBar").classList.remove("on")}
 let srvOld=false, srvNoStages=false, srvNoFullCheck=false;   // 服务不支持的字段不能静默丢掉
 let srvNoSelect=false, srvNoVideoSource=false, videoSourceLoaded=false, srvNoInline=false;   // 选择性提交 / 源工程关联 / 批注栏直交：旧服务的能力探测与首拉状态
 function oldGuard(){if(mode==="server"&&srvOld){toast(tMsg("viewer.mode.oldTitle"),8000);return true}return false}
+let savingNow=false,fileSaveFailed=false,queueWriteFailed=false;
+function renderSaveStatus(){
+  const status=$("saveStatus"),button=$("saveNow");
+  const gated=stopSnapshot&&stopSnapshot.state!=="active";
+  const state=savingNow?"saving":FILE?(fileSaveFailed?"failed":"local"):
+    queueWriteFailed||failed.get().length?"failed":pend.get().length?"pending":
+    mode!=="server"?"offline":!savePageCanReadStorage||!savePageQueueEmpty()?"unknown":"saved";
+  if(status.dataset.state!==state)status.dataset.state=state;
+  const label=tMsg("viewer.save."+state);
+  if(status.textContent!==label)status.textContent=label;
+  button.disabled=savingNow||(!FILE&&(mode==="mismatch"||!!gated));
+}
+$("saveNow").onclick=async()=>{
+  if(savingNow)return;
+  savingNow=true;renderSaveStatus();
+  try{
+    saveDraft();stashEdit();stashAnalysisInputs();
+    if(FILE){if(fileSaveFailed)mirror();else toast(tMsg("viewer.save.local"));return}
+    migrateLegacyQueue();
+    if(mode!=="server")await poll();
+    if(mode!=="server"||(stopSnapshot&&stopSnapshot.state!=="active"))return;
+    const ok=await flush();
+    if(ok&&mode==="server"&&savePageCanReadStorage&&savePageQueueEmpty())toast(tMsg("viewer.save.saved")+" · "+tMsg("viewer.save.hint"));
+    else if(failed.get().length)toast(tMsg("viewer.save.recover"),6000);
+  }catch(e){toast(tMsg("viewer.save.unknown"))}
+  finally{savingNow=false;updateMode()}
+};
 function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().length,extra=(q?tMsg("viewer.mode.queued",{n:q}):"")+(f?tMsg("viewer.mode.failed",{n:f}):"");m.className=mode;
   if(mode==="server"&&srvOld){m.classList.add("old");m.textContent=tMsg("viewer.mode.old",{extra});m.title=tMsg("viewer.mode.oldTitle")}
   else if(mode==="server"){m.textContent=extra?tMsg("viewer.mode.server",{extra}):tMsg("viewer.mode.serverPlain");m.title=tMsg("viewer.mode.serverTitle")}
@@ -2018,7 +2048,7 @@ function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().lengt
   else if(mode==="mismatch"){m.textContent=tMsg("viewer.mode.mismatch",{extra});m.title=tMsg("viewer.mode.mismatchTitle")}
   else{m.textContent=tMsg("viewer.mode.file");m.title=tMsg("viewer.mode.fileTitle")}
   const fb=$("dlFailed");if(fb)fb.style.display=f?"":"none";
-  syncSrvBar();renderReviewStop();renderReceiver();analysisRouteLabels();renderFinalizeAll()}
+  renderSaveStatus();syncSrvBar();renderReviewStop();renderReceiver();analysisRouteLabels();renderFinalizeAll()}
 addEventListener("storage",e=>{
   if(PRIVATE)return;
   if(e.key===K.pending+".inlineResult"){if(e.newValue)receiveAddHandResult(e.newValue);return}
@@ -3845,15 +3875,19 @@ function stopReasonParams(code,item){
   return Number.isInteger(count)?{count}:null
 }
 function unconfirmedSaveKey(base,item){
-  // Accepting is offered only when every unconfirmed storage never reconnected in this run.
+  if(item?.changed)return "viewer.save.blocked";
   if(!Number.isInteger(item?.unconfirmed))return base+".uncounted";
   if(item.unseen!==item.unconfirmed)return base+".connected";
   return base;
 }
+function saveDiagnostics(code,item){
+  if(code!=="save-protection-unconfirmed"||!Number.isInteger(item?.active))return "";
+  return " · "+tMsg("viewer.save.diagnostics",item)
+}
 function reviewStopReason(code,item){
   const key="viewer.stop.reason."+code,params=stopReasonParams(code,item);
   const chosen=code==="save-protection-unconfirmed"?unconfirmedSaveKey(key,item):key;
-  return Object.hasOwn(CATALOGS[uiLocale]||{},chosen)?tMsg(chosen,params||undefined):tMsg("viewer.stop.reason.unknown",{code})
+  return Object.hasOwn(CATALOGS[uiLocale]||{},chosen)?tMsg(chosen,params||undefined)+saveDiagnostics(code,item):tMsg("viewer.stop.reason.unknown",{code})
 }
 function latestSaveAcceptance(snapshot){
   const items=Array.isArray(snapshot?.saveAcceptances)?snapshot.saveAcceptances:[];
@@ -5213,11 +5247,11 @@ function overviewStopIssue(code,item){
   if(!key)return reviewStopReason(code,item);
   const params=stopReasonParams(code,item);
   // 只有「未确认」带数量；旧版留下的停止状态没有计数时改用不带数量的说法。
-  // 本轮已重新连接的存储不提供接受，文案与按钮用同一条件。
+  // 普通接受只覆盖未重连的历史登记。
   const chosen=key==="unconfirmedStorages"
     ?unconfirmedSaveKey("viewer.overview.stopIssue.unconfirmedStorages",item)
     :"viewer.overview.stopIssue."+key;
-  return tMsg(chosen,params||undefined);
+  return tMsg(chosen,params||undefined)+saveDiagnostics(code,item);
 }
 function overviewStopFeedback(row,label){
   const status=overviewStopStatus(row);
@@ -5253,7 +5287,8 @@ async function stopOverviewReview(row,scope,acceptCount){
       result=["stopping","stopped"].includes(stopSnapshot?.state)?stopSnapshot:failure("stop-preflight-failed");
     else{
       const body={reviewId:rid,scope};
-      if(Number.isInteger(acceptCount)&&acceptCount>=1)body.acceptUnconfirmedSaves=acceptCount;
+      if(acceptCount?.kind)body.saveDecision=acceptCount;
+      else if(Number.isInteger(acceptCount)&&acceptCount>=1)body.acceptUnconfirmedSaves=acceptCount;
       const reply=await api("POST","/api/overview/stop",body,13000);
       if(reply.reviewId!==rid||reply.stop?.reviewId!==rid||reply.state!==reply.stop.state||
           !["stopping","stopped","incomplete"].includes(reply.state)||
@@ -5285,10 +5320,24 @@ function confirmOverviewStop(row){
 function overviewAcceptCount(row){
   const save=overviewStopStatus(row)?.components?.save;
   return save?.error==="save-protection-unconfirmed"&&Number.isInteger(save.unconfirmed)&&save.unconfirmed>=1
-    &&save.unseen===save.unconfirmed
+    &&!save.changed&&save.unseen===save.unconfirmed
     ?save.unconfirmed:0
 }
+function scopedSaveChoice(row){
+  const status=overviewStopStatus(row),save=status?.components?.save;
+  if(status?.state!=="incomplete"||save?.error!=="save-protection-unconfirmed"||overviewAcceptCount(row))return null;
+  const revision=status.revision;
+  if(save.clearable>0)return {kind:"history",count:save.clearable,revision};
+  if(save.silent>0&&save.silent===save.unconfirmed&&!save.changed)return {kind:"silent",count:save.silent,revision};
+  return null
+}
 function confirmOverviewAccept(row){
+  const choice=scopedSaveChoice(row);
+  if(choice){
+    if(confirm(tMsg("viewer.save.confirm."+choice.kind,{name:row.name||row.reviewId,count:choice.count})))
+      void stopOverviewReview(row,overviewData.scope,choice);
+    return
+  }
   const count=overviewAcceptCount(row),scope=overviewData?.scope;
   if(!count||overviewBatchOwnsStop(row)||!overviewStopEligible(row)||!hasFeature(overviewData,"overview-stop")||!scope)return;
   const message=tMsg("viewer.overview.stopAcceptConfirm",{
@@ -5779,7 +5828,8 @@ function renderOverview(){
   const canStop=overviewStopEligible(row),supported=hasFeature(overviewData,"overview-stop");
   const acceptCount=canStop&&supported?overviewAcceptCount(row):0;
   const stopAction=canStop&&supported?`<button id="overviewStop"${stopState==="stopping"||overviewBatchOwnsStop(row)?" disabled":""}>${escH(tMsg(stopState==="stopping"?"viewer.overview.stopState.stopping":stopState==="incomplete"?"viewer.overview.stopRetry":"viewer.overview.stopAction"))}</button>`:"";
-  const acceptAction=acceptCount&&!overviewBatchOwnsStop(row)&&stopState!=="stopping"?`<button id="overviewStopAccept">${escH(tMsg("viewer.overview.stopAccept",{count:acceptCount}))}</button>`:"";
+  const choice=canStop&&supported?scopedSaveChoice(row):null;
+  const acceptAction=choice&&!overviewBatchOwnsStop(row)?`<button id="overviewStopAccept">${escH(tMsg("viewer.save.action."+choice.kind,choice))}</button>`:acceptCount&&!overviewBatchOwnsStop(row)&&stopState!=="stopping"?`<button id="overviewStopAccept">${escH(tMsg("viewer.overview.stopAccept",{count:acceptCount}))}</button>`:"";
   const moveAction=overviewMoveAvailable()?`<button id="overviewMove">${escH(tMsg(row.private?"viewer.overview.move.out":"viewer.overview.move.in"))}</button>`:"";
   const label=overviewStateLabel(row),status=overviewStopFeedback(row,label)||escH(label);
   const priorAcceptance=stopState==="active"||stopState==null?latestSaveAcceptance(row.stop):null;
