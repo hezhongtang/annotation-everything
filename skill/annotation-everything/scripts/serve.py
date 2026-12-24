@@ -2475,10 +2475,16 @@ class Handler(BaseHTTPRequestHandler):
         receipt = identity | {"stopId", "token", "saved"}
         if (
             not isinstance(body, dict)
-            or set(body) not in (identity, identity | {"closing"}, notice, receipt)
+            or set(body)
+            not in (identity, identity | {"closing"}, notice, notice | {"pageOnly"}, identity | {"drained"}, receipt)
             or any(not isinstance(body[key], str) or not review_save.PAGE_ID.fullmatch(body[key]) for key in identity)
             or ("closing" in body and body["closing"] is not True)
             or ("changed" in body and body["changed"] is not True)
+            or ("pageOnly" in body and body["pageOnly"] is not True)
+            or (
+                "drained" in body
+                and (not isinstance(body["drained"], str) or not review_save.PAGE_ID.fullmatch(body["drained"]))
+            )
             or (
                 set(body) == receipt
                 and (
@@ -2489,8 +2495,9 @@ class Handler(BaseHTTPRequestHandler):
             )
         ):
             raise Reject(400, "bad-save-protection", self._t("serve.err.saveProtectionBody"))
+        token = secrets.token_hex(16) if body.get("changed") else None
         try:
-            result = self.server.browser_saves.update(rid, self.headers["Origin"].lower(), body)
+            result = self.server.browser_saves.update(rid, self.headers["Origin"].lower(), body, change_token=token)
         except review_save.SaveConflict:
             raise Reject(409, "save-protection-conflict", self._t("serve.err.saveProtectionConflict")) from None
         self._json(
@@ -2499,6 +2506,7 @@ class Handler(BaseHTTPRequestHandler):
                 "app": APP,
                 "reviewId": rid,
                 "request": result,
+                **({"changeToken": token} if token else {}),
                 "active": review_stop.accepts_work(self.server.review_dir),
             },
         )
@@ -4782,6 +4790,8 @@ def _stop_review_from_cli(
                 return review_stop.mark(review_dir, "http", "incomplete", "upgrade-required")
             if not alive:
                 review_stop.mark(review_dir, "http", "stopped")
+                if isinstance(accept_unconfirmed, dict) and not _matches_save_choice(state, accept_unconfirmed):
+                    accept_unconfirmed = None
                 return review_stop.coordinate(review_dir, deadline=deadline, accept_unconfirmed=accept_unconfirmed)
             review_stop.coordinate(review_dir, deadline=deadline)
             review_stop.mark(review_dir, "hooks", "incomplete", "background-hooks-unconfirmed")

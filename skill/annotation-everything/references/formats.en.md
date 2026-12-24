@@ -339,6 +339,10 @@ Batch stop captures the scope and target review IDs at confirmation. The overvie
 
 Target pages register their browser storage context using same-origin JSON `POST /api/server/save-protection`. During a stop, the target service issues a save request with a `stopId` and an attempt token. The page flushes its local queue and returns a receipt for that request. The private `.annotation-save-pages.json` file keeps random registration IDs and loopback origins in the review directory. The target service stays available for retry if a registered page is unreachable or reports a failed save.
 
+Pages report queued operations with `changed: true` and receive a page-specific `changeToken`. After a successful flush with empty queues and no failed changes, the page returns its latest token in `drained`. This settles only that page's changes. Stopping still requires a separate receipt. Pages report operations that could not enter shared storage with `pageOnly: true`. Their registrations survive a restart and other tabs cannot confirm those operations.
+
+Scoped confirmation uses `saveDecision` with a `kind` of `history` or `silent`, a positive integer `count` and the stop snapshot's `revision`. For offline cleanup, the private registry keeps a digest of the stop ID and eligible storage contexts in `historyOffer` to recheck the next confirmation.
+
 ## Markdown exchange and JSON backup
 
 The Markdown export begins with `<!-- annotation-everything export v1 lang=en -->` or `lang=zh-CN`. The declared language selects the grammar in either interface. Unmarked legacy Chinese Markdown remains readable. Unsupported versions, languages, and unrecognized text produce errors rather than a guessed empty import. Old tools require an upgrade to read the new English format.

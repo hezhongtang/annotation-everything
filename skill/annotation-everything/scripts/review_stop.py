@@ -408,7 +408,7 @@ def _protect_save(review, deadline, server, browser_protocol_required, accept_un
             mark(review, "save", "incomplete", "save-protection-upgrade-required")
             return
         registered = (
-            bool(review_save.registered_pages(review, rid))
+            len(set(review_save.registered_pages(review, rid).values()))
             if server is None
             else server.browser_saves.has_registered_pages(rid)
         )
@@ -428,21 +428,22 @@ def _protect_save(review, deadline, server, browser_protocol_required, accept_un
         accepted_at = None
         if server is None:
             if registered:
-                counts = review_save.offline_counts(review, rid)
-                storages = counts["unconfirmed"]
-                if prior_accepted == storages and review_save.is_settled_for(review, rid, state["stopId"]):
+                if prior_accepted == registered and review_save.is_settled_for(review, rid, state["stopId"]):
                     accepted = prior_accepted
                     accepted_at = prior_save.get("acceptedAt") or _now()
-                elif accept_unconfirmed != storages or counts["changed"]:
-                    mark(
-                        review,
-                        "save",
-                        "incomplete",
-                        **counts,
-                    )
-                    return
                 else:
-                    accepted = review_save.accept_registered(review, rid, state["stopId"])
+                    http = state["components"]["http"]
+                    result = review_save.protect_offline(
+                        review,
+                        rid,
+                        state["stopId"],
+                        accept_unconfirmed,
+                        http_stopped=http["state"] == "stopped" or not http.get("pid"),
+                    )
+                    if "accepted" not in result:
+                        mark(review, "save", "incomplete", **result)
+                        return
+                    accepted = result["accepted"]
         else:
             failure = server.browser_saves.protect(
                 rid,

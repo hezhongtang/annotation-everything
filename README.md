@@ -306,9 +306,11 @@ The page and other tabs at the same review address show “Stopping review”, �
 
 The bottom bar shows the save status for this browser. “Save now” sends added notes and queued actions. Drafts stay in the editor. Each other browser confirms saving independently.
 
+If browser storage is full, only the original tab holds changes that could not be queued. Keep it open, free up space and choose “Save now” in that tab. If the service rejects a note and the editor cannot restore it, download the failed changes from Annotations.
+
 If stopping fails, reconnect in the original browser and retry. The overview and CLI count storage contexts from previous runs (`unseen`), active within 30 seconds (`active`), silent for longer (`silent`), and those with reported changes or failures awaiting a successful receipt (`changed`). Retry to refresh older records that lack counts.
 
-- For mixed results, clear eligible historical registrations separately in the overview or append `--clear-unseen-saves N` to the stop command using the `clearable` count. Current registrations stay protected.
+- For mixed results, clear eligible historical registrations separately in the overview or append `--clear-unseen-saves N` to the stop command using the `clearable` count. The command also works offline. Run a normal stop first to refresh the count. If unsaved changes remain, the result stays `incomplete`.
 - Only when all remaining contexts have been silent for over 30 seconds with no pending reports can you accept the risk in the overview or append `--force-silent-saves N` using the `silent` count. A frozen page may still have unsent edits that could be lost permanently. The service rechecks eligibility and records the count and time. Active contexts and those with reported changes or failures still require a successful save.
 
 Stopping preserves materials, annotations, submissions, processing history, the receiver binding, the owned port, and open tabs. Other reviews and the shared agent session keep running. Use the displayed `serve.py <review-id>` command to reopen this review explicitly.
