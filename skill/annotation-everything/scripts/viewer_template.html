@@ -154,6 +154,7 @@ body.panel-off #panelBody{display:none}
 #statusbar button{padding:var(--ae-gap-4) var(--ae-gap-10)}
 #statusbar select{max-width:110px;cursor:pointer}
 #statusbar select option{color:var(--ae-ink);background:var(--ae-panel)}
+#statusbar #saveNow{border:1px solid currentColor;border-radius:4px;padding:1px 7px}
 #statusbar #stat{margin-left:auto}
 #statusbar #receiver{cursor:help}
 #agentDelivery{max-width:200px;overflow:hidden;text-overflow:ellipsis}
@@ -730,7 +731,9 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
 <div class="row"><button id="repCancel"><span data-msg="viewer.cancel">取消</span><kbd>Esc</kbd></button><button class="primary" id="repOk"><span data-msg="viewer.repOk">确定</span><kbd>↵</kbd></button></div></div>
 </main>
 <footer id="statusbar" data-aria="viewer.layout.status">
-  <span id="mode" class="file"></span><span id="receiver" role="status" aria-live="polite"></span><button id="handState"></button><button id="videoRecoveryBtn" type="button" data-msg="viewer.video.recovery.button" hidden></button><span id="agentDelivery" role="status" aria-live="polite"></span>
+  <span id="mode" class="file"></span><span id="saveStatus" role="status"></span>
+  <button id="saveNow" type="button" data-msg="viewer.save.now" data-title="viewer.save.hint"></button>
+  <span id="receiver" role="status" aria-live="polite"></span><button id="handState"></button><button id="videoRecoveryBtn" type="button" data-msg="viewer.video.recovery.button" hidden></button><span id="agentDelivery" role="status" aria-live="polite"></span>
   <!-- 分析队列由 #111 接入，默认不显示。 -->
   <span id="analysisQueue" hidden></span>
   <button id="legacyBtn" data-title="viewer.legacyTitle" data-msg="viewer.legacy"></button><button id="strayBtn" data-title="viewer.strayTitle" data-msg="viewer.stray"></button>
@@ -1620,7 +1623,7 @@ const sameReview=d=>!!d&&d.app===APP&&d.reviewId===RID&&Array.isArray(d.notes);
 async function getNotes(){const d=await api("GET","/api/notes");
   if(!sameReview(d))throw Object.assign(new Error(tMsg("viewer.error.mismatch")),{status:0,mismatch:true});return d}
 const hasFeature=(d,name)=>Array.isArray(d.features)&&d.features.includes(name);
-function mirror(){if(!FILE)return;if(!LS.set(K.notes,notes))toast(tMsg("viewer.recovery.fileSaveFailed"));LS.set(K.meta,{title:unH(document.title),name:NAME,ns:NS})}
+function mirror(){if(!FILE)return;fileSaveFailed=!LS.set(K.notes,notes);if(fileSaveFailed)toast(tMsg("viewer.recovery.fileSaveFailed"));renderSaveStatus();LS.set(K.meta,{title:unH(document.title),name:NAME,ns:NS})}
 function setDoc(d){notes=d.notes;rev=d.rev}
 function stamp(x){const t=Array.isArray(x.trail)&&x.trail.length?x.trail[x.trail.length-1]:null;
   return Math.max(0,...["updatedAt","resolvedAt","draftedAt","at"].map(k=>Date.parse(x[k]||"")||0),Date.parse((t&&t.at)||"")||0)}
@@ -1708,14 +1711,16 @@ function send(op,fullCheckSupported=true,saveRequest=null){
 // 一次轮询里队列（待补传 / 未能保存）只从 localStorage 读一次：轮询开始时取好快照，这一轮之内复用；
 // 任何写入都立即作废快照，之后按最新的读（别的标签页在同一轮里写进的改动不会被漏掉）。
 let queueSnap=null;
-const pend={get(){if(queueSnap)return queueSnap.p;const v=LS.get(K.pending,[]);return Array.isArray(v)?v:[]},
-  set(v){queueSnap=null;if(!LS.set(K.pending,v))toast(tMsg("viewer.recovery.storageFull"),6000)},
-  push(op){const v=pend.get();v.push(op);pend.set(v)},remove(id){if(!id)return;pend.set(pend.get().filter(o=>o.opId!==id))}};
+const pageQueue=[];   // 存储写满时保留本页新增的操作。重试时合入最新共享队列，不覆盖其他页的改动。
+const pend={get(){if(queueSnap)return queueSnap.p;const v=LS.get(K.pending,[]);return (Array.isArray(v)?v:[]).concat(pageQueue)},
+  set(v){queueSnap=null;if(!LS.set(K.pending,v))return false;pageQueue.length=0;return true},
+  push(op){if(!pend.set([...pend.get(),op])){pageQueue.push(op);toast(tMsg("viewer.recovery.storageFull"),6000)}},
+  remove(id){return id&&pend.set(pend.get().filter(o=>o.opId!==id))}};
 // 0.2 版页面用旧键名暂存改动、且没有操作 id：挪到新队列并补上 id（初始化和每次轮询都检查，旧标签页还开着也不丢）
 function migrateLegacyQueue(){const old=LS.get(K.legacyPending,null);if(!Array.isArray(old)||!old.length)return;
-  const q=pend.get();old.forEach(o=>{if(o&&o.kind){if(!o.opId)o.opId=newId();q.push(o)}});LS.del(K.legacyPending);pend.set(q)}
+  const q=pend.get();old.forEach(o=>{if(o&&o.kind){if(!o.opId)o.opId=newId();q.push(o)}});if(pend.set(q))LS.del(K.legacyPending)}
 const failed={get(){if(queueSnap)return queueSnap.f;const v=LS.get(K.failed,[]);return Array.isArray(v)?v:[]},
-  push(op,why){queueSnap=null;const v=failed.get();v.push({op,why,at:nowIso()});LS.set(K.failed,v)},clear(){queueSnap=null;LS.del(K.failed)}};
+  push(op,why){queueSnap=null;const v=failed.get();v.push({op,why,at:nowIso()});if(!LS.set(K.failed,v)){toast(tMsg("viewer.recovery.storageFull"),6000);return false}return true},clear(){queueSnap=null;LS.del(K.failed)}};
 async function mutate(op){
   if(docxBlocked()||pptxBlocked()||videoBlocked()){docxBlocked()?docxBlockToast():pptxBlocked()?pptxBlockToast():videoBlockToast();return}   // 旧服务会丢掉 DOCX / PPT / 视频定位：不写入、不进队列
   op.opId=newId();
@@ -1751,14 +1756,19 @@ function restoreComposer(op){   // 新增没保存成功：还在同一页、输
   showQuote();updateStyleChip();updatePptxChip();pptxPaintSelection();drawPins();return true}
 function onRejected(op,e){   // 服务明确不接受（4xx）：不重试；返回补传结束时显示的提示。
   saveFailures++;LS.set(K.rejected,newId());   // 其他标签页等待补传锁时也能看到保存被拒
-  if(op.kind==="handoff"){handQueued=pend.get().some(o=>o.kind==="handoff");renderHand();
-    if(op.inline)return addHandRejected(op,e);   // 批注栏直交：批注已保存，状态行里说明原因并可重试
+  if(op.kind==="handoff"){
+    const receiverError=e.code&&e.code.startsWith("receiver-");
+    if(!op.inline&&receiverError&&!failed.push(op,e.message))return false;
+    if(!pend.remove(op.opId))return false;   // 先移除已拒绝的提交，重画时才能启用重试按钮
+    handQueued=pend.get().some(o=>o.kind==="handoff");renderHand();
+    if(op.inline)return addHandRejected(op,e);
     if(VIDEO&&op.noteIds){handPickSel=new Set(op.noteIds);$("handMsg").value=op.message||"";saveHandSelection()}
-    if(e.code&&e.code.startsWith("receiver-")){failed.push(op,e.message);if(!$("handMsg").value.trim())$("handMsg").value=op.message||""}
+    if(receiverError&&!$("handMsg").value.trim())$("handMsg").value=op.message||"";
     return ()=>toast(e.status===404||e.status===405?tMsg("viewer.hand.toast.legacy"):tMsg("viewer.hand.toast.failed",{message:e.message}),6000)}
-  const dependent=op.kind==="add"&&typeof addHandAddFailed==="function"&&addHandAddFailed(op,e),restored=dependent&&restoreComposer(op);   // 直交依赖的保存被拒：撤掉排在后面的提交，之前攒的批注不交出
+  const dependent=op.kind==="add"&&typeof addHandAddFailed==="function"&&addHandAddFailed(op,e),restored=restoreComposer(op);   // 直交依赖的保存被拒：撤掉排在后面的提交，之前攒的批注不交出
   if(restored&&focusMode&&!focusComposer)openComposer();   // 全屏里输入框刚收起：重新打开，放回的内容看得见
-  if(!dependent)restoreComposer(op);else if(!restored)failed.push(op,e.message);
+  if(!restored&&!failed.push(op,e.message))return false;
+  if(!pend.remove(op.opId))return false;
   if(op.kind==="add"&&op.note.video){videoDraft=op.note.video;videoPendingMark=op.note.video.mark||null;videoRangeStart=Number.isInteger(op.note.video.startFrame)?op.note.video.startFrame:null;videoUpdateRange();videoDrawMarks()}
   return ()=>toast(tMsg(dependent?"viewer.addHand.saveFailed":"viewer.recovery.rejected",{reason:e.message}),6000)}
 const fails={};let flushing=null;
@@ -1770,7 +1780,8 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
   try{for(;;){   // 补完一轮再对一次服务端；这期间又有新改动进队列就接着补
     for(let q=pend.get();q.length;q=pend.get()){const op=q[0];
       if(saveRequest&&op.kind==="handoff")return false;
-      if(!op.opId){op.opId=newId();pend.set(q)}   // 兜底：没有操作 id 的条目先补上再发，免得移除时误删别的
+      if(pageQueue.length&&!pend.set(q))return false;
+      if(!op.opId){op.opId=newId();if(!pend.set(q))return false}   // 兜底：没有操作 id 的条目先补上再发，免得移除时误删别的
       try{
         if(!docxOk){const d=await getNotes();srvNoDocx=!hasFeature(d,"docx");   // 离线暂存的改动补传前先确认服务认得 docx 字段
           if(srvNoDocx){mode="server";successful=false;problem=()=>toast(tMsg("viewer.docx.oldService"),9000);return false}docxOk=true}
@@ -1781,7 +1792,7 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
         const hasFullCheck=op.kind==="handoff"&&"fullCheck" in op;let fullCheckSupported=true;
         if(hasFullCheck||(op.inline||VIDEO)&&op.kind==="handoff"){const d=await getNotes();
           if(op.inline&&!supportsInlineHandoff(d)){
-            pend.remove(op.opId);srvNoInline=true;
+            if(!pend.remove(op.opId))return false;srvNoInline=true;
             finishAddHand(op,{kind:"unavailable",problem:"legacy"});continue}
           if(VIDEO&&(!supportsVideoHandoff(d)||!op.noteIds?.length||!op.submitId)){
             problem=()=>toast(tMsg("viewer.hand.oldSelect"),9000);return false}
@@ -1797,7 +1808,7 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
           const confirmedMerge=op.inline&&op.submitId&&r?.merged===true&&r.acceptedSubmitId===op.submitId&&typeof r.acceptedFullCheck==="boolean";
           if(!r||(r.acceptedFullCheck!==requested&&!legacyOff&&!confirmedMerge)){
             srvNoFullCheck=true;problem=()=>toast(tMsg("viewer.hand.toast.fullCheckUnconfirmed"),9000);return false}}
-        pend.remove(op.opId);delete fails[op.opId];onSent(op,r||{})}
+        if(!pend.remove(op.opId))return false;delete fails[op.opId];onSent(op,r||{})}
       catch(e){
         successful=false;
         if(e.mismatch){mode="mismatch";problem=()=>toast(e.message,6000);return false}
@@ -1806,14 +1817,15 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
         if(e.code==="review-stopped"){if(typeof reportQueuedChange==="function")reportQueuedChange();return false}  // 等显式重新启动后再补传
         if(e.status>=500){fails[op.opId]=(fails[op.opId]||0)+1;
           if(fails[op.opId]<MAX_FAILS){problem=()=>toast(e.message,4000);return false}
-          if(op.kind==="handoff"&&op.inline){pend.remove(op.opId);problem=addHandRejected(op,e);continue}   // 直交的提交不进「未能保存」：状态行里直接重试
+          if(op.kind==="handoff"&&op.inline){if(!pend.remove(op.opId))return false;problem=addHandRejected(op,e);continue}   // 直交的提交不进「未能保存」：状态行里直接重试
           const dependent=op.kind==="add"&&typeof addHandAddFailed==="function"&&addHandAddFailed(op,e),restored=dependent&&restoreComposer(op);   // 直交依赖的保存连续失败：撤掉排在后面的提交；内容已放回输入框时不再进「未能保存」
           if(restored&&focusMode&&!focusComposer)openComposer();
-          if(!(dependent&&restored))failed.push(op,e.message);
-          pend.remove(op.opId);   // 同一条连续失败：移到「未能保存」，不再堵住后面的改动
+          if(!(dependent&&restored)&&failed.push(op,e.message)===false)return false;
+          if(!pend.remove(op.opId))return false;   // 同一条连续失败：移到「未能保存」，不再堵住后面的改动
           problem=()=>toast(tMsg(dependent?"viewer.addHand.saveFailed":"viewer.recovery.failed",{reason:e.message}),6000);continue}
-        pend.remove(op.opId);problem=onRejected(op,e)}}
+        problem=onRejected(op,e);if(problem===false)return false}}
     mode="server";await resync();if(!pend.get().length)break}
+    if(successful&&typeof reportDrained==="function")await reportDrained();
     return successful}
   // 最后一个失败或受阻提示优先于后续成功、处理状态等通知。
   finally{busy--;updateMode();renderDocxBlock();renderPptxBlock();renderVideoBlock();if(problem)problem()}}
@@ -1840,7 +1852,7 @@ function initSavePage(){
   addEventListener("pageshow",event=>{if(event.persisted)pollSavePage()});
 }
 function savePageQueueEmpty(){
-  queueSnap=null;
+  if(pageQueue.length)return false;
   if(PRIVATE)return [K.pending,K.legacyPending,K.failed].every(key=>{
     const value=LS.get(key,[]);
     return Array.isArray(value)&&value.length===0;
@@ -1852,17 +1864,44 @@ function savePageQueueEmpty(){
     })
   }catch(error){return false}
 }
+// 按本页上报顺序接收令牌，避免早先的排队通知晚于清空回执到达。
+let changeNotice=Promise.resolve(),changeToken=null,renewChangeToken=false;
+function notifyPending(){
+  const notice={...savePage,changed:true,...(pageQueue.length?{pageOnly:true}:{})};
+  const sent=changeNotice.then(()=>api("POST",SAVE_PATH,notice,2000));
+  changeNotice=sent.then(data=>{
+    changeToken=data.reviewId===RID&&validSaveId(data.changeToken)?data.changeToken:null;
+    renewChangeToken=false;
+  },()=>{changeToken=null;renewChangeToken=true});
+  return sent
+}
+async function reportDrained(){
+  if(!savePage||!savePageCanReadStorage||mode!=="server")return;
+  const pending=changeNotice;
+  await pending;
+  if(pending!==changeNotice||!savePageQueueEmpty())return;
+  // 通知应答丢失或服务重启时，仅在原页再次成功补传后申请新令牌。
+  if(renewChangeToken)await reportQueuedChange();
+  if(!changeToken||!savePageQueueEmpty())return;
+  const drained=changeToken;
+  try{
+    const data=await api("POST",SAVE_PATH,{...savePage,drained},2000);
+    if(data.reviewId===RID&&changeToken===drained)changeToken=null;
+  }catch(e){
+    if(e.code==="save-protection-conflict"&&changeToken===drained)renewChangeToken=true;
+  }
+}
 async function registerSavePage(){
-  const data=await api("POST",SAVE_PATH,savePage,2000);
+  const data=await (savePageQueueEmpty()?api("POST",SAVE_PATH,savePage,2000):notifyPending());
   if(data.reviewId!==RID)throw new Error("save-protection-identity");
   savePageRegistered=true;
   if(data.active===true&&!data.request&&LS.get(saveAnsweredKey,null))LS.del(saveAnsweredKey);   // 审阅已回到活动状态
   return data.request;
 }
-// 回执之后页面又排进新改动：这次确认不再覆盖它。服务在线时通知服务；服务已退出时改动留在浏览器里，显式重新启动后补传。
+// 首次回执之前也要报告排队，断连后不能把它当作只读访问。
 function reportQueuedChange(){
-  if(mode!=="server"||!savePage||!LS.get(saveAnsweredKey,null))return;
-  return api("POST",SAVE_PATH,{...savePage,changed:true},2000).catch(()=>{});
+  if(mode!=="server"||!savePage)return;
+  return notifyPending().catch(()=>{});
 }
 async function pollSavePage(){
   if(!savePage||savePagePolling||!savePageSupported)return;
@@ -1975,6 +2014,7 @@ async function poll(){
     applyServer(d,quiet);
     if(mode==="server"&&pend.get().length&&(!d.stop||d.stop.state==="active")){   // 暂存只在审阅重新接收工作后补传
       const videoSubmit=pend.get().some(op=>op.kind==="handoff"&&op.submitId);queueSnap=null;
+      if(was!=="server")reportQueuedChange();
       upgradeNotice.successful=await flush();
       if(upgradeNotice.successful&&mode==="server"&&!pend.get().length&&!videoSubmit)toast(tMsg("viewer.offline.retried"));return}
     updateMode();upgradeNotice.successful=true}
@@ -2011,6 +2051,33 @@ $("srvClose").onclick=()=>{barClosedFor=mode;$("srvBar").classList.remove("on")}
 let srvOld=false, srvNoStages=false, srvNoFullCheck=false;   // 服务不支持的字段不能静默丢掉
 let srvNoSelect=false, srvNoVideoSource=false, videoSourceLoaded=false, srvNoInline=false;   // 选择性提交 / 源工程关联 / 批注栏直交：旧服务的能力探测与首拉状态
 function oldGuard(){if(mode==="server"&&srvOld){toast(tMsg("viewer.mode.oldTitle"),8000);return true}return false}
+let savingNow=false,fileSaveFailed=false;
+function renderSaveStatus(){
+  const status=$("saveStatus"),button=$("saveNow");
+  const gated=stopSnapshot&&stopSnapshot.state!=="active";
+  const state=savingNow?"saving":FILE?(fileSaveFailed?"failed":"local"):
+    pageQueue.length||failed.get().length?"failed":pend.get().length?"pending":
+    mode!=="server"?"offline":!savePageCanReadStorage||!savePageQueueEmpty()?"unknown":"saved";
+  if(status.dataset.state!==state)status.dataset.state=state;
+  const label=tMsg("viewer.save."+state);
+  if(status.textContent!==label)status.textContent=label;
+  button.disabled=savingNow||(!FILE&&(mode==="mismatch"||!!gated));
+}
+$("saveNow").onclick=async()=>{
+  if(savingNow)return;
+  savingNow=true;renderSaveStatus();
+  try{
+    saveDraft();stashEdit();stashAnalysisInputs();
+    if(FILE){if(fileSaveFailed)mirror();else toast(tMsg("viewer.save.local"));return}
+    migrateLegacyQueue();
+    if(mode!=="server")await poll();
+    if(mode!=="server"||(stopSnapshot&&stopSnapshot.state!=="active"))return;
+    const ok=await flush();
+    if(ok&&mode==="server"&&savePageCanReadStorage&&savePageQueueEmpty())toast(tMsg("viewer.save.saved")+" · "+tMsg("viewer.save.hint"));
+    else if(failed.get().length)toast(tMsg("viewer.save.recover"),6000);
+  }catch(e){toast(tMsg("viewer.save.unknown"))}
+  finally{savingNow=false;updateMode()}
+};
 function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().length,extra=(q?tMsg("viewer.mode.queued",{n:q}):"")+(f?tMsg("viewer.mode.failed",{n:f}):"");m.className=mode;
   if(mode==="server"&&srvOld){m.classList.add("old");m.textContent=tMsg("viewer.mode.old",{extra});m.title=tMsg("viewer.mode.oldTitle")}
   else if(mode==="server"){m.textContent=extra?tMsg("viewer.mode.server",{extra}):tMsg("viewer.mode.serverPlain");m.title=tMsg("viewer.mode.serverTitle")}
@@ -2018,7 +2085,7 @@ function updateMode(){const m=$("mode"),q=pend.get().length,f=failed.get().lengt
   else if(mode==="mismatch"){m.textContent=tMsg("viewer.mode.mismatch",{extra});m.title=tMsg("viewer.mode.mismatchTitle")}
   else{m.textContent=tMsg("viewer.mode.file");m.title=tMsg("viewer.mode.fileTitle")}
   const fb=$("dlFailed");if(fb)fb.style.display=f?"":"none";
-  syncSrvBar();renderReviewStop();renderReceiver();analysisRouteLabels();renderFinalizeAll()}
+  renderSaveStatus();syncSrvBar();renderReviewStop();renderReceiver();analysisRouteLabels();renderFinalizeAll()}
 addEventListener("storage",e=>{
   if(PRIVATE)return;
   if(e.key===K.pending+".inlineResult"){if(e.newValue)receiveAddHandResult(e.newValue);return}
@@ -3845,15 +3912,19 @@ function stopReasonParams(code,item){
   return Number.isInteger(count)?{count}:null
 }
 function unconfirmedSaveKey(base,item){
-  // Accepting is offered only when every unconfirmed storage never reconnected in this run.
+  if(item?.changed)return "viewer.save.blocked";
   if(!Number.isInteger(item?.unconfirmed))return base+".uncounted";
   if(item.unseen!==item.unconfirmed)return base+".connected";
   return base;
 }
+function saveDiagnostics(code,item){
+  if(code!=="save-protection-unconfirmed"||!Number.isInteger(item?.active))return "";
+  return " · "+tMsg("viewer.save.diagnostics",item)
+}
 function reviewStopReason(code,item){
   const key="viewer.stop.reason."+code,params=stopReasonParams(code,item);
   const chosen=code==="save-protection-unconfirmed"?unconfirmedSaveKey(key,item):key;
-  return Object.hasOwn(CATALOGS[uiLocale]||{},chosen)?tMsg(chosen,params||undefined):tMsg("viewer.stop.reason.unknown",{code})
+  return Object.hasOwn(CATALOGS[uiLocale]||{},chosen)?tMsg(chosen,params||undefined)+saveDiagnostics(code,item):tMsg("viewer.stop.reason.unknown",{code})
 }
 function latestSaveAcceptance(snapshot){
   const items=Array.isArray(snapshot?.saveAcceptances)?snapshot.saveAcceptances:[];
@@ -5213,11 +5284,11 @@ function overviewStopIssue(code,item){
   if(!key)return reviewStopReason(code,item);
   const params=stopReasonParams(code,item);
   // 只有「未确认」带数量；旧版留下的停止状态没有计数时改用不带数量的说法。
-  // 本轮已重新连接的存储不提供接受，文案与按钮用同一条件。
+  // 普通接受只覆盖未重连的历史登记。
   const chosen=key==="unconfirmedStorages"
     ?unconfirmedSaveKey("viewer.overview.stopIssue.unconfirmedStorages",item)
     :"viewer.overview.stopIssue."+key;
-  return tMsg(chosen,params||undefined);
+  return tMsg(chosen,params||undefined)+saveDiagnostics(code,item);
 }
 function overviewStopFeedback(row,label){
   const status=overviewStopStatus(row);
@@ -5253,7 +5324,8 @@ async function stopOverviewReview(row,scope,acceptCount){
       result=["stopping","stopped"].includes(stopSnapshot?.state)?stopSnapshot:failure("stop-preflight-failed");
     else{
       const body={reviewId:rid,scope};
-      if(Number.isInteger(acceptCount)&&acceptCount>=1)body.acceptUnconfirmedSaves=acceptCount;
+      if(acceptCount?.kind)body.saveDecision=acceptCount;
+      else if(Number.isInteger(acceptCount)&&acceptCount>=1)body.acceptUnconfirmedSaves=acceptCount;
       const reply=await api("POST","/api/overview/stop",body,13000);
       if(reply.reviewId!==rid||reply.stop?.reviewId!==rid||reply.state!==reply.stop.state||
           !["stopping","stopped","incomplete"].includes(reply.state)||
@@ -5285,10 +5357,24 @@ function confirmOverviewStop(row){
 function overviewAcceptCount(row){
   const save=overviewStopStatus(row)?.components?.save;
   return save?.error==="save-protection-unconfirmed"&&Number.isInteger(save.unconfirmed)&&save.unconfirmed>=1
-    &&save.unseen===save.unconfirmed
+    &&!save.changed&&save.unseen===save.unconfirmed
     ?save.unconfirmed:0
 }
+function scopedSaveChoice(row){
+  const status=overviewStopStatus(row),save=status?.components?.save;
+  if(status?.state!=="incomplete"||save?.error!=="save-protection-unconfirmed"||overviewAcceptCount(row))return null;
+  const revision=status.revision;
+  if(save.clearable>0)return {kind:"history",count:save.clearable,revision};
+  if(save.silent>0&&save.silent===save.unconfirmed&&!save.changed)return {kind:"silent",count:save.silent,revision};
+  return null
+}
 function confirmOverviewAccept(row){
+  const choice=scopedSaveChoice(row);
+  if(choice){
+    if(confirm(tMsg("viewer.save.confirm."+choice.kind,{name:row.name||row.reviewId,count:choice.count})))
+      void stopOverviewReview(row,overviewData.scope,choice);
+    return
+  }
   const count=overviewAcceptCount(row),scope=overviewData?.scope;
   if(!count||overviewBatchOwnsStop(row)||!overviewStopEligible(row)||!hasFeature(overviewData,"overview-stop")||!scope)return;
   const message=tMsg("viewer.overview.stopAcceptConfirm",{
@@ -5779,7 +5865,8 @@ function renderOverview(){
   const canStop=overviewStopEligible(row),supported=hasFeature(overviewData,"overview-stop");
   const acceptCount=canStop&&supported?overviewAcceptCount(row):0;
   const stopAction=canStop&&supported?`<button id="overviewStop"${stopState==="stopping"||overviewBatchOwnsStop(row)?" disabled":""}>${escH(tMsg(stopState==="stopping"?"viewer.overview.stopState.stopping":stopState==="incomplete"?"viewer.overview.stopRetry":"viewer.overview.stopAction"))}</button>`:"";
-  const acceptAction=acceptCount&&!overviewBatchOwnsStop(row)&&stopState!=="stopping"?`<button id="overviewStopAccept">${escH(tMsg("viewer.overview.stopAccept",{count:acceptCount}))}</button>`:"";
+  const choice=canStop&&supported?scopedSaveChoice(row):null;
+  const acceptAction=choice&&!overviewBatchOwnsStop(row)?`<button id="overviewStopAccept">${escH(tMsg("viewer.save.action."+choice.kind,choice))}</button>`:acceptCount&&!overviewBatchOwnsStop(row)&&stopState!=="stopping"?`<button id="overviewStopAccept">${escH(tMsg("viewer.overview.stopAccept",{count:acceptCount}))}</button>`:"";
   const moveAction=overviewMoveAvailable()?`<button id="overviewMove">${escH(tMsg(row.private?"viewer.overview.move.out":"viewer.overview.move.in"))}</button>`:"";
   const label=overviewStateLabel(row),status=overviewStopFeedback(row,label)||escH(label);
   const priorAcceptance=stopState==="active"||stopState==null?latestSaveAcceptance(row.stop):null;
@@ -6047,9 +6134,9 @@ function renderPrivateFileBlocked(){
   box.append(card);
   document.body.replaceChildren(box);
 }
-if(PRIVATE&&!FILE){
+if(!FILE){
   addEventListener("beforeunload",e=>{
-    if(hasPrivateUnsaved()){e.preventDefault();e.returnValue=""}
+    if(pageQueue.length||hasPrivateUnsaved()){e.preventDefault();e.returnValue=""}
   });
 }
 

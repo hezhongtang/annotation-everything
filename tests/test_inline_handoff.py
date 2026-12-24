@@ -626,6 +626,26 @@ class InlineHandoffFrontendTests(unittest.TestCase):
         self.assertEqual(len(result["batches"]), 1)
         self.assertEqual(result["batches"][0][:1], ["p1"])
 
+    def test_rejected_note_stays_queued_until_the_failure_record_is_written(self):
+        result = _run_inline_js(
+            """
+            mode="offline";$("ntext").value="被拒的合成批注";addNote();$("ntext").value="新草稿";
+            server.fail.notes={status:400,message:"synthetic rejection"};
+            """,
+            """
+            const write=LS.set;
+            LS.set=(key,value)=>key===K.failed?false:write(key,value);
+            mode="server";await flush();
+            const kept=pend.get();
+            LS.set=write;await flush();
+            return {kept,queued:pend.get(),failed:failed.get(),draft:$("ntext").value};
+            """,
+        )
+        self.assertEqual(result["kept"][0]["note"]["text"], "被拒的合成批注")
+        self.assertEqual(result["queued"], [])
+        self.assertEqual([entry["op"] for entry in result["failed"]], result["kept"])
+        self.assertEqual(result["draft"], "新草稿")
+
     def test_save_failing_three_times_hands_off_nothing_and_keeps_the_input(self):
         result = _run_inline_js(
             """

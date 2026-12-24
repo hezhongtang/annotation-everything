@@ -1079,10 +1079,7 @@ class Handler(BaseHTTPRequestHandler):
             timeout = review_stop.validate_timeout(body.get("timeout", 10.0))
         except ValueError:
             raise Reject(400, "bad-request", self._t("serve.err.badStopTimeout")) from None
-        # How many unconfirmed browser storages the reviewer chose to accept; only a counted number.
-        accept_unconfirmed = body.get("acceptUnconfirmed")
-        if accept_unconfirmed is not None and (type(accept_unconfirmed) is not int or accept_unconfirmed < 1):
-            raise Reject(400, "bad-request", self._t("serve.err.badStopAccept"))
+        accept_unconfirmed = _save_choice(body, "acceptUnconfirmed", self._t)
         expected = body.get("expectedStop")
         if expected is not None and (
             not isinstance(expected, dict)
@@ -1117,7 +1114,10 @@ class Handler(BaseHTTPRequestHandler):
                         self._stop_response(current, legacy=not wait_for_exit)
                         return
                 effective_accept = None
-                if accept_unconfirmed is not None:
+                if isinstance(accept_unconfirmed, dict):
+                    if _matches_save_choice(current, accept_unconfirmed):
+                        effective_accept = accept_unconfirmed
+                elif accept_unconfirmed is not None:
                     save = current["components"]["save"]
                     if (
                         current["state"] == "incomplete"
@@ -2064,7 +2064,7 @@ class Handler(BaseHTTPRequestHandler):
                         "waitForExit": True,
                         "requirePageSave": True,
                         "expectedStop": {"stopId": current["stopId"], "attempts": current["attempts"]},
-                        "acceptUnconfirmed": accept_unconfirmed,
+                        **_choice_body(accept_unconfirmed),
                     }
                 )
             else:
@@ -2475,10 +2475,16 @@ class Handler(BaseHTTPRequestHandler):
         receipt = identity | {"stopId", "token", "saved"}
         if (
             not isinstance(body, dict)
-            or set(body) not in (identity, identity | {"closing"}, notice, receipt)
+            or set(body)
+            not in (identity, identity | {"closing"}, notice, notice | {"pageOnly"}, identity | {"drained"}, receipt)
             or any(not isinstance(body[key], str) or not review_save.PAGE_ID.fullmatch(body[key]) for key in identity)
             or ("closing" in body and body["closing"] is not True)
             or ("changed" in body and body["changed"] is not True)
+            or ("pageOnly" in body and body["pageOnly"] is not True)
+            or (
+                "drained" in body
+                and (not isinstance(body["drained"], str) or not review_save.PAGE_ID.fullmatch(body["drained"]))
+            )
             or (
                 set(body) == receipt
                 and (
@@ -2489,8 +2495,9 @@ class Handler(BaseHTTPRequestHandler):
             )
         ):
             raise Reject(400, "bad-save-protection", self._t("serve.err.saveProtectionBody"))
+        token = secrets.token_hex(16) if body.get("changed") else None
         try:
-            result = self.server.browser_saves.update(rid, self.headers["Origin"].lower(), body)
+            result = self.server.browser_saves.update(rid, self.headers["Origin"].lower(), body, change_token=token)
         except review_save.SaveConflict:
             raise Reject(409, "save-protection-conflict", self._t("serve.err.saveProtectionConflict")) from None
         self._json(
@@ -2499,6 +2506,7 @@ class Handler(BaseHTTPRequestHandler):
                 "app": APP,
                 "reviewId": rid,
                 "request": result,
+                **({"changeToken": token} if token else {}),
                 "active": review_stop.accepts_work(self.server.review_dir),
             },
         )
@@ -2939,23 +2947,65 @@ def overview_health(found: dict[str, Any] | None, rid: str, directory: Path, por
     return bool(found and same_dir(found, directory) and found.get("reviewId") == rid and found.get("port") == port)
 
 
-def _overview_stop_request(body: Any, translate: Any) -> tuple[str, str, int | None]:
-    """The review, the scope and, when the reviewer confirmed it, the number of unconfirmed browser
-    storages to accept. The number travels in the body like every other write, never in a query."""
-    accept = body.get("acceptUnconfirmedSaves") if isinstance(body, dict) else None
+def _choice_body(choice):
+    if choice is None:
+        return {}
+    return {"saveDecision" if isinstance(choice, dict) else "acceptUnconfirmed": choice}
+
+
+def _save_choice(body, field, translate):
+    if "saveDecision" in body:
+        choice = body["saveDecision"]
+        if (
+            field not in body
+            and isinstance(choice, dict)
+            and set(choice) == {"kind", "count", "revision"}
+            and choice["kind"] in ("history", "silent")
+            and all(type(choice[k]) is int and choice[k] > 0 for k in ("count", "revision"))
+        ):
+            return choice
+    elif field not in body or (type(body[field]) is int and body[field] > 0):
+        return body.get(field)
+    raise Reject(400, "bad-request", translate("serve.err.badStopAccept"))
+
+
+def _silent_count(save):
+    count = save.get("silent")
+    if (
+        save.get("error") == "save-protection-unconfirmed"
+        and count == save.get("unconfirmed")
+        and save.get("changed") == 0
+    ):
+        return count
+    return None
+
+
+def _matches_save_choice(state, choice):
+    save = state["components"]["save"]
+    if (
+        state["state"] != "incomplete"
+        or save.get("error") != "save-protection-unconfirmed"
+        or choice["revision"] != state.get("revision")
+    ):
+        return False
+    if choice["kind"] == "history":
+        return choice["count"] == save.get("clearable")
+    return choice["count"] == _silent_count(save)
+
+
+def _overview_stop_request(body: Any, translate: Any) -> tuple[str, str, int | dict | None]:
     if (
         not isinstance(body, dict)
-        or not {"reviewId", "scope"} <= set(body) <= {"reviewId", "scope", "acceptUnconfirmedSaves"}
+        or not {"reviewId", "scope"} <= set(body) <= {"reviewId", "scope", "acceptUnconfirmedSaves", "saveDecision"}
         or not isinstance(body["reviewId"], str)
         or not ledger.RID.fullmatch(body["reviewId"])
-        or ("acceptUnconfirmedSaves" in body and (type(accept) is not int or accept < 1))
     ):
         raise Reject(400, "bad-overview-stop", translate("serve.err.overviewStopBody"))
-    return body["reviewId"], body["scope"], accept
+    return body["reviewId"], body["scope"], _save_choice(body, "acceptUnconfirmedSaves", translate)
 
 
 def stop_overview_review(
-    directory: Path, rid: str, translate: Any, *, accept_unconfirmed: int | None = None
+    directory: Path, rid: str, translate: Any, *, accept_unconfirmed: int | dict | None = None
 ) -> dict[str, Any]:
     """Only dispatch to the live service verified for this ledger entry."""
     deadline = time.monotonic() + 10.0
@@ -4717,7 +4767,7 @@ def check(locale: str | None = None) -> int:
 
 
 def _stop_review_from_cli(
-    review_dir: Path, timeout: float, *, wait_for_exit: bool = False, accept_unconfirmed: int | None = None
+    review_dir: Path, timeout: float, *, wait_for_exit: bool = False, accept_unconfirmed: int | dict | None = None
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     with review_stop.stop_attempt(review_dir, deadline=deadline) as owns_attempt:
@@ -4740,6 +4790,8 @@ def _stop_review_from_cli(
                 return review_stop.mark(review_dir, "http", "incomplete", "upgrade-required")
             if not alive:
                 review_stop.mark(review_dir, "http", "stopped")
+                if isinstance(accept_unconfirmed, dict) and not _matches_save_choice(state, accept_unconfirmed):
+                    accept_unconfirmed = None
                 return review_stop.coordinate(review_dir, deadline=deadline, accept_unconfirmed=accept_unconfirmed)
             review_stop.coordinate(review_dir, deadline=deadline)
             review_stop.mark(review_dir, "hooks", "incomplete", "background-hooks-unconfirmed")
@@ -4757,7 +4809,7 @@ def _request_live_review_stop(
     deadline: float,
     *,
     wait_for_exit: bool = False,
-    accept_unconfirmed: int | None = None,
+    accept_unconfirmed: int | dict | None = None,
 ) -> dict[str, Any]:
     # The live server owns coordination, including the last state write after the socket closes.
     try:
@@ -4770,8 +4822,7 @@ def _request_live_review_stop(
         }
         if wait_for_exit:
             body["waitForExit"] = True
-        if accept_unconfirmed is not None:
-            body["acceptUnconfirmed"] = accept_unconfirmed
+        body.update(_choice_body(accept_unconfirmed))
         code, _, raw = _review_request(port, state["reviewId"], "/api/server/stop", body, remaining + 1)
         response = json.loads(raw)
         stop = response.get("stop") if isinstance(response, dict) else None
@@ -4793,14 +4844,31 @@ def _request_live_review_stop(
     return review_stop.load(review_dir)
 
 
-def stop_review_command(review_dir: Path, *, query: bool, timeout: float, accept_unconfirmed: bool = False) -> int:
+def stop_review_command(
+    review_dir: Path,
+    *,
+    query: bool,
+    timeout: float,
+    accept_unconfirmed: bool = False,
+    clear_unseen=None,
+    force_silent=None,
+) -> int:
     review_dir = review_dir.resolve()
     try:
         timeout = review_stop.validate_timeout(timeout)
     except ValueError:
         raise ValueError(T("serve.err.badStopTimeout")) from None
     counted = None
-    if accept_unconfirmed:
+    if clear_unseen is not None or force_silent is not None:
+        current = review_stop.status(review_dir)
+        counted = {
+            "kind": "history" if clear_unseen is not None else "silent",
+            "count": clear_unseen if clear_unseen is not None else force_silent,
+            "revision": current.get("revision", 0),
+        }
+        if query or counted["count"] < 1 or not _matches_save_choice(current, counted):
+            raise ValueError(T("serve.err.stopAcceptUnavailable"))
+    elif accept_unconfirmed:
         if query:
             raise ValueError(T("serve.err.stopAcceptUnavailable"))
         # Only what an earlier stop counted can be confirmed, never the flag on its own.
@@ -4810,7 +4878,12 @@ def stop_review_command(review_dir: Path, *, query: bool, timeout: float, accept
         counted = save.get("unconfirmed")
         if current["state"] == "stopped":
             counted = None
-        elif save.get("error") != "save-protection-unconfirmed" or type(counted) is not int:
+        elif save.get("error") == "save-protection-unconfirmed" and (
+            type(counted) is not int or type(save.get("unseen")) is not int
+        ):
+            # Legacy attempts have no observed count. Refresh without granting consent.
+            counted = None
+        elif save.get("error") != "save-protection-unconfirmed" or type(counted) is not int or save.get("changed"):
             raise ValueError(T("serve.err.stopAcceptUnavailable"))
         elif save.get("unseen") != counted:
             # A storage that registered again still owes a receipt. Accepting cannot skip it.
@@ -4822,7 +4895,9 @@ def stop_review_command(review_dir: Path, *, query: bool, timeout: float, accept
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     save = result["components"]["save"]
-    if counted is not None and save.get("error") == "save-protection-unconfirmed":
+    if _silent_count(save):
+        print(T("serve.stopSilentRisk", count=save["silent"]), file=sys.stderr)
+    if type(counted) is int and save.get("error") == "save-protection-unconfirmed":
         if save.get("unconfirmed") != counted:
             # Nothing was accepted: the live count is no longer the one the reviewer confirmed.
             print(T("serve.stopAcceptChanged", confirmed=counted, count=save.get("unconfirmed", 0)), file=sys.stderr)
@@ -4881,7 +4956,12 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument("dir", type=str, help=T("serve.opt.dirOrId"))
         ap.add_argument("--status", action="store_true", help=T("serve.opt.stopStatus"))
         ap.add_argument("--timeout", type=float, default=10.0, help=T("serve.opt.stopTimeout"))
-        ap.add_argument("--accept-unconfirmed-saves", action="store_true", help=T("serve.opt.stopAcceptUnconfirmed"))
+        choices = ap.add_mutually_exclusive_group()
+        choices.add_argument("--clear-unseen-saves", type=int, metavar="N", help=T("serve.opt.clearHistory"))
+        choices.add_argument("--force-silent-saves", type=int, metavar="N", help=T("serve.opt.forceSilent"))
+        choices.add_argument(
+            "--accept-unconfirmed-saves", action="store_true", help=T("serve.opt.stopAcceptUnconfirmed")
+        )
         a = ap.parse_args(rest[1:])
         try:
             d = vault_reviews.resolve_dir(a.dir)
@@ -4892,6 +4972,8 @@ def main(argv: list[str] | None = None) -> int:
                     query=a.status or rest[0] == "stop-status",
                     timeout=a.timeout,
                     accept_unconfirmed=a.accept_unconfirmed_saves,
+                    clear_unseen=a.clear_unseen_saves,
+                    force_silent=a.force_silent_saves,
                 )
         except (ledger.LedgerError, OSError, ValueError) as error:
             print(T("serve.msg.error", detail=error), file=sys.stderr)

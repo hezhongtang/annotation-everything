@@ -2768,16 +2768,18 @@ def review_stop_after_restart_checks(browser, tmp: Path):
     port = free_port()
     base = f"http://127.0.0.1:{port}/"
 
-    def registration(response):
+    def registration(response, pending=False):
+        expected = {"pageId", "clientId", "changed"} if pending else {"pageId", "clientId"}
         return (
             response.url.endswith("/api/server/save-protection")
             and response.ok
-            and set(response.request.post_data_json or {}) == {"pageId", "clientId"}
+            and set(response.request.post_data_json or {}) == expected
+            and (not pending or response.request.post_data_json["changed"] is True)
         )
 
-    def open_in(context):
+    def open_in(context, *, pending=False):
         page = context.new_page()
-        with page.expect_response(registration):
+        with page.expect_response(lambda response: registration(response, pending)):
             page.goto(base)
         wait_mode(page, "server")
         return page
@@ -2802,12 +2804,74 @@ def review_stop_after_restart_checks(browser, tmp: Path):
             condition="页面停止显示终态",
         ) and wait_until(lambda: process.poll() is not None, page, 10, condition="停止后服务自行退出")
 
-    # Round 1: browser A opens the page, registers without editing and stops. It closes after the
+    # Round 1: browser A recovers failed saves and stops. It closes after the
     # service exited, so its closing notice cannot be delivered.
     first = start_server(review, port)
     storage_a = browser.new_context(viewport={"width": 1280, "height": 900})
     try:
         page_a = open_in(storage_a)
+        registry = review / ".annotation-save-pages.json"
+        # A failed append must survive a resync and stay bound to this page until it can save.
+        page_a.evaluate("""() => {
+            const write = Storage.prototype.setItem;
+            Storage.prototype.setItem = function(key, value) {
+                if (key === K.pending) throw new DOMException("full", "QuotaExceededError");
+                return write.call(this, key, value);
+            };
+            window.restoreStorage = () => { Storage.prototype.setItem = write };
+        }""")
+        queued = "合成批注：等待存储空间"
+        add_note(page_a, queued)
+        ok(
+            wait_until(lambda: bool(json.loads(registry.read_text()).get("pageOnly")), page_a, 5)
+            and page_a.get_attribute("#saveStatus", "data-state") == "failed"
+            and not disk_notes(review),
+            "无法写入共享队列的改动单独登记在原页，底栏提示失败",
+        )
+        page_a.evaluate("restoreStorage()")
+        page_a.locator("#saveNow").click()
+        ok(
+            wait_until(
+                lambda: (
+                    [n["text"] for n in disk_notes(review)] == [queued]
+                    and not json.loads(registry.read_text()).get("dirty")
+                ),
+                page_a,
+                8,
+            ),
+            "存储恢复后原页立即保存，保留原操作并核销待保存登记",
+        )
+
+        pending = []
+        page_a.route(
+            "**/api/notes", lambda route: pending.append(route) if route.request.method == "POST" else route.continue_()
+        )
+        rejected = "合成批注：服务拒绝保存"
+        add_note(page_a, rejected)
+        if not wait_until(lambda: bool(pending), page_a, 5):
+            ok(False, "等待服务拒绝普通批注")
+            return
+        page_a.fill("#ntext", "下一条草稿")
+        pending[0].fulfill(status=400, json={"app": "annotation-everything", "code": "bad-note", "error": "synthetic"})
+        page_a.unroute("**/api/notes")
+        ok(
+            wait_dom(page_a, "() => !flushing && document.getElementById('saveStatus').dataset.state==='failed'", 5)
+            and page_a.input_value("#ntext") == "下一条草稿"
+            and page_a.evaluate("failed.get().map(x=>x.op.note.text)") == [rejected],
+            "普通批注被拒时不覆盖新草稿，原文进入失败列表，底栏不误报已保存",
+        )
+        page_a.fill("#ntext", "")
+        page_a.click("#notesBtn")
+        page_a.once("dialog", lambda dialog: dialog.accept())
+        with page_a.expect_download() as download:
+            page_a.click("#dlFailed")
+        ok(json.loads(download.value.path().read_text())["notes"][0]["text"] == rejected, "可导出被拒绝的批注")
+        page_a.keyboard.press("Escape")
+        page_a.locator("#saveNow").click()
+        ok(
+            wait_dom(page_a, "() => document.getElementById('saveStatus').dataset.state==='saved'", 8),
+            "立即保存后显示本浏览器已保存",
+        )
         ok(stop_from_page(page_a, first) and stop_state(page_a, "已停止"), "浏览器 A 停止后页面显示已停止，服务退出")
     finally:
         storage_a.close()
@@ -2900,7 +2964,7 @@ def review_stop_after_restart_checks(browser, tmp: Path):
 
         # The original browser storage reopens at the same address. Retrying the stop asks it
         # for a receipt again, which saves the change it queued after the earlier one.
-        page = open_in(storage_c)
+        page = open_in(storage_c, pending=True)
         ok(
             stop_from_page(page, fifth)
             and stop_state(page, "已停止")
@@ -2967,6 +3031,59 @@ def review_stop_after_restart_checks(browser, tmp: Path):
         ok(
             "1 browser storage context has not confirmed saving" in shown and "It is not an open tab" in shown,
             "英文界面按数量使用单数说法",
+        )
+        page_e.select_option("#localePick", "zh-CN")
+        page_e.goto(base + "#overview")
+        page_e.locator('[data-review-id="%s"]' % rid).click()
+        dialogs = []
+
+        def decline(dialog):
+            dialogs.append(dialog.message)
+            dialog.dismiss()
+
+        page_e.once("dialog", decline)
+        page_e.locator("#overviewStopAccept").click()
+        ok(dialogs and "找不回" in dialogs[0] and seventh.poll() is None, "取消历史登记风险确认时服务保留")
+
+        # Simulate the clock advancing in the target service, without freezing the host browser.
+        # Real time and service-side revalidation are covered by the stop protocol tests.
+        decisions = []
+        public = page_e.request.get(base + "api/server/stop", headers={"X-AE-Review": rid}).json()
+        snapshot = public["stop"]
+
+        def scoped_stop(route):
+            decisions.append(route.request.post_data_json.get("saveDecision"))
+            snapshot["revision"] += 1
+            mixed = len(decisions) == 1
+            snapshot["components"]["save"] = {
+                "state": "incomplete",
+                "error": "save-protection-unconfirmed",
+                "unconfirmed": 2 if mixed else 1,
+                "unseen": int(mixed),
+                "clearable": int(mixed),
+                "active": 0,
+                "silent": 1,
+                "changed": 0,
+            }
+            route.fulfill(json={"app": public["app"], "reviewId": rid, "state": "incomplete", "stop": snapshot})
+
+        page_e.route("**/api/overview/stop", scoped_stop)
+        for button, warning in [("重试", None), ("仅清理", "历史登记"), ("放弃", "永久丢失")]:
+
+            def approve(dialog):
+                dialogs.append(dialog.message)
+                dialog.accept()
+
+            page_e.once("dialog", approve)
+            selector = "#overviewStopAccept" if warning else "#overviewStop"
+            with page_e.expect_response("**/api/overview/stop"):
+                page_e.locator(selector).filter(has_text=button).click()
+            if warning:
+                ok(warning in dialogs[-1], "提交前提示风险：" + warning)
+        ok(
+            [decision and decision["kind"] for decision in decisions] == [None, "history", "silent"]
+            and all(decision["count"] == 1 for decision in decisions[1:]),
+            "混合清理与静默放弃分别提交确认数量",
         )
     finally:
         storage_e.close()
@@ -4107,10 +4224,17 @@ def vault_private_review_checks(browser, tmp: Path):
         ok(page.title() == "Private review", "切到英文后标签页标题仍不含审阅名")
         page.select_option("#localePick", "zh-CN")
 
-        go_page(page, 3)
-        add_note(page, "隐私审阅的合成批注")
+        page.select_option("#jump", "2")  # 隐私模式不用 go_page 的 localStorage 断言，在实际保存结果里核对页码。
+        with page.expect_response(
+            lambda r: r.url.endswith("/api/server/save-protection") and "drained" in r.request.post_data_json and r.ok
+        ):
+            add_note(page, "隐私审阅的合成批注")
+        registry = json.loads((private_dir / ".annotation-save-pages.json").read_text())
+        ok(registry["pages"] and not registry.get("dirty"), "隐私页自动上传后无需关闭页面就能清除待保存风险")
         ok(
-            wait_until(lambda: len(disk_notes(private_dir)) == 1, page, 8, condition="批注写入保险箱内的审阅目录"),
+            wait_until(
+                lambda: [n["page"] for n in disk_notes(private_dir)] == [3], page, 8, condition="第 3 页批注落盘"
+            ),
             "批注照常写入保险箱内的审阅目录",
         )
         ok(page.evaluate(stored) == [], "翻页、切换语言和写批注后，浏览器存储里没有任何内容")
@@ -4473,6 +4597,9 @@ def skill_i18n_checks(browser, tmp: Path):
         check(page.inner_text("#always .hint").startswith("In this review"), "英文弹窗说明")
         rows.nth(0).locator(".aname").fill("sample:sample")
         rows.nth(0).locator(".ascope").select_option("style")
+        # Let the note added above finish its own save before measuring the locale switch.
+        page.wait_for_function("() => FILE || (!flushing && savePageQueueEmpty())")
+        identity = page.evaluate("savePage")
         draft_before = page.evaluate("""() => ({
           rows: [...document.querySelectorAll('#alwaysRows .arow')].map(r =>
             [r.querySelector('.aname').value, r.querySelector('.ascope').value]),
@@ -4481,11 +4608,25 @@ def skill_i18n_checks(browser, tmp: Path):
         writes = []
 
         def record_write(request):
+            # Periodic registration is a POST even on an idle page. A change notice or
+            # receipt has extra fields and must still fail the no-write assertion.
+            if (
+                identity
+                and request.method == "POST"
+                and request.url.endswith("/api/server/save-protection")
+                and request.post_data_json == identity
+            ):
+                return
             if request.method in ("POST", "PATCH", "DELETE"):
                 writes.append(request.url)
 
         page.on("request", record_write)
         page.select_option("#localePick", "zh-CN")
+        if identity:
+            # Exercise an overlapping heartbeat deterministically, independent of poll timing.
+            with page.expect_request("**/api/server/save-protection") as heartbeat:
+                page.evaluate("() => registerSavePage()")
+            check(heartbeat.value.post_data_json == identity, "切语言期间空队列心跳仅含本页登记信息")
         check(
             rows.nth(0).locator(".ascope option").nth(3).inner_text() == "风格优化"
             and rows.nth(0).locator(".aname").get_attribute("placeholder") == "技能名，如 humanizer-zh"
@@ -4505,7 +4646,8 @@ def skill_i18n_checks(browser, tmp: Path):
           saved: JSON.stringify(alwaysSkills), opened: alwaysOpenSig
         })""")
         page.remove_listener("request", record_write)
-        check(draft_after == draft_before and not writes, "弹窗切语言保留临时值和冲突快照、不保存或发送写请求")
+        check(draft_after == draft_before, "弹窗切语言保留临时值和冲突快照")
+        check(not writes, f"弹窗切语言不保存或发送写请求（实际 {writes}）")
         rows.nth(0).locator(".aname").focus()
         page.keyboard.press("Control+Enter")
         check(wait_until(lambda: page.inner_text("#alwaysN") == "4", page, 5), "Ctrl+Enter 保存常驻技能")

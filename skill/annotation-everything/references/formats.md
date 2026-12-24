@@ -476,6 +476,10 @@ JSON 与 Markdown 导出都不包含分析事件、问答、问题树或轮次�
 
 目标页面用同源 JSON `POST /api/server/save-protection` 登记浏览器存储来源。停止期间，目标服务返回带 `stopId` 和尝试令牌的保存请求。页面在本机浏览器补传队列后提交同一请求的回执。`.annotation-save-pages.json` 在审阅目录内私有写入登记信息，包含随机标识和本机来源。页面失联或回执失败时，目标服务保持可用，便于重试。
 
+页面用 `changed: true` 上报排队操作，服务返回本页的 `changeToken`。补传成功且队列与失败列表都为空时，页面用 `drained` 交回最新令牌。该回执只核销本页的改动，停止时仍需单独回执。未写进共享队列的操作另报 `pageOnly: true`，对应的页面登记跨重启保留，其他标签页不能代为确认。
+
+按范围确认使用 `saveDecision`，包含 `kind`（`history` 或 `silent`）、正整数 `count` 和停止快照的 `revision`。离线清理时，私有登记文件的 `historyOffer` 保存停止标识和可清理存储集合的摘要，供下次确认核对。
+
 ## 导出与导入（批注摘要）
 
 页面「批注 → 复制全部 / 下载 Markdown / 下载 JSON」与 `notes.py export` 输出同一种文法；页面「导入…」与 `notes.py import` 读它。页面和命令行各有一份实现，遵守同一份规范（Python 实现在 `scripts/export_format.py`，页面在 `viewer_template.html` 的「导出 / 导入」一节）。

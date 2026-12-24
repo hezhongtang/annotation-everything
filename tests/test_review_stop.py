@@ -938,6 +938,10 @@ class ReviewStopTests(unittest.TestCase):
             "causes": ["save-protection-not-reconnected"],
             "unconfirmed": 2,
             "unseen": 1,
+            "active": 1,
+            "silent": 0,
+            "changed": 0,
+            "clearable": 1,
         }
         code, _, status = self.request(restarted, "GET", "/api/server/stop", rid=target_rid)
         self.assertEqual((code, status["stop"]["components"]["save"]), (200, expected), status)
@@ -953,6 +957,157 @@ class ReviewStopTests(unittest.TestCase):
         self.assertEqual(
             (offline["components"]["save"]["unconfirmed"], offline["components"]["save"]["unseen"]), (2, 2), offline
         )
+
+    def test_force_silent_requires_count_and_finishes_http(self):
+        rid = "ab" * 8
+        directory = self.review("silent-http", rid)
+        program = (
+            "import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);"
+            "import serve,review_save;review_save.SILENCE_SECONDS=0.1;"
+            "sys.exit(serve.serve(Path(sys.argv[2]),None,False,False))"
+        )
+        info, _ = self.start_server(directory, program=program)
+        page = {"pageId": "33" * 16, "clientId": "44" * 16}
+        self.assertEqual(self.request(info, "POST", "/api/server/save-protection", page, rid)[0], 200)
+        cmd = ("serve.py", "stop", str(directory), "--timeout", "1")
+        self.assertEqual(self.cli(*cmd, "--force-silent-saves", "1").returncode, 2)
+        self.assert_save_unconfirmed(self.cli(*cmd))
+        self.assertEqual(self.cli(*cmd, "--force-silent-saves", "2").returncode, 2)
+        result = self.cli(*cmd, "--force-silent-saves", "1")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        state = json.loads(result.stdout)
+        self.assertEqual(state["components"]["http"]["state"], "stopped")
+        self.assertEqual(state["saveAcceptances"][-1]["accepted"], 1)
+        self.assertTrue(state["saveAcceptances"][-1]["at"])
+        self.processes[-1].wait(timeout=5)
+        self.start_server(directory)
+        self.assertFalse(review_save.registered_pages(directory, rid))
+
+    def test_mixed_history_cleanup(self):
+        rid = "ab" * 8
+        directory = self.review("mixed", rid)
+        review_save.BrowserSaves(directory).update(
+            rid, "http://127.0.0.1:41001", {"pageId": "11" * 16, "clientId": "22" * 16}
+        )
+        info, _ = self.start_server(directory)
+        page = {"pageId": "33" * 16, "clientId": "44" * 16}
+        self.assertEqual(self.request(info, "POST", "/api/server/save-protection", page, rid)[0], 200)
+        cmd = ("serve.py", "stop", str(directory), "--timeout", ".5")
+        self.assert_save_unconfirmed(self.cli(*cmd))
+        result = self.cli(*cmd, "--clear-unseen-saves", "1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        snapshot = json.loads(result.stdout)
+        self.assertEqual(snapshot["components"]["save"]["unseen"], 0)
+        self.assertEqual(snapshot["saveAcceptances"][-1]["accepted"], 1)
+        self.assertEqual(list(review_save.registered_pages(directory, rid)), [page["pageId"]])
+        self.assertEqual(self.cli(*cmd, "--force-silent-saves", "1").returncode, 2)
+
+    def test_normal_flush_only_settles_the_latest_notice_from_that_page(self):
+        rid = "ab" * 8
+        directory = self.review("drained", rid)
+        info, _ = self.start_server(directory)
+        page = {"pageId": "11" * 16, "clientId": "22" * 16}
+
+        def post(**notice):
+            return self.request(info, "POST", "/api/server/save-protection", {**page, **notice}, rid)
+
+        first = post(changed=True)[2]["changeToken"]
+        latest = post(changed=True)[2]["changeToken"]
+        self.assertEqual(post(drained=False)[0], 400)
+        self.assertEqual(post(changed=True, drained=latest)[0], 400)
+        self.assertEqual(post(pageOnly=True)[0], 400)
+        self.assertEqual(post(drained=first)[0], 409)
+        self.assertEqual(post(pageId="33" * 16, drained=latest)[0], 409)
+        self.assertEqual(post()[0], 200)
+        self.assertTrue(review_save._read(directory, rid).changed)
+        self.assertEqual(post(drained=latest)[0], 200)
+        self.assertEqual(post(drained=latest)[0], 409)
+        # A private page can vanish without pagehide. No other page can reuse its in-memory client ID.
+        self.processes[-1].terminate()
+        self.processes[-1].wait(timeout=5)
+        cmd = ("serve.py", "stop", str(directory))
+        result = self.assert_save_unconfirmed(self.cli(*cmd))
+        self.assertEqual(result["components"]["save"]["clearable"], 1)
+        self.assertNotIn(latest, json.dumps(result))
+        self.assertEqual(self.cli(*cmd, "--clear-unseen-saves", "1").returncode, 0)
+
+    def test_sibling_cannot_confirm_page_only_writes_even_after_restart(self):
+        rid = "ab" * 8
+        directory = self.review("local-queue", rid)
+        origin = "http://127.0.0.1:41001"
+        page = {"pageId": "11" * 16, "clientId": "22" * 16}
+        peer = {**page, "pageId": "33" * 16}
+        saves = review_save.BrowserSaves(directory)
+        saves.update(rid, origin, {**page, "changed": True, "pageOnly": True}, change_token="a" * 32)
+        saves.update(rid, origin, {**page, "closing": True})
+        saves = review_save.BrowserSaves(directory)
+        saves.update(rid, origin, {**peer, "changed": True}, change_token="b" * 32)
+        saves.update(rid, origin, {**peer, "drained": "b" * 32})
+        self.assertEqual(saves.protect(rid, "stop", 0)["changed"], 1)
+        with ThreadPoolExecutor() as pool:
+            pending = pool.submit(saves.protect, rid, "stop", 3)
+            self.assertTrue(self.wait_until(lambda: saves.update(rid, origin, peer)))
+            request = saves.update(rid, origin, peer)
+            with self.assertRaises(review_save.SaveConflict):
+                saves.update(rid, origin, {**peer, **request, "saved": True})
+            self.assertEqual(saves.update(rid, origin, page), request)
+            saves.update(rid, origin, {**page, "changed": True}, change_token="c" * 32)
+            with self.assertRaises(review_save.SaveConflict):
+                saves.update(rid, origin, {**page, "drained": "a" * 32})
+            saves.update(rid, origin, {**page, "drained": "c" * 32})
+            self.assertFalse(pending.done(), "ordinary flush must not replace the stop receipt")
+            saves.update(rid, origin, {**page, **request, "saved": True})
+            self.assertIsNone(pending.result(timeout=4))
+        self.assertTrue(review_save.is_settled_for(directory, rid, "stop"))
+
+    def test_offline_history_cleanup_rechecks_groups_and_keeps_page_only_writes(self):
+        rid = "ab" * 8
+        directory = self.review("offline-mixed", rid)
+        origin = "http://127.0.0.1:41001"
+        clean = {"pageId": "11" * 16, "clientId": "22" * 16}
+        dirty = {"pageId": "33" * 16, "clientId": "44" * 16}
+        saves = review_save.BrowserSaves(directory)
+        saves.update(rid, origin, clean)
+        saves.update(rid, origin, {**dirty, "changed": True, "pageOnly": True})
+        cmd = ("serve.py", "stop", str(directory))
+        clear = (*cmd, "--clear-unseen-saves", "1")
+        self.assertEqual(self.cli(*clear).returncode, 2)
+        before = self.assert_save_unconfirmed(self.cli(*cmd))
+        self.assertEqual(before["components"]["save"]["clearable"], 1)
+        self.assertEqual(self.cli(*cmd, "--accept-unconfirmed-saves").returncode, 2)
+        self.assertEqual(self.cli(*cmd, "--clear-unseen-saves", "2").returncode, 2)
+        # Same count, different group. The first confirmation must only refresh the offer.
+        path = directory / review_save.REGISTRY
+        value = json.loads(path.read_text())
+        value["pages"][clean["pageId"]][1] = "55" * 16
+        path.write_text(json.dumps(value))
+        refreshed = self.assert_save_unconfirmed(self.cli(*clear))
+        self.assertNotIn("saveAcceptances", refreshed)
+        self.assertEqual(len(review_save.registered_pages(directory, rid)), 2)
+        result = self.assert_save_unconfirmed(self.cli(*clear))
+        counts = result["components"]["save"]
+        self.assertEqual(
+            (counts["unconfirmed"], counts["unseen"], counts["changed"], counts["clearable"]), (1, 1, 1, 0)
+        )
+        self.assertEqual(result["saveAcceptances"][-1]["accepted"], 1)
+        self.assertEqual(result["saveAcceptances"][-1]["kind"], "history")
+        self.assertEqual(review_save._read(directory, rid).page_only, {dirty["pageId"]})
+        self.assertEqual(list(review_save.registered_pages(directory, rid)), [dirty["pageId"]])
+        self.assertNotIn("historyOffer", json.dumps(result))
+        self.assertEqual(self.cli(*clear).returncode, 2)
+
+    def test_legacy_stop_recounts_before_accepting(self):
+        rid = "ab" * 8
+        directory = self.review("legacy-stop", rid)
+        saves = review_save.BrowserSaves(directory)
+        saves.update(rid, "http://127.0.0.1:41001", {"pageId": "11" * 16, "clientId": "22" * 16})
+        review_stop.begin(directory)
+        review_stop.mark(directory, "save", "incomplete", "save-protection-unconfirmed")
+        result = self.cli("serve.py", "stop", str(directory), "--accept-unconfirmed-saves")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        save = json.loads(result.stdout)["components"]["save"]
+        self.assertEqual((save["unconfirmed"], save["unseen"]), (1, 1))
+        self.assertEqual(self.cli("serve.py", "stop", str(directory), "--accept-unconfirmed-saves").returncode, 0)
 
     def test_reviewer_accepts_on_a_retried_stop_the_storages_the_first_one_counted(self):
         rid = "2b" * 8
@@ -1121,6 +1276,11 @@ class ReviewStopTests(unittest.TestCase):
             (1, "incomplete", "save-protection-failed"),
             first.stdout + first.stderr,
         )
+        # A delayed closing notice cannot supersede a failed receipt.
+        self.assertEqual(
+            self.request(info, "POST", "/api/server/save-protection", {**page, "closing": True}, rid)[0], 200
+        )
+        self.assertTrue(review_save.registered_pages(target, rid))
         self.processes[0].terminate()
         self.processes[0].wait(timeout=5)
 
@@ -2684,6 +2844,41 @@ sys.exit(serve.serve(Path(sys.argv[2]), None, False, False,
         if type(restarted_pid) is int and restarted_pid > 0:
             self.assertTrue(self.wait_until(lambda: not ledger.pid_alive(restarted_pid), timeout=5))
 
+    def test_silent_storage_decision(self):
+        rid = "ab" * 8
+        directory = self.review("silent", rid)
+        origin = "http://127.0.0.1:41001"
+        old = {"pageId": "11" * 16, "clientId": "22" * 16}
+        page = {"pageId": "33" * 16, "clientId": "44" * 16}
+        review_save.BrowserSaves(directory).update(rid, origin, old)
+        saves = review_save.BrowserSaves(directory)
+        with patch("review_save.time.monotonic", return_value=100) as clock:
+            saves.update(rid, origin, page)
+
+            def stop(action=None):
+                return saves.protect(rid, "stop", 0, accept=action)
+
+            self.assertEqual(stop()["active"], 1)
+            self.assertEqual(stop({"kind": "history", "count": 1})["unseen"], 0)
+            self.assertEqual(review_save.registered_pages(directory, rid), {page["pageId"]: (origin, page["clientId"])})
+            force = {"kind": "silent", "count": 1}
+            clock.return_value = 130
+            self.assertEqual(stop(force)["active"], 1)
+            clock.return_value = 131
+            self.assertEqual(stop(force)["silent"], 1)
+            saves.update(rid, origin, page)
+            self.assertEqual(stop(force)["active"], 1)
+            clock.return_value = 162
+            self.assertEqual(stop()["silent"], 1)
+            self.assertEqual(stop(force)["accepted"], 1)
+            saves.update(rid, origin, {**page, "changed": True})
+            clock.return_value = 200
+            self.assertEqual(stop()["changed"], 1)
+            self.assertEqual(stop(force)["error"], "save-protection-unconfirmed")
+            restarted = review_save.BrowserSaves(directory)
+            blocked = restarted.protect(rid, "retry", 0, accept=1)
+            self.assertEqual((blocked["unseen"], blocked["changed"], blocked["clearable"]), (1, 1, 0))
+
     def test_unregistered_same_storage_tab_changed_invalidates_open_receipt(self):
         rid = "5a" * 8
         directory = self.review("same-storage-changed", rid)
@@ -2831,13 +3026,13 @@ sys.exit(serve.serve(Path(sys.argv[2]), None, False, False,
                 "const store=new Map();",
                 "const localStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};",
                 "const LS={get:(k,d)=>store.has(k)?JSON.parse(store.get(k)):d,set:(k,v)=>{store.set(k,JSON.stringify(v));return true},del:k=>store.delete(k)};",
-                "let mode='server',stopSnapshot={state:'active'},queueSnap=null,saveFailures=0,flushing=null;",
+                "let mode='server',stopSnapshot={state:'active'},queueSnap=null,saveFailures=0,flushing=null,pageQueue=[];",
                 "const calls=[],migrateLegacyQueue=()=>{},watchReviewStop=()=>{},doFlush=async()=>true;",
                 "const navigator={};",
                 "let phase=0;",
                 "async function api(method,path,body){",
                 "  calls.push(body);",
-                "  if(body.changed)return {reviewId:RID,request:null,active:false};",
+                "  if(body.changed&&phase===1){phase++;return {reviewId:RID,request:null,active:false}}",
                 "  if('saved' in body){",
                 "    // Simulate an edit queued while POST {saved:true} is in flight.",
                 "    store.set(K.pending,JSON.stringify([{opId:'in-flight'}]));",
@@ -2845,11 +3040,14 @@ sys.exit(serve.serve(Path(sys.argv[2]), None, False, False,
                 "  }",
                 "  phase++;",
                 "  if(phase===1)return {reviewId:RID,request:{stopId:'stop-1',token:'a'.repeat(32)},active:false};",
-                "  if(phase===2)return {reviewId:RID,request:null,active:false};",
+                "  if(phase===3)return {reviewId:RID,request:null,active:false};",
                 "  return {reviewId:RID,request:null,active:true};",
                 "}",
                 snippet,
                 "savePage={pageId:'1'.repeat(32),clientId:'2'.repeat(32)};savePageCanReadStorage=true;",
+                "await reportQueuedChange();",
+                "if(!calls.some(c=>c.changed))throw Error('missing initial change notice');",
+                "phase=0;calls.length=0;",
                 "await pollSavePage();",
                 "const afterInFlight=calls.some(c=>c.changed===true);",
                 "// Second poll while stopSnapshot is still stale 'active' but server says active:false must keep saveAnsweredKey.",
