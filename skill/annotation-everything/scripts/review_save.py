@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 import fsutil
 import ledger
@@ -38,7 +39,14 @@ SILENCE_SECONDS = 30
 COUNTS = ("unconfirmed", "unseen", "active", "silent", "changed", "clearable")
 
 
-def _read(directory: Path, review_id: str):
+class Registry(NamedTuple):
+    pages: dict[str, tuple[str, str]]
+    confirmed: dict[str, tuple[str, str]]
+    stop_id: str | None
+    changed: set[tuple[str, str]]
+
+
+def _read(directory: Path, review_id: str) -> Registry:
     """Registered pages, settlement, stop id and storages with unresolved changes."""
     path = directory / REGISTRY
     try:
@@ -49,7 +57,7 @@ def _read(directory: Path, review_id: str):
             size_error="invalid-save-pages",
         )
     except FileNotFoundError:
-        return {}, {}, None, set()
+        return Registry({}, {}, None, set())
     value = json.loads(path.read_text(encoding="utf-8"))
     if (
         not isinstance(value, dict)
@@ -59,7 +67,7 @@ def _read(directory: Path, review_id: str):
         raise ValueError("invalid-save-pages")
     if value["reviewId"] != review_id:
         # A rebuilt copy has a different browser queue and no registered pages.
-        return {}, {}, None, set()
+        return Registry({}, {}, None, set())
     pages = _groups(value.get("pages"))
     dirty = value.get("dirty", [])
     if not isinstance(dirty, list) or any(not isinstance(key, str) or key not in pages for key in dirty):
@@ -67,19 +75,19 @@ def _read(directory: Path, review_id: str):
     changed = {pages[key] for key in dirty}
     confirmed = value.get("confirmed")
     if confirmed is None:
-        return pages, {}, None, changed
+        return Registry(pages, {}, None, changed)
     if not isinstance(confirmed, dict) or not isinstance(confirmed.get("stopId"), str) or not confirmed["stopId"]:
         raise ValueError("invalid-save-pages")
-    return pages, _groups(confirmed.get("pages")), confirmed["stopId"], changed
+    return Registry(pages, _groups(confirmed.get("pages")), confirmed["stopId"], changed)
 
 
 def offline_counts(directory, review_id):
-    pages, _, _, changed = _read(directory, review_id)
-    count = len(set(pages.values()))
+    registry = _read(directory, review_id)
+    count = len(set(registry.pages.values()))
     return {
         **unconfirmed("save-protection-unconfirmed", count, count),
-        "changed": len(changed),
-        "clearable": count - len(changed),
+        "changed": len(registry.changed),
+        "clearable": count - len(registry.changed),
         "active": 0,
         "silent": 0,
     }
@@ -93,7 +101,7 @@ def _registry(review_id, pages, changed):
 
 
 def registered_pages(directory: Path, review_id: str) -> dict[str, tuple[str, str]]:
-    return _read(directory, review_id)[0]
+    return _read(directory, review_id).pages
 
 
 def unconfirmed(error: str, storages: int, never_reconnected: int) -> dict[str, object]:
@@ -126,8 +134,13 @@ def accept_registered(directory: Path, review_id: str, stop_id: str) -> int:
 
 def is_settled_for(directory: Path, review_id: str, stop_id: str) -> bool:
     """Whether every currently registered page was already settled by stop_id."""
-    pages, confirmed, confirmed_stop, changed = _read(directory, review_id)
-    return not changed and bool(pages) and confirmed_stop == stop_id and pages == confirmed
+    registry = _read(directory, review_id)
+    return (
+        not registry.changed
+        and bool(registry.pages)
+        and registry.stop_id == stop_id
+        and registry.pages == registry.confirmed
+    )
 
 
 def release_confirmed(directory: Path, review_id: str, stop_id: str) -> None:
@@ -164,12 +177,14 @@ class BrowserSaves:
         self._request = None
         self._answers: dict[tuple[str, str], bool] = {}
         self._changed = set()
+        self._failed = set()
         self._offered = {}
         self._last_seen: dict[str, float] = {}
 
     def _load(self, review_id):
         if self._pages is None:
             self._pages, self._confirmed, self._confirmed_stop, self._changed = _read(self.directory, review_id)
+            self._failed = self._changed.copy()  # Prior failures need a fresh receipt after restart.
         return self._pages
 
     def has_registered_pages(self, review_id):
@@ -213,13 +228,21 @@ class BrowserSaves:
                 changed = self._changed - {group} if saved else self._changed | {group}
                 if changed != self._changed:
                     self._store(review_id, pages, self._unconfirmed_group(group), changed)
+                if saved:
+                    self._failed.discard(group)
+                else:
+                    self._failed.add(group)
                 self._answers[group] = saved
                 self._condition.notify_all()
                 return None
             if body.get("closing"):
                 # A page disappearing mid-request still owes a receipt. Without a
                 # request, a clean close can release the registration.
-                if known is not None and (self._request is None or self._answers.get(known) is True):
+                if (
+                    known is not None
+                    and known not in self._failed
+                    and (self._request is None or self._answers.get(known) is True)
+                ):
                     self._store(
                         review_id,
                         {key: value for key, value in pages.items() if key != page_id},

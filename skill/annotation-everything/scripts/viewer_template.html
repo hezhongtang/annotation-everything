@@ -1718,7 +1718,7 @@ const pend={get(){if(queueSnap)return queueSnap.p;const v=LS.get(K.pending,[]);r
 function migrateLegacyQueue(){const old=LS.get(K.legacyPending,null);if(!Array.isArray(old)||!old.length)return;
   const q=pend.get();old.forEach(o=>{if(o&&o.kind){if(!o.opId)o.opId=newId();q.push(o)}});LS.del(K.legacyPending);pend.set(q)}
 const failed={get(){if(queueSnap)return queueSnap.f;const v=LS.get(K.failed,[]);return Array.isArray(v)?v:[]},
-  push(op,why){queueSnap=null;const v=failed.get();v.push({op,why,at:nowIso()});LS.set(K.failed,v)},clear(){queueSnap=null;LS.del(K.failed)}};
+  push(op,why){queueSnap=null;const v=failed.get();v.push({op,why,at:nowIso()});if(!LS.set(K.failed,v)){toast(tMsg("viewer.recovery.storageFull"),6000);return false}return true},clear(){queueSnap=null;LS.del(K.failed)}};
 async function mutate(op){
   if(docxBlocked()||pptxBlocked()||videoBlocked()){docxBlocked()?docxBlockToast():pptxBlocked()?pptxBlockToast():videoBlockToast();return}   // 旧服务会丢掉 DOCX / PPT / 视频定位：不写入、不进队列
   op.opId=newId();
@@ -1754,14 +1754,14 @@ function restoreComposer(op){   // 新增没保存成功：还在同一页、输
   showQuote();updateStyleChip();updatePptxChip();pptxPaintSelection();drawPins();return true}
 function onRejected(op,e){   // 服务明确不接受（4xx）：不重试；返回补传结束时显示的提示。
   saveFailures++;LS.set(K.rejected,newId());   // 其他标签页等待补传锁时也能看到保存被拒
-  if(op.kind==="handoff"){handQueued=pend.get().some(o=>o.kind==="handoff");renderHand();
+  if(op.kind==="handoff"){handQueued=pend.get().some(o=>o.kind==="handoff"&&o.opId!==op.opId);renderHand();
     if(op.inline)return addHandRejected(op,e);   // 批注栏直交：批注已保存，状态行里说明原因并可重试
     if(VIDEO&&op.noteIds){handPickSel=new Set(op.noteIds);$("handMsg").value=op.message||"";saveHandSelection()}
-    if(e.code&&e.code.startsWith("receiver-")){failed.push(op,e.message);if(!$("handMsg").value.trim())$("handMsg").value=op.message||""}
+    if(e.code&&e.code.startsWith("receiver-")){if(failed.push(op,e.message)===false)return false;if(!$("handMsg").value.trim())$("handMsg").value=op.message||""}
     return ()=>toast(e.status===404||e.status===405?tMsg("viewer.hand.toast.legacy"):tMsg("viewer.hand.toast.failed",{message:e.message}),6000)}
   const dependent=op.kind==="add"&&typeof addHandAddFailed==="function"&&addHandAddFailed(op,e),restored=dependent&&restoreComposer(op);   // 直交依赖的保存被拒：撤掉排在后面的提交，之前攒的批注不交出
   if(restored&&focusMode&&!focusComposer)openComposer();   // 全屏里输入框刚收起：重新打开，放回的内容看得见
-  if(!dependent)restoreComposer(op);else if(!restored)failed.push(op,e.message);
+  if(!dependent)restoreComposer(op);else if(!restored&&failed.push(op,e.message)===false)return false;
   if(op.kind==="add"&&op.note.video){videoDraft=op.note.video;videoPendingMark=op.note.video.mark||null;videoRangeStart=Number.isInteger(op.note.video.startFrame)?op.note.video.startFrame:null;videoUpdateRange();videoDrawMarks()}
   return ()=>toast(tMsg(dependent?"viewer.addHand.saveFailed":"viewer.recovery.rejected",{reason:e.message}),6000)}
 const fails={};let flushing=null;
@@ -1812,10 +1812,10 @@ async function doFlush(saveRequest=null){   // 按顺序补传；多个标签页
           if(op.kind==="handoff"&&op.inline){pend.remove(op.opId);problem=addHandRejected(op,e);continue}   // 直交的提交不进「未能保存」：状态行里直接重试
           const dependent=op.kind==="add"&&typeof addHandAddFailed==="function"&&addHandAddFailed(op,e),restored=dependent&&restoreComposer(op);   // 直交依赖的保存连续失败：撤掉排在后面的提交；内容已放回输入框时不再进「未能保存」
           if(restored&&focusMode&&!focusComposer)openComposer();
-          if(!(dependent&&restored))failed.push(op,e.message);
+          if(!(dependent&&restored)&&failed.push(op,e.message)===false)return false;
           pend.remove(op.opId);   // 同一条连续失败：移到「未能保存」，不再堵住后面的改动
           problem=()=>toast(tMsg(dependent?"viewer.addHand.saveFailed":"viewer.recovery.failed",{reason:e.message}),6000);continue}
-        pend.remove(op.opId);problem=onRejected(op,e)}}
+        problem=onRejected(op,e);if(problem===false)return false;pend.remove(op.opId)}}
     mode="server";await resync();if(!pend.get().length)break}
     return successful}
   // 最后一个失败或受阻提示优先于后续成功、处理状态等通知。

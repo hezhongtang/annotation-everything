@@ -2985,6 +2985,47 @@ def review_stop_after_restart_checks(browser, tmp: Path):
         page_e.once("dialog", decline)
         page_e.locator("#overviewStopAccept").click()
         ok(dialogs and "找不回" in dialogs[0] and seventh.poll() is None, "取消历史登记风险确认时服务保留")
+
+        # Simulate the clock advancing in the target service, without freezing the host browser.
+        # Real time and service-side revalidation are covered by the stop protocol tests.
+        decisions = []
+        public = page_e.request.get(base + "api/server/stop", headers={"X-AE-Review": rid}).json()
+        snapshot = public["stop"]
+
+        def scoped_stop(route):
+            decisions.append(route.request.post_data_json.get("saveDecision"))
+            snapshot["revision"] += 1
+            mixed = len(decisions) == 1
+            snapshot["components"]["save"] = {
+                "state": "incomplete",
+                "error": "save-protection-unconfirmed",
+                "unconfirmed": 2 if mixed else 1,
+                "unseen": int(mixed),
+                "clearable": int(mixed),
+                "active": 0,
+                "silent": 1,
+                "changed": 0,
+            }
+            route.fulfill(json={"app": public["app"], "reviewId": rid, "state": "incomplete", "stop": snapshot})
+
+        page_e.route("**/api/overview/stop", scoped_stop)
+        for button, warning in [("重试", None), ("仅清理", "历史登记"), ("放弃", "永久丢失")]:
+
+            def approve(dialog):
+                dialogs.append(dialog.message)
+                dialog.accept()
+
+            page_e.once("dialog", approve)
+            selector = "#overviewStopAccept" if warning else "#overviewStop"
+            with page_e.expect_response("**/api/overview/stop"):
+                page_e.locator(selector).filter(has_text=button).click()
+            if warning:
+                ok(warning in dialogs[-1], "提交前提示风险：" + warning)
+        ok(
+            [decision and decision["kind"] for decision in decisions] == [None, "history", "silent"]
+            and all(decision["count"] == 1 for decision in decisions[1:]),
+            "混合清理与静默放弃分别提交确认数量",
+        )
     finally:
         storage_e.close()
         stop(seventh)

@@ -1182,6 +1182,11 @@ class ReviewStopTests(unittest.TestCase):
             (1, "incomplete", "save-protection-failed"),
             first.stdout + first.stderr,
         )
+        # A delayed closing notice cannot supersede a failed receipt.
+        self.assertEqual(
+            self.request(info, "POST", "/api/server/save-protection", {**page, "closing": True}, rid)[0], 200
+        )
+        self.assertTrue(review_save.registered_pages(target, rid))
         self.processes[0].terminate()
         self.processes[0].wait(timeout=5)
 

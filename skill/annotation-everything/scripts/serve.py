@@ -2961,6 +2961,17 @@ def _save_choice(body, field, translate):
     raise Reject(400, "bad-request", translate("serve.err.badStopAccept"))
 
 
+def _silent_count(save):
+    count = save.get("silent")
+    if (
+        save.get("error") == "save-protection-unconfirmed"
+        and count == save.get("unconfirmed")
+        and save.get("changed") == 0
+    ):
+        return count
+    return None
+
+
 def _matches_save_choice(state, choice):
     save = state["components"]["save"]
     if (
@@ -2971,7 +2982,7 @@ def _matches_save_choice(state, choice):
         return False
     if choice["kind"] == "history":
         return choice["count"] == save.get("clearable")
-    return choice["count"] == save.get("silent") == save.get("unconfirmed") and save.get("changed") == 0
+    return choice["count"] == _silent_count(save)
 
 
 def _overview_stop_request(body: Any, translate: Any) -> tuple[str, str, int | dict | None]:
@@ -4874,12 +4885,7 @@ def stop_review_command(
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     save = result["components"]["save"]
-    if (
-        save.get("error") == "save-protection-unconfirmed"
-        and save.get("silent") == save.get("unconfirmed")
-        and save.get("silent")
-        and not save.get("changed")
-    ):
+    if _silent_count(save):
         print(T("serve.stopSilentRisk", count=save["silent"]), file=sys.stderr)
     if type(counted) is int and save.get("error") == "save-protection-unconfirmed":
         if save.get("unconfirmed") != counted:
