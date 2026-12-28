@@ -1413,7 +1413,11 @@ function videoBlockToast(){setTimeout(()=>toast(tMsg("viewer.video.oldService"),
 function renderVideoBlock(){if(!VIDEO)return;const on=videoBlocked();$("videoBlock").hidden=!on;$("bottomPanel").inert=on}
 function renderPptx(){if(!PPTX)return;
   const layer=stage.querySelector(".pptx-layer");if(layer)layer.remove();pptxBuildLayer();   // 语言切换后重建：元素提示跟当前语言
-  const parts=[tMsg("viewer.pptx.rendered",{tool:PPTX.renderer&&PPTX.renderer.tool||"?",pages:PPTX.renderer&&PPTX.renderer.pages||0})];
+  const renderer=PPTX.renderer||{};
+  const parts=[renderer.source==="external-pdf"
+    ? tMsg("build.pptx.externalPdf",{pages:renderer.pages})
+    : tMsg("viewer.pptx.rendered",{tool:renderer.tool||"LibreOffice",pages:renderer.pages||0})];
+  if(renderer.stale)parts.unshift(tMsg("build.pptx.stalePdf"));
   const unv=PPTX.unverified||[];
   if(unv.length)parts.push(tMsg("viewer.pptx.unverified",{items:unv.map(k=>tMsg("build.pptx.unverified."+k)).join(tMsg("viewer.pptx.listSep"))}));
   const fonts=PPTX.fonts||{};

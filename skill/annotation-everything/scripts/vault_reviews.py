@@ -189,15 +189,21 @@ def resolve_dir(arg: str | Path) -> Path:
 
 
 def plan_materials(
-    report: Path | None, script: Path | None, *, asset_root: Path | None = None, assets: set[Path] | None = None
-) -> tuple[dict[Path, Path], Path | None, Path | None, Path | None]:
+    report: Path | None,
+    script: Path | None,
+    *,
+    asset_root: Path | None = None,
+    assets: set[Path] | None = None,
+    pptx_pdf: Path | None = None,
+) -> tuple[dict[Path, Path], dict[str, Path], Path | None]:
     """Lay out originals for a copy, keeping the report's relative paths to its assets.
 
-    Returns {relative target: source} and the relative report, script and asset root. A verification record
+    Returns {relative target: source}, relative paths by manifest key and the asset root. A verification record
     next to the report travels with it.
     """
     files: dict[Path, Path] = {}
-    report_at = script_at = root_at = None
+    paths: dict[str, Path] = {}
+    root_at = None
     if report is not None:
         report = report.resolve()
         assets_from = asset_root.resolve() if asset_root is not None else report.parent
@@ -206,12 +212,13 @@ def plan_materials(
         companions = {record} if record.is_file() and not record.is_symlink() else set()
         for source in sorted({report, *companions, *(assets or ())}):
             files[Path("report") / source.relative_to(common)] = source
-        report_at = Path("report") / report.relative_to(common)
+        paths["report"] = Path("report") / report.relative_to(common)
         root_at = Path("report") / assets_from.relative_to(common) if asset_root is not None else None
-    if script is not None:
-        script_at = Path("script") / script.name
-        files[script_at] = script
-    return files, report_at, script_at, root_at
+    for kind, path in (("script", script), ("pptxPdf", pptx_pdf)):
+        if path is not None:
+            paths[kind] = Path(kind) / path.name
+            files[paths[kind]] = path
+    return files, paths, root_at
 
 
 COPY_RECORD = ".material-copies.json"
@@ -234,21 +241,32 @@ def record_material_copies(directory: Path, relative_paths) -> None:
 
 
 def copy_materials(
-    root: Path, report: Path, script: Path | None, *, asset_root: Path | None = None, assets: set[Path] | None = None
-) -> tuple[Path, Path | None, Path | None, bool]:
+    root: Path,
+    report: Path,
+    script: Path | None,
+    *,
+    asset_root: Path | None = None,
+    assets: set[Path] | None = None,
+    pptx_pdf: Path | None = None,
+) -> tuple[Path, Path | None, Path | None, Path | None, bool]:
     """Copy external originals and used assets, retaining the report's relative paths."""
-    if not report.is_file() or (script is not None and not script.is_file()):
+    if any(path is not None and not path.is_file() for path in (report, script, pptx_pdf)):
         raise vault.VaultError("material-missing")
     copy_report = not vault.contains_path(report) or (asset_root is not None and not vault.contains_path(asset_root))
     copy_script = script is not None and not vault.contains_path(script)
-    if not copy_report and not copy_script:
-        return report, script, asset_root, False
+    copy_pdf = pptx_pdf is not None and not vault.contains_path(pptx_pdf)
+    if not copy_report and not copy_script and not copy_pdf:
+        return report, script, asset_root, pptx_pdf, False
     materials = root / MATERIALS_DIR
     if not vault.contains_path(materials) or materials.is_symlink():
         raise vault.VaultError("unsafe-path")
     materials.mkdir(mode=0o700, exist_ok=True)
-    files, report_at, script_at, root_at = plan_materials(
-        report if copy_report else None, script if copy_script else None, asset_root=asset_root, assets=assets
+    files, paths, root_at = plan_materials(
+        report if copy_report else None,
+        script if copy_script else None,
+        asset_root=asset_root,
+        assets=assets,
+        pptx_pdf=pptx_pdf if copy_pdf else None,
     )
     copy_root = Path(tempfile.mkdtemp(prefix="review-", dir=materials))
     try:
@@ -260,10 +278,14 @@ def copy_materials(
     except BaseException:
         shutil.rmtree(copy_root)
         raise
-    if report_at is not None:
-        report = copy_root / report_at
+    if "report" in paths:
+        report = copy_root / paths["report"]
         asset_root = copy_root / root_at if root_at is not None else None
-    return report, copy_root / script_at if script_at is not None else script, asset_root, True
+    if "script" in paths:
+        script = copy_root / paths["script"]
+    if "pptxPdf" in paths:
+        pptx_pdf = copy_root / paths["pptxPdf"]
+    return report, script, asset_root, pptx_pdf, True
 
 
 def require_materials(review_dir: Path, manifest: dict | None = None, *, home: Path | None = None) -> None:
@@ -309,6 +331,9 @@ def require_materials(review_dir: Path, manifest: dict | None = None, *, home: P
     if _resolve_in_vault("report") is None:
         raise vault.VaultError("material-missing")
     _resolve_in_vault("script")
+    if (data.get("pptx") or {}).get("renderer", {}).get("source") == "external-pdf":
+        if _resolve_in_vault("pptxPdf") is None:
+            raise vault.VaultError("material-missing")
 
 
 def serving(directory: Path) -> bool:

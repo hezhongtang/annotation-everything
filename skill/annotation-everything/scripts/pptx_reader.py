@@ -462,6 +462,9 @@ def _elements(
             "references": references,
             "capabilities": _capabilities(kind, geometry, shape, parent),
         }
+        placeholder = shape.find(_q(P, "nvSpPr") + "/" + _q(P, "nvPr") + "/" + _q(P, "ph"))
+        if placeholder is not None:
+            element["placeholderType"] = placeholder.get("type", "obj")
         if cells:
             element["cells"] = cells
         result.append(element)
