@@ -26,7 +26,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
@@ -7314,27 +7313,17 @@ def pptx_review_checks(browser, tmp: Path):
     """
     sys.path.insert(0, str(ROOT / "fixtures" / "pptx"))
     import make_pptx as mp
+    from fake_tools import blank_pdf, solid_png
 
-    # 受控渲染工具：合成 PDF 与 1x1 PNG 由场景现场生成，工具脚本按参数约定产出
+    # 受控渲染工具：合成 PDF 与 16:9 PNG 由场景现场生成，工具脚本按参数约定产出
     tools = tmp / "pptx_tools"
     tools.mkdir()
+    page_count = 30
     pdf = tmp / "synthetic.pptx-render.pdf"
-    objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 960 540] >>",
-    ]
-    raw = bytearray(b"%PDF-1.4\n")
-    for number, obj in enumerate(objects, 1):
-        raw.extend(f"{number} 0 obj\n".encode() + obj + b"\nendobj\n")
-    raw.extend(b"trailer\n<< /Size 4 /Root 1 0 R >>\n%%EOF\n")
-    pdf.write_bytes(bytes(raw))
+    pdf_bytes = blank_pdf([(960, 540)] * page_count)
+    pdf.write_bytes(pdf_bytes)
     png = tmp / "synthetic.png"
-    png.write_bytes(
-        base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg=="
-        )
-    )
+    png.write_bytes(solid_png(2000, 1125))
     soffice_body = """\
 import os, sys
 from pathlib import Path
@@ -7347,7 +7336,7 @@ import os, sys
 from pathlib import Path
 prefix = Path(sys.argv[-1])
 image = Path(os.environ["AE_FAKE_PNG"]).read_bytes()
-for n in (1, 2):
+for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
     Path(f"{prefix}-{n}.png").write_bytes(image)
 """
     if os.name == "nt":
@@ -7364,26 +7353,48 @@ for n in (1, 2):
         raster.write_text("#!%s\n" % sys.executable + raster_body, encoding="utf-8")
         raster.chmod(0o755)
     env = {**os.environ, "PATH": str(tools) + os.pathsep + os.defpath, "AE_FAKE_PDF": str(pdf), "AE_FAKE_PNG": str(png)}
+    env["AE_FAKE_PAGES"] = str(page_count)
 
-    def pptx_build(out: Path, name: str):
+    def pptx_build(out: Path, name: str, *args):
         out.mkdir(parents=True, exist_ok=True)
+        parts = mp.sample_parts(extra_slides=page_count - 2)
+        parts["ppt/slides/slide10.xml"] = (
+            parts["ppt/slides/slide10.xml"]
+            .replace("合成标题", "Title 1")
+            .replace("<p:nvPr/></p:nvSpPr>", '<p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>')
+        )
         cmd = [
             sys.executable,
             str(SCRIPTS / "build_viewer.py"),
             "--report",
-            str(mp.build_sample(tmp / name)),
+            str(mp.write_package(tmp / name, parts)),
             "--out",
             str(out),
             "--no-scan-skills",
+            *args,
         ]
         subprocess.run(cmd, check=True, capture_output=True, env=env)
+
+    def check_last_slide(page, mode):
+        ok(page.locator("#jump option").count() == page_count, f"{mode}列出 {page_count} 页")
+        go_page(page, page_count)
+        image = page.locator("#host .pptx-render")
+        size = image.evaluate("async img => {await img.decode();return [img.naturalWidth,img.naturalHeight]}")
+        ok(
+            size == [2000, 1125] and image.get_attribute("alt") == f"合成第 {page_count} 页",
+            f"{mode}能跳到末页并解码高清图片",
+        )
+        go_page(page, 1)
 
     d = tmp / "pptx_review"
     pptx_build(d, "deck.pptx")
     meta = json.loads((d / "review.json").read_text(encoding="utf-8"))
     ok(meta["format"] == {"report": "pptx", "version": 1}, "review.json 标记 PPTX 格式版本 1")
-    ok([p["key"] for p in meta["pages"]] == ["s260", "s257"], "页面键按持久幻灯片标识登记，页序正确")
-    ok(meta["pptx"]["renderer"]["status"] == "ok" and meta["pptx"]["renderer"]["pages"] == 2, "渲染器信息进入审阅清单")
+    ok([p["key"] for p in meta["pages"][:2]] == ["s260", "s257"], "页面键按持久幻灯片标识登记，页序正确")
+    ok(
+        meta["pptx"]["renderer"]["status"] == "ok" and meta["pptx"]["renderer"]["pages"] == page_count,
+        "渲染器信息进入审阅清单",
+    )
     ok("visual" in meta["pptx"]["unverified"], "未核验项保留逐页视觉核验")
 
     ctx = browser.new_context(
@@ -7392,8 +7403,15 @@ for n in (1, 2):
     page = ctx.new_page()
     page.goto((d / "index.html").as_uri())
     banner = page.inner_text("#pptxBanner")
-    ok("PPT 按本机渲染显示" in banner and "未核验" in banner, "横幅说明按渲染显示并保留未核验项")
-    ok(page.locator("#jump option").count() == 2, "页码选择器列出 2 页")
+    ok("折行和字距" in banner and "PowerPoint" in banner and "未核验" in banner, "本机渲染横幅提示排版差异")
+    title = "相同😀&< 相同"
+    ok(
+        page.locator(".page-node .page-title").first.text_content() == title
+        and page.text_content("#pageScript h2") == title
+        and page.locator("#host .pptx-render").get_attribute("alt") == title,
+        "侧栏、页面标题和图片替代文字显示完整的幻灯片标题",
+    )
+    check_last_slide(page, "本地文件模式")
     first = page.locator("#host section.page").first.bounding_box()
     ok(
         first and first["width"] > first["height"] and abs(first["width"] / first["height"] - 16 / 9) < 0.05,
@@ -7720,7 +7738,7 @@ for n in (1, 2):
 
     # 服务模式：批注落盘；旧服务（不声明 pptx 特性）时阻断写入
     sd = tmp / "pptx_server"
-    pptx_build(sd, "server.pptx")
+    pptx_build(sd, "server.pptx", "--pptx-pdf", str(pdf))
     port = free_port()
     server = start_server(sd, port)
     sctx = browser.new_context(viewport={"width": 1680, "height": 1050})
@@ -7728,7 +7746,12 @@ for n in (1, 2):
         base = f"http://127.0.0.1:{port}/"
         spage = sctx.new_page()
         spage.goto(base)
+        ok(
+            "外部 PDF" in spage.inner_text("#pptxBanner") and "未核验" in spage.inner_text("#pptxBanner"),
+            "外部画面仍需逐页核验",
+        )
         ok("pptx" in spage.request.get(base + "api/notes").json()["features"], "服务声明 pptx 特性")
+        check_last_slide(spage, "服务模式")
         add_note(spage, "PPT 服务模式批注", pin=(0.4, 0.2))
         ok(
             wait_until(
@@ -7837,7 +7860,8 @@ for n in (1, 2):
             encoding="utf-8",
         )
         sd_cli("pptx_edit.py", "ops", str(sd), "--ops", str(ops_path))
-        sd_cli("build_viewer.py", "--rebuild", str(sd))
+        rebuilt = sd_cli("build_viewer.py", "--rebuild", str(sd))
+        ok("画面可能过期" in rebuilt.stderr and pdf.read_bytes() == pdf_bytes, "只回写 PPTX，重建提醒 PDF 可能过期")
         after = json.loads((sd / "review.json").read_text(encoding="utf-8"))
         ok(
             after["pptx"]["fingerprint"] != sd_meta["pptx"]["fingerprint"],
@@ -7860,6 +7884,7 @@ for n in (1, 2):
             "回写后重建，运行中的页面顶部出现更新提示",
         )
         spage.reload()
+        ok("画面可能过期" in spage.inner_text("#pptxBanner"), "重建后的横幅保留过期提示")
         ok(
             wait_mode(spage, "server", condition="重建后页面回到服务模式")
             and "PPT 服务模式批注" in spage.inner_text("#nlist"),

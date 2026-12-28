@@ -801,9 +801,9 @@ def capture_assets(
 
 
 def resolve_sources(
-    review_dir: Path, manifest: dict | None = None, *, locale: str | None = None
+    review_dir: Path, manifest: dict | None = None, *, locale: str | None = None, include_pptx_pdf: bool = False
 ) -> dict[str, Path | None]:
-    """按 review.json 找源文件：先用相对审阅目录的路径（目录树整体复制后仍指向副本），再用绝对路径。"""
+    """先找相对路径，再找绝对路径。只有重建和搬家需要画面 PDF，快照与回写只用可编辑源文件。"""
     import ledger
 
     m = manifest if manifest is not None else ledger.read_manifest(review_dir)
@@ -832,13 +832,20 @@ def resolve_sources(
     else:
         rel, absolute = m.get("sources") or {}, m.get("sourcesAbs") or {}
     out: dict[str, Path | None] = {}
+    keys = ["report", "script"]
+    if include_pptx_pdf and (m.get("pptx") or {}).get("renderer", {}).get("source") == "external-pdf":
+        keys.append("pptxPdf")
     try:
-        for k in ("report", "script"):
+        for k in keys:
             cand = [review_dir / rel[k]] if rel.get(k) else []
             cand += [Path(absolute[k])] if absolute.get(k) else []
+            for path in cand:
+                _reject_unc_path(path)
             hit = next((c.resolve() for c in cand if c.is_file() and (root is None or vault.contains_path(c))), None)
-            if hit is None and cand:
+            if hit is None and (cand or k == "pptxPdf"):
                 tried = diag(locale, "build.source.listSep").join(str(c) for c in cand)
+                if k == "pptxPdf":
+                    raise BuildError(diag(locale, "build.pptx.pdfUnreadable", detail=tried or "--pptx-pdf"))
                 raise BuildError(
                     diag(locale, "build.source.missing", kind=diag(locale, "cli.show.source." + k), paths=tried)
                 )
@@ -850,13 +857,13 @@ def resolve_sources(
     return out
 
 
-def pptx_parts(report: Path, locale: str | None) -> tuple[str, str, list[dict], dict]:
+def pptx_parts(report: Path, locale: str | None, pptx_pdf: Path | None = None) -> tuple[str, str, list[dict], dict]:
     """PPTX 报告 → (标题, 样式, 逐页 section, PPTX 元数据)。渲染走本机工具，缺工具或
     转换失败时报明确的原因，不按文本读，也不静默给空白页。"""
     import pptx_report
 
     try:
-        r = pptx_report.parts(report)
+        r = pptx_report.parts(report, pptx_pdf)
     except pptx_report.PptxReportError as exc:
         raise BuildError(diag(locale, f"build.pptx.{exc.code}", path=report, detail=exc.detail)) from None
     sects = [
@@ -877,7 +884,11 @@ def pptx_parts(report: Path, locale: str | None) -> tuple[str, str, list[dict], 
 
 def pptx_warnings(meta: dict, locale: str | None) -> list[str]:
     """PPT 构建诊断 → 当前语言的提示（渲染证据、字体与未核验项）。"""
-    out = [diag(locale, "build.pptx.rendered", pages=meta["renderer"]["pages"])]
+    renderer = meta["renderer"]
+    message = "build.pptx.externalPdf" if renderer.get("source") == "external-pdf" else "build.pptx.rendered"
+    out = [diag(locale, message, pages=renderer["pages"])]
+    if renderer.get("stale"):
+        out.append(diag(locale, "build.pptx.stalePdf"))
     if meta.get("fonts", {}).get("warning") or meta.get("fonts", {}).get("installed") != "ok":
         out.append(diag(locale, "build.pptx.fonts"))
     unverified = meta.get("unverified") or []
@@ -926,11 +937,14 @@ def pptx_view(meta: dict | None) -> dict | None:
 
     if meta is None:
         return None
+    # 工具报错可包含本机或保险箱暂存路径，完整字体证据只留在清单。
+    fonts = meta.get("fonts") or {}
+    renderer = meta.get("renderer") or {}
     return {
         "v": pptx_report.FORMAT_VERSION,
         "fp": meta.get("fingerprint") or "",
-        "renderer": meta.get("renderer") or {},
-        "fonts": meta.get("fonts") or {},
+        "renderer": {k: renderer[k] for k in ("source", "tool", "pages", "stale") if k in renderer},
+        "fonts": {k: fonts[k] for k in ("installed", "review", "warning") if k in fonts},
         "slides": [
             {
                 "key": s["key"],
@@ -1046,6 +1060,7 @@ def build(
     no_reuse: bool = False,
     render_timeout: float | None = None,
     section_check: dict | None = None,
+    pptx_pdf: Path | None = None,
 ) -> dict:
     try:
         with vault_reviews.operation(out) as root:
@@ -1068,6 +1083,7 @@ def build(
                 render_timeout,
                 root,
                 section_check,
+                pptx_pdf,
             )
     except vault.VaultError as exc:
         raise BuildError(f"{exc.code}: {diag(locale, f'vault.err.{exc.code}')}") from None
@@ -1092,8 +1108,9 @@ def _build(
     render_timeout,
     root,
     section_check,
+    pptx_pdf,
 ) -> dict:
-    for item in (report, script, out, asset_root, reuse_movie, *(skills_from or ())):
+    for item in (report, script, out, asset_root, reuse_movie, pptx_pdf, *(skills_from or ())):
         _reject_unc_path(item)
     import docx_review
     import i18n
@@ -1120,6 +1137,10 @@ def _build(
     aliases = stored_build.get("assetAliases")
     aliases = {key: val for key, val in aliases.items() if isinstance(val, str)} if isinstance(aliases, dict) else {}
     copied_material = False
+    if pptx_pdf is not None and (not pptx_report.is_pptx(report) or report.is_dir()):
+        raise BuildError(diag(locale_choice, "build.pptx.pdfOnly"))
+    if pptx_pdf is not None and root is None and vault.contains_path(pptx_pdf):
+        raise vault.VaultError("unsafe-path")
     has_engine_opts = video_composition is not None or reuse_movie is not None or no_reuse or render_timeout is not None
     if root is not None:
         if report.is_dir() or has_engine_opts:
@@ -1134,8 +1155,13 @@ def _build(
             if is_html and report.is_file() and (not vault.contains_path(report) or outside_assets):
                 scanner = capture_assets(report, asset_root, aliases, locale=locale_choice)
                 aliases = scanner.aliases
-            report, script, asset_root, copied_material = vault_reviews.copy_materials(
-                root, report, script, asset_root=asset_root, assets=scanner.files if scanner is not None else None
+            report, script, asset_root, pptx_pdf, copied_material = vault_reviews.copy_materials(
+                root,
+                report,
+                script,
+                asset_root=asset_root,
+                assets=scanner.files if scanner is not None else None,
+                pptx_pdf=pptx_pdf,
             )
         except OSError:
             raise vault.VaultError("material-copy-failed") from None
@@ -1255,7 +1281,15 @@ def _build(
     elif pptx_report.is_pptx(report):
         # PPTX 直接审阅：渲染图负责视觉、结构化元素模型负责定位；不按 UTF-8 文本读
         doc = ""
-        rtitle, rcss, sects, pptx_meta = pptx_parts(report, locale_choice)
+        rtitle, rcss, sects, pptx_meta = pptx_parts(report, locale_choice, pptx_pdf)
+        if pptx_pdf is not None:
+            # 记住这份 PDF 首次配对的 PPTX。连续重建不能消除警告，撤销改动后则可恢复。
+            renderer = pptx_meta["renderer"]
+            prior = (preview.get("pptx") or {}).get("renderer") or {}
+            paired = pptx_meta["fingerprint"]
+            if prior.get("pdfFingerprint") == renderer["pdfFingerprint"]:
+                paired = prior.get("pairedPptxFingerprint") or preview["pptx"]["fingerprint"]
+            renderer.update(pairedPptxFingerprint=paired, stale=paired != pptx_meta["fingerprint"])
         for w in pptx_warnings(pptx_meta, locale_choice):
             assets.warn(w)
     elif pptx_report.is_ppt(report):
@@ -1345,8 +1379,8 @@ def _build(
         pg = {**p, "key": s["key"], "stable": s["stable"]}
         if docx_meta is not None:  # 每页自己的尺寸与 Word 页码：舞台按它显示，不套 1280×720
             pg.update(w=s["w"], h=s["h"], label=s["label"], orient=s["orient"])
-        if pptx_meta is not None:  # PPT 页同样按幻灯片原始尺寸与方向显示
-            pg.update(w=s["w"], h=s["h"], orient=s["orient"])
+        if pptx_meta is not None:  # 外部讲稿只提供讲法，页名与图片替代文字都取自幻灯片
+            pg.update(title=esc(s["title"]), w=s["w"], h=s["h"], orient=s["orient"])
         if video_meta is not None:
             pg.update(w=version["width"], h=version["height"], orient="landscape")
         pages.append(pg)
@@ -1536,6 +1570,10 @@ def _build(
     if pptx_meta is not None:
         manifest["format"] = {"report": "pptx", "version": pptx_report.FORMAT_VERSION}
         manifest["pptx"] = pptx_meta
+        if pptx_pdf is not None:
+            pdf = pptx_pdf.resolve()
+            manifest["sources"]["pptxPdf"] = _rel_or_none(pdf)
+            manifest["sourcesAbs"]["pptxPdf"] = str(pdf)
     if video_meta is not None:
         manifest["format"] = {"report": "video", "version": video_review.FORMAT_VERSION}
         manifest["video"] = video_meta
@@ -1783,6 +1821,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="build_viewer.py", description=t("build.cli.description"))
     ap.add_argument("--rebuild", type=Path, metavar=t("build.cli.reviewDir"), help=t("build.cli.rebuild"))
     ap.add_argument("--report", "--html", dest="report", type=Path, help=t("build.cli.report"))
+    ap.add_argument("--pptx-pdf", type=Path, metavar="PDF", help=t("build.cli.pptxPdf"))
     ap.add_argument("--script", type=Path, help=t("build.cli.script"))
     ap.add_argument("--out", type=Path, help=t("build.cli.out"))
     ap.add_argument("--title", help=t("build.cli.title"))
@@ -1829,10 +1868,12 @@ def main(argv: list[str] | None = None) -> int:
                 m = ledger.read_manifest(a.rebuild)
                 if not m:
                     ap.error(t("build.cli.missingManifest", path=a.rebuild / "review.json"))
-                src, opt = resolve_sources(a.rebuild, m, locale=language), m.get("build") or {}
+                src = resolve_sources(a.rebuild, m, locale=language, include_pptx_pdf=a.pptx_pdf is None)
+                opt = m.get("build") or {}
         except vault.VaultError as exc:
             raise BuildError(f"{exc.code}: {diag(language, f'vault.err.{exc.code}')}") from None
         a.out, a.report, a.script = a.rebuild, src["report"], src["script"]
+        a.pptx_pdf = a.pptx_pdf or src.get("pptxPdf")
         a.title = a.title or opt.get("title")
         a.name = a.name or opt.get("name")
         a.sections = a.sections or opt.get("sections")
@@ -1866,6 +1907,7 @@ def main(argv: list[str] | None = None) -> int:
         no_reuse=a.no_reuse,
         render_timeout=a.render_timeout,
         section_check=section_check,
+        pptx_pdf=a.pptx_pdf,
     )
     for w in r["warnings"]:
         print(t("cli.notes.warning", reason=w), file=sys.stderr)

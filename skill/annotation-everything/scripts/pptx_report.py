@@ -1,22 +1,26 @@
 """PPTX 直接构建：安全读取层（pptx_reader）+ 本机渲染 + 字体证据 → 对照页 parts。
 
 源 PPTX 始终是事实源：结构、定位与回写能力只来自 OOXML 元素模型；渲染图是
-显示产物，不进入任何回写依据。渲染走本机 LibreOffice → Poppler 管线，工具
+显示产物，不进入任何回写依据。Poppler 读取外部 PDF 或本机 LibreOffice 的输出，工具
 缺失、执行失败、超时、页数不符或输出为空时明确失败，不静默退回纯文本页面。
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
+import math
 import os
 import re
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
 
 import fsutil
 import pptx_reader as pr
+from pptx_render import RENDER_DPI
 import vault
 import vault_reviews
 
@@ -178,13 +182,17 @@ def render_slides(pptx: Path, workdir: Path) -> list[bytes]:
     if done.returncode != 0 or not pdf.is_file():
         raise PptxReportError("convertFailed", (done.stderr or done.stdout or "").strip()[:200])
 
+    return _rasterize(pdf, workdir, proc_env)
+
+
+def _rasterize(pdf: Path, workdir: Path, proc_env: dict | None, *options: str) -> list[bytes]:
     rasterizer = find_rasterizer()
     if not rasterizer:
         raise PptxReportError("noRasterizer")
     prefix = workdir / "slide"
     try:
         done = subprocess.run(
-            [rasterizer, "-png", "-r", "96", str(pdf), str(prefix)],
+            [rasterizer, "-png", "-r", str(RENDER_DPI), *options, str(pdf), str(prefix)],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -298,14 +306,16 @@ def _px(emu: int) -> int | float:
 
 
 def _slide_title(slide: dict) -> str:
-    """页面标题：第一个有文本的元素名，回退到文本首行；都没有就按页码。"""
+    """优先用标题占位符，整页没有文字才取元素名。空串由对照页按页码显示。"""
+    first_line = first_name = ""
     for element in slide["elements"]:
-        if element.get("name"):
-            return str(element["name"])[:60]
         text = (element.get("text") or "").strip()
-        if text:
-            return text.splitlines()[0][:60]
-    return ""
+        if text and element.get("placeholderType") in ("title", "ctrTitle"):
+            return " ".join(text.split())[:60]
+        if text and not first_line:
+            first_line = text.splitlines()[0]
+        first_name = first_name or (element.get("name") or "").strip()
+    return (first_line or first_name)[:60]
 
 
 def _section_html(slide: dict, image: bytes, width, height, title: str) -> str:
@@ -318,7 +328,39 @@ def _section_html(slide: dict, image: bytes, width, height, title: str) -> str:
     )
 
 
-def parts(report: Path) -> dict:
+def _stage_pdf(source: Path, pdf: Path) -> str:
+    """只读一次外部材料，保证渲染、字体检查与清单指纹用同一份内容。"""
+    digest = hashlib.sha256()
+    try:
+        if not source.is_file():
+            raise PptxReportError("pdfUnreadable", str(source))
+        with source.open("rb") as src, pdf.open("xb") as dst:
+            if src.read(5) != b"%PDF-":
+                raise PptxReportError("invalidPdf", str(source))
+            src.seek(0)
+            for block in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(block)
+                dst.write(block)
+    except OSError as exc:
+        raise PptxReportError("pdfUnreadable", f"{source} ({type(exc).__name__})") from None
+    return digest.hexdigest()
+
+
+def _check_page_ratios(images: list[bytes], canvas: dict, long_edge: int) -> None:
+    """用 Poppler 实际显示的方向和尺寸检查每一页，容许导出和像素取整造成的微差。"""
+    width, height = canvas["width"], canvas["height"]
+    expected = min(width, height) / max(width, height)
+    for n, image in enumerate(images, 1):
+        if len(image) < 24 or not image.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"):
+            raise PptxReportError("rasterFailed", f"PNG {n}")
+        w, h = struct.unpack_from(">II", image, 16)
+        # -scale-to 固定长边，短边可能向上取整不足 1 px。按 PPTX 方向比较，避免放过旋转的页面。
+        short, long = (h, w) if width >= height else (w, h)
+        if not w or not h or not math.isclose(short / long, expected, rel_tol=0.002, abs_tol=1 / long_edge):
+            raise PptxReportError("pdfRatio", f"#{n}, PDF {w}×{h}, PPTX {canvas['width']}×{canvas['height']} EMU")
+
+
+def parts(report: Path, pptx_pdf: Path | None = None) -> dict:
     """PPTX → {"title", "css", "pages", "meta"}；渲染与字体证据在内部分别经过
     render_slides / font_evidence（可受控替换）。输入错误抛 PptxReportError。"""
     report = Path(report)
@@ -327,15 +369,27 @@ def parts(report: Path) -> dict:
     except pr.PptxError as exc:
         raise PptxReportError(exc.code, exc.detail or exc.part) from None
     slides = model["slides"]
-    temp_root = vault_reviews.temp_dir_for(report)
+    canvas = model["canvas"]
+    temp_root = vault_reviews.temp_dir_for(report, pptx_pdf)
+    renderer = {"source": "libreoffice", "tool": RENDER_TOOL, "pages": len(slides), "status": "ok"}
     with tempfile.TemporaryDirectory(prefix="ae-pptx-render-", dir=temp_root) as raw:
         workdir = Path(raw)
-        images = render_slides(report, workdir)
+        if pptx_pdf is None:
+            images = render_slides(report, workdir)
+            pdf = _rendered_pdf(workdir, report.stem)
+        else:
+            pdf = workdir / "source.pdf"
+            renderer.update(source="external-pdf", tool="poppler", pdfFingerprint=_stage_pdf(pptx_pdf, pdf))
+            env = vault_reviews.subprocess_temp_env(workdir) if temp_root is not None else None
+            # 不按 PDF 自报的纸张大小分配像素。多取一页即可发现额外页。
+            long_edge = math.ceil(max(canvas["width"], canvas["height"]) * RENDER_DPI / 914400)
+            images = _rasterize(pdf, workdir, env, "-scale-to", str(long_edge), "-l", str(len(slides) + 1))
         if len(images) != len(slides):
             raise PptxReportError("pageCount", f"rendered={len(images)} slides={len(slides)}")
+        if pptx_pdf is not None:
+            _check_page_ratios(images, canvas, long_edge)
         # 渲染 PDF 留在受控临时目录里供字体证据读取；目录随即清理，产物不落盘到审阅目录
-        fonts = font_evidence(report, _rendered_pdf(workdir, report.stem))
-    canvas = model["canvas"]
+        fonts = font_evidence(report, pdf)
     width, height = _px(canvas["width"]), _px(canvas["height"])
     pages = []
     for slide, image in zip(slides, images):
@@ -357,7 +411,7 @@ def parts(report: Path) -> dict:
         "capabilityVersion": model["capabilityVersion"],
         "fingerprint": model["fingerprint"],
         "canvas": canvas,
-        "renderer": {"tool": RENDER_TOOL, "pages": len(images), "status": "ok"},
+        "renderer": renderer,
         "fonts": fonts,
         "diagnostics": model["diagnostics"],
         "slides": [

@@ -8,6 +8,8 @@ fixture 由 fixtures/pptx/make_pptx.py 现场合成；渲染与字体工具输�
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import json
 import os
@@ -30,11 +32,13 @@ os.environ.setdefault("USERPROFILE", _test_user)
 os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")  # 测试不碰用户真实的审阅台账
 
 import build_viewer  # noqa: E402
-from fake_tools import write_python_tool
+from fake_tools import blank_pdf, solid_png, write_python_tool
 import ledger  # noqa: E402
 import make_pptx as mp  # noqa: E402
 import pptx_reader as pr  # noqa: E402
 import pptx_report as pp  # noqa: E402
+import vault
+import vault_reviews
 
 PNG_1PX = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
@@ -87,7 +91,7 @@ class PartsTests(ControlledRenderMixin, unittest.TestCase):
         self.controlled(slides=2)
         result = pp.parts(mp.build_sample(self.root / "sample.pptx"))
 
-        self.assertEqual(result["title"], "合成标题")
+        self.assertEqual(result["title"], "相同😀&<")
         self.assertEqual(
             [(s["n"], s["key"]) for s in result["pages"]],
             [(1, "s260"), (2, "s257")],
@@ -101,6 +105,29 @@ class PartsTests(ControlledRenderMixin, unittest.TestCase):
         for s in result["pages"]:
             self.assertIn('class="page pptx-page"', s["html"])
             self.assertIn('src="data:image/png;base64,', s["html"], "每页以渲染图负责视觉")
+
+    def test_slide_names_prefer_title_text_then_first_line_then_name(self):
+        self.controlled()
+        styled = mp.styled_slide_xml().replace("合成占位符", "Title 1")
+        title = styled.replace(
+            "占位", "第一\u00a0部分</a:t></a:r><a:br/><a:r><a:t>说明</a:t></a:r></a:p><a:p><a:r><a:t>续"
+        )
+        for label, slide, expected in (
+            ("late title", title, "第一 部分 说明 续"),
+            ("centered", title.replace('type="title"', 'type="ctrTitle"'), "第一 部分 说明 续"),
+            ("empty title", styled.replace("占位", " \u00a0 "), "标题甲标题乙"),
+            ("no title", mp.slide_xml("首行\n下一行"), "首行"),
+            ("no text", mp.slide_xml(), "合成标题"),
+            ("blank", mp.slide_xml().replace("合成标题", ""), ""),
+            ("long", styled.replace("占位", "长" * 62), "长" * 60),
+        ):
+            with self.subTest(label=label):
+                parts = mp.sample_parts()
+                parts["ppt/slides/slide10.xml"] = slide
+                result = pp.parts(mp.write_package(self.root / "deck.pptx", parts))
+                self.assertEqual(result["title"], expected)
+                self.assertEqual(result["pages"][0]["title"], expected)
+                self.assertIn(f'alt="{expected}"', result["pages"][0]["html"])
 
     def test_portrait_canvas_keeps_original_orientation(self):
         self.controlled(slides=2)
@@ -156,16 +183,210 @@ class BuildIntegrationTests(ControlledRenderMixin, unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def build(self, report: Path, out: Path, *args: str) -> tuple[int, str, str]:
+        return self.cli("--report", str(report), "--out", str(out), *args)
+
+    def cli(self, *args: str) -> tuple[int, str, str]:
         o, e = io.StringIO(), io.StringIO()
         with redirect_stdout(o), redirect_stderr(e):
             try:
-                code = build_viewer.main(
-                    ["--report", str(report), "--out", str(out), "--no-scan-skills", "--locale", "zh-CN", *args]
-                )
+                code = build_viewer.main(["--no-scan-skills", "--locale", "zh-CN", *args])
             except SystemExit as exc:
                 code = exc.code if isinstance(exc.code, int) else 1
                 e.write(str(exc.code))
         return code, o.getvalue(), e.getvalue()
+
+    def external_pdf(self, sizes=((16, 9), (16, 9))):
+        pdf = self.root / "外部 画面.pdf"
+        pdf.write_bytes(blank_pdf(sizes))
+        images = [solid_png(w, h) for w, h in sizes]
+        self.bin = self.root / "tools"
+        self.bin.mkdir(exist_ok=True)
+        write_python_tool(
+            self.bin,
+            "pdftoppm",
+            "import sys\nfrom pathlib import Path\n"
+            "assert b'%synthetic' in Path(sys.argv[-2]).read_bytes()\n"
+            f"for n, image in enumerate({images!r}, 1):\n"
+            "    Path(f'{sys.argv[-1]}-{n}.png').write_bytes(image)\n",
+        )
+        path = mock.patch.dict(os.environ, PATH=str(self.bin))
+        soffice = mock.patch.object(pp, "SOFFICE_CANDIDATES", ())
+        path.start()
+        soffice.start()
+        self.addCleanup(path.stop)
+        self.addCleanup(soffice.stop)
+        return pdf
+
+    def test_external_pdf_without_office_keeps_pptx_model_and_notes(self):
+        report = mp.build_sample(self.root / "deck.pptx")
+        pdf = self.external_pdf()
+        out = self.root / "rv"
+        code, _, stderr = self.build(report, out, "--pptx-pdf", str(pdf))
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("外部 PDF", stderr)
+        self.assertNotIn("LibreOffice", stderr)
+        m = ledger.read_manifest(out)
+        renderer = m["pptx"]["renderer"]
+        self.assertEqual(renderer["source"], "external-pdf")
+        self.assertEqual(renderer["pdfFingerprint"], hashlib.sha256(pdf.read_bytes()).hexdigest())
+        self.assertIn("visual", m["pptx"]["unverified"])
+        self.assertEqual(m["pptx"]["slides"][0]["elements"], pr.read(report)["slides"][0]["elements"])
+        self.assertEqual(m["pages"][0]["title"], "相同😀&<")
+        self.assertEqual(build_viewer.resolve_sources(out), {"report": report.resolve(), "script": None})
+        page = (out / "index.html").read_text(encoding="utf-8")
+        self.assertIn(base64.b64encode(solid_png()).decode(), page)
+        self.assertIn("合成备注😀", page)
+        self.assertNotIn(pdf.name, page)
+
+    def test_font_diagnostic_paths_stay_in_the_manifest(self):
+        report = mp.build_sample(self.root / "deck.pptx")
+        pdf = self.external_pdf()
+        out = self.root / "rv"
+        error = f"pdffonts timed out: {self.root / 'private' / '.tmp' / 'source.pdf'}"
+        flags = {"installed": "ok", "review": True, "warning": True}
+        self.controlled(fonts={**flags, "pdf": {"error": error}})
+        code, _, stderr = self.build(report, out, "--pptx-pdf", str(pdf))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(ledger.read_manifest(out)["pptx"]["fonts"]["pdf"]["error"], error)
+        page = (out / "index.html").read_text(encoding="utf-8")
+        summary = json.JSONDecoder().raw_decode(page.split("const PPTX=", 1)[1])[0]
+        self.assertEqual(summary["fonts"], flags)
+        self.assertFalse("source.pdf" in page)
+
+    def test_external_pdf_allows_short_edge_pixel_rounding_in_both_orientations(self):
+        for portrait in (False, True):
+            with self.subTest(portrait=portrait):
+                parts = mp.sample_parts(portrait=portrait)
+                parts["ppt/presentation.xml"] = (
+                    parts["ppt/presentation.xml"].replace("12192000", "2743200").replace("6858000", "1543050")
+                )
+                report = mp.write_package(self.root / "small.pptx", parts)
+                # 3 × 1.6875 英寸，Poppler 将 253.125 px 向上取整到 254。
+                pdf = self.external_pdf([(254, 450) if portrait else (450, 254)] * 2)
+                pdf.write_bytes(blank_pdf([(121.5, 216) if portrait else (216, 121.5)] * 2))
+                code, _, stderr = self.build(report, self.root / "rv", "--pptx-pdf", str(pdf))
+                self.assertEqual(code, 0, stderr)
+
+    def test_oversized_slide_fails_before_external_rasterization(self):
+        parts = mp.sample_parts()
+        parts["ppt/presentation.xml"] = parts["ppt/presentation.xml"].replace("12192000", "51206401")
+        report = mp.write_package(self.root / "oversized.pptx", parts)
+        pdf = self.external_pdf()
+        code, _, stderr = self.build(report, self.root / "rv", "--pptx-pdf", str(pdf))
+        self.assertNotEqual(code, 0)
+        self.assertIn("sldSz", stderr)
+        self.assertIn("尺寸上限", stderr)
+
+    def test_bad_external_pdf_never_replaces_a_working_review(self):
+        report = mp.build_sample(self.root / "deck.pptx")
+        out = self.root / "rv"
+        self.controlled()
+        self.assertEqual(self.build(report, out)[0], 0)
+        saved = {p: p.read_bytes() for p in (out / "index.html", out / "review.json")}
+        for case, sizes, reason in (
+            ("count", [(16, 9)], "页数"),
+            ("later page", [(16, 9), (4, 3)], "宽高比"),
+            ("not PDF", [], "有效的 PDF"),
+            ("missing", [], "读取"),
+            ("wrong report", [], "--pptx-pdf"),
+        ):
+            with self.subTest(case=case):
+                pdf = self.external_pdf(sizes)
+                if case == "not PDF":
+                    pdf.write_bytes(b"%synthetic but not PDF")
+                elif case == "missing":
+                    pdf.unlink()
+                src = ROOT / "fixtures/sample/report.html" if case == "wrong report" else report
+                code, _, stderr = self.build(src, out, "--pptx-pdf", str(pdf))
+                self.assertNotEqual(code, 0)
+                self.assertIn(reason, stderr)
+                self.assertNotIn("Traceback", stderr)
+                for path, original in saved.items():
+                    self.assertTrue(path.read_bytes() == original, path.name)
+
+    def test_rebuild_keeps_pdf_and_warns_until_the_pdf_changes(self):
+        report = mp.build_sample(self.root / "deck.pptx")
+        pdf = self.external_pdf()
+        out = self.root / "rv"
+        self.assertEqual(self.build(report, out, "--pptx-pdf", str(pdf))[0], 0)
+        before = ledger.read_manifest(out)
+        parts = mp.sample_parts()
+        parts["ppt/slides/slide10.xml"] = mp.slide_xml("新标题")
+        mp.write_package(report, parts)
+        for _ in range(2):
+            code, _, stderr = self.cli("--rebuild", str(out))
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("画面可能过期", stderr)
+            current = ledger.read_manifest(out)
+            self.assertEqual(current["reviewId"], before["reviewId"])
+            self.assertEqual(current["pages"][0]["title"], "新标题")
+            self.assertTrue(current["pptx"]["renderer"]["stale"])
+            html = (out / "index.html").read_text(encoding="utf-8")
+            self.assertTrue(json.JSONDecoder().raw_decode(html.split("const PPTX=", 1)[1])[0]["renderer"]["stale"])
+        replacement = pdf.rename(self.root / "updated.pdf")
+        code, _, stderr = self.cli("--rebuild", str(out))
+        self.assertNotEqual(code, 0)
+        self.assertIn("PDF", stderr)
+        replacement.write_bytes(blank_pdf())
+        code, _, stderr = self.cli("--rebuild", str(out), "--pptx-pdf", str(replacement))
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn("画面可能过期", stderr)
+        self.assertFalse(ledger.read_manifest(out)["pptx"]["renderer"]["stale"])
+
+    @unittest.skipUnless(os.name == "posix", "fake 保险箱测试需要 POSIX")
+    def test_private_review_keeps_pdf_and_raster_staging_in_vault(self):
+        report = mp.build_sample(self.root / "deck.pptx")
+        pdf = self.external_pdf()
+        with (
+            mock.patch.dict(os.environ, AE_HOME=str(self.root / "home"), AE_VAULT_BACKEND="fake"),
+            mock.patch.object(vault.Vault, "status", return_value=vault.VaultStatus(True, True)),
+        ):
+            mount = vault.mount_path()
+            mount.mkdir(parents=True)
+            out = mount / "private"
+            write_python_tool(
+                self.bin,
+                "pdftoppm",
+                "import sys, os\nfrom pathlib import Path\n"
+                f"root = Path({str(mount / '.tmp')!r})\n"
+                "for p in [*sys.argv[-2:], os.environ['TMPDIR'], os.environ['TEMP'], os.environ['TMP']]:\n"
+                "    assert Path(p).resolve().is_relative_to(root)\n"
+                f"for n in (1, 2): Path(f'{{sys.argv[-1]}}-{{n}}.png').write_bytes({solid_png()!r})\n",
+            )
+            code, _, message = self.build(report, out, "--pptx-pdf", str(pdf))
+            self.assertEqual(code, 0, message)
+            manifest = ledger.read_manifest(out)
+            copy = Path(manifest["sourcesAbs"]["pptxPdf"])
+            self.assertTrue(copy.is_relative_to(mount / "materials"))
+            self.assertEqual(copy.read_bytes(), pdf.read_bytes())
+            self.assertEqual(list((mount / ".tmp").iterdir()), [])
+            self.assertEqual(list(self.root.glob("*.pdf")), [pdf])
+            bad = {
+                **manifest,
+                "sources": {"report": manifest["sources"]["report"]},
+                "sourcesAbs": {"pptxPdf": str(pdf)},
+            }
+            with self.assertRaises(vault.VaultError):
+                vault_reviews.require_materials(out, bad)
+            pdf.unlink()
+            code, _, message = self.cli("--rebuild", str(out))
+            self.assertEqual(code, 0, message)
+            self.assertEqual(ledger.read_manifest(out)["sourcesAbs"]["pptxPdf"], str(copy))
+
+    def test_external_script_does_not_replace_a_slide_title(self):
+        self.controlled()
+        parts = mp.sample_parts()
+        parts["ppt/slides/slide10.xml"] = mp.styled_slide_xml().replace("合成占位符", "Title 1")
+        report = mp.write_package(self.root / "deck.pptx", parts)
+        script = self.root / "script.md"
+        script.write_text(
+            "### 第 1 页｜甲\n**讲法**\n外部讲稿\n\n### 第 2 页｜乙\n**讲法**\n合成正文\n", encoding="utf-8"
+        )
+        out = self.root / "rv"
+        code, _, stderr = self.build(report, out, "--script", str(script))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(ledger.read_manifest(out)["pages"][0]["title"], "占位")
+        self.assertIn("外部讲稿", (out / "index.html").read_text(encoding="utf-8"))
 
     def test_pptx_builds_review_page_directly_case_insensitive(self):
         self.controlled(slides=2)
@@ -215,7 +436,20 @@ class BuildIntegrationTests(ControlledRenderMixin, unittest.TestCase):
             code, _o, stderr = self.build(mp.build_sample(self.root / "deck.pptx"), self.root / "rv")
         self.assertNotEqual(code, 0)
         self.assertIn("LibreOffice", stderr, "工具缺失给出安装指引")
+        self.assertIn("--pptx-pdf", stderr)
         self.assertNotIn("Traceback", stderr)
+
+    def test_external_pdf_timeout_points_to_poppler_without_office(self):
+        report = mp.build_sample(self.root / "deck.pptx")
+        pdf = self.external_pdf()
+        write_python_tool(self.bin, "pdftoppm", "import time\ntime.sleep(4)")
+        with mock.patch.object(pp, "RASTER_TIMEOUT", 0.2):
+            for locale in ("zh-CN", "en"):
+                with self.subTest(locale=locale):
+                    code, _, stderr = self.build(report, self.root / "rv", "--pptx-pdf", str(pdf), "--locale", locale)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("pdftoppm", stderr)
+                    self.assertNotIn("LibreOffice", stderr)
 
 
 class CompatibilityTests(ControlledRenderMixin, unittest.TestCase):
@@ -353,17 +587,8 @@ class RenderPipelineTests(unittest.TestCase):
         )
 
     def fake_pdf(self, pages: int = 2) -> Path:
-        objects = [
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 960 540] >>",
-        ]
-        raw = bytearray(b"%PDF-1.4\n")
-        for number, obj in enumerate(objects, 1):
-            raw.extend(f"{number} 0 obj\n".encode() + obj + b"\nendobj\n")
-        raw.extend(b"trailer\n<< /Size 4 /Root 1 0 R >>\n%%EOF\n")
         pdf = self.root / f"synthetic-{pages}.pdf"
-        pdf.write_bytes(bytes(raw))
+        pdf.write_bytes(blank_pdf([(960, 540)] * pages))
         return pdf
 
     def test_missing_tools_have_actionable_codes(self):
@@ -412,7 +637,7 @@ class RenderPipelineTests(unittest.TestCase):
                 pp.render_slides(self.pptx, self.workdir)
         self.assertEqual(caught.exception.code, "timeout")
 
-    def test_pipeline_returns_rasterized_pages_in_order(self):
+    def test_pipeline_uses_high_resolution_and_returns_pages_in_order(self):
         self.isolated()
         self.fake_soffice()
         self.tool(
@@ -420,6 +645,7 @@ class RenderPipelineTests(unittest.TestCase):
             (
                 "import sys\n"
                 "from pathlib import Path\n"
+                "assert int(sys.argv[sys.argv.index('-r') + 1]) >= 150, sys.argv\n"
                 "prefix = Path(sys.argv[-1])\n"
                 "for n in (1, 2):\n"
                 "    Path(f'{prefix}-{n}.png').write_bytes(b'PDFPAGE')\n"

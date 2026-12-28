@@ -355,6 +355,42 @@ class VaultMoveTests(_VaultServiceTestCase):
         status, created = self.request(port, "POST", "/api/notes", {"page": 1, "text": "Synthetic after"}, rid)
         self.assertEqual(status, 201, created)
 
+    def test_external_slide_pdf_moves_with_deck_and_survives_rebuilds(self):
+        from fixtures.pptx import make_pptx
+        from fixtures.pptx.fake_tools import blank_pdf, solid_png, write_python_tool
+
+        tools = self.root / "bin"
+        tools.mkdir()
+        write_python_tool(
+            tools,
+            "pdftoppm",
+            "import sys\nfrom pathlib import Path\n"
+            f"for n in (1, 2): Path(f'{{sys.argv[-1]}}-{{n}}.png').write_bytes({solid_png()!r})\n",
+        )
+        self.env["PATH"] = f"{tools}{os.pathsep}{os.defpath}"
+        source = make_pptx.build_sample(self.root / "inputs" / "deck.pptx")
+        pdf = self.root / "elsewhere.pdf"
+        pdf.write_bytes(blank_pdf())
+        outside = self.reviews / "slide-review"
+        built = self.build(source, outside, "--pptx-pdf", pdf)
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        rid = self.manifest(outside)["reviewId"]
+        moved = self.run_ae("vault", "move-in", rid)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        inside = Path(self.ledger_entry(rid, private=True)["dir"])
+        self.assertTrue(Path(self.manifest(inside)["sourcesAbs"]["pptxPdf"]).is_relative_to(self.mount / "materials"))
+        pdf.unlink()
+        rebuilt = self.cli("build_viewer.py", "--rebuild", inside)
+        self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
+        target = self.reviews / "slide-out"
+        code, output = self.move_out(rid, target)
+        self.assertEqual(code, 0, output)
+        exported = (target / self.manifest(target)["sources"]["pptxPdf"]).resolve()
+        self.assertTrue(exported.is_relative_to(target))
+        self.assertEqual(exported.read_bytes(), blank_pdf())
+        rebuilt = self.cli("build_viewer.py", "--rebuild", target)
+        self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
+
     def test_video_review_moves_with_its_private_cut_even_without_the_original(self):
         original = self.root / "inputs" / "cut.mp4"
         original.parent.mkdir()

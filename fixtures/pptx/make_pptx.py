@@ -97,7 +97,7 @@ def styled_slide_xml() -> str:
 </p:spTree></p:cSld></p:sld>'''
 
 
-def sample_parts(portrait: bool = False) -> dict[str, str | bytes]:
+def sample_parts(portrait: bool = False, *, extra_slides: int = 0) -> dict[str, str | bytes]:
     rich = (
         "<a:p>"
         + text_run("相同", '<a:rPr b="1"><a:latin typeface="Synthetic Sans"/></a:rPr>')
@@ -111,6 +111,12 @@ def sample_parts(portrait: bool = False) -> dict[str, str | bytes]:
         "ppt/slides/slide10.xml": slide_xml(paragraphs=rich),
         "ppt/slides/slide2.xml": element_slide_xml(),
     }
+    extra_ids, extra_rels = "", ""
+    for n in range(3, 3 + extra_slides):
+        target = f"slides/slide{10 + n}.xml"
+        slides[f"ppt/{target}"] = slide_xml(f"合成第 {n} 页")
+        extra_ids += f'<p:sldId id="{260 + n}" r:id="rId{n}"/>'
+        extra_rels += f'<Relationship Id="rId{n}" Type="{R}/slide" Target="{target}"/>'
     overrides = "".join(
         f'<Override PartName="/{name}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
         for name in slides
@@ -122,9 +128,9 @@ def sample_parts(portrait: bool = False) -> dict[str, str | bytes]:
         "_rels/.rels": f'''<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="{PKG_REL}"><Relationship Id="rIdDeck" Type="{R}/officeDocument" Target="ppt/presentation.xml"/></Relationships>''',
         "ppt/presentation.xml": f'''<?xml version="1.0" encoding="UTF-8"?>
-<p:presentation xmlns:p="{P}" xmlns:r="{R}"><p:sldIdLst><p:sldId id="260" r:id="rIdSecond"/><p:sldId id="257" r:id="rIdFirst"/></p:sldIdLst><p:sldSz cx="{width}" cy="{height}"/></p:presentation>''',
+<p:presentation xmlns:p="{P}" xmlns:r="{R}"><p:sldIdLst><p:sldId id="260" r:id="rIdSecond"/><p:sldId id="257" r:id="rIdFirst"/>{extra_ids}</p:sldIdLst><p:sldSz cx="{width}" cy="{height}"/></p:presentation>''',
         "ppt/_rels/presentation.xml.rels": f'''<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="{PKG_REL}"><Relationship Id="rIdFirst" Type="{R}/slide" Target="slides/slide2.xml"/><Relationship Id="rIdSecond" Type="{R}/slide" Target="slides/slide10.xml"/></Relationships>''',
+<Relationships xmlns="{PKG_REL}"><Relationship Id="rIdFirst" Type="{R}/slide" Target="slides/slide2.xml"/><Relationship Id="rIdSecond" Type="{R}/slide" Target="slides/slide10.xml"/>{extra_rels}</Relationships>''',
         **slides,
         "ppt/slides/_rels/slide10.xml.rels": f'''<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="{PKG_REL}"><Relationship Id="rIdNotes" Type="{R}/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>''',

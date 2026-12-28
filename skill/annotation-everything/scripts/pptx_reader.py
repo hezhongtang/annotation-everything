@@ -41,6 +41,7 @@ MAX_MEMBER_BYTES = 64 * 1024 * 1024
 MAX_XML_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_COMPRESSION_RATIO = 1000
+MAX_SLIDE_EMU = 56 * 914400  # p:sldSz 单边上限 56 英寸，限制坐标换算及渲染位图尺寸。
 
 
 def _validate_archive(archive: zipfile.ZipFile) -> None:
@@ -462,6 +463,9 @@ def _elements(
             "references": references,
             "capabilities": _capabilities(kind, geometry, shape, parent),
         }
+        placeholder = shape.find(_q(P, "nvSpPr") + "/" + _q(P, "nvPr") + "/" + _q(P, "ph"))
+        if placeholder is not None:
+            element["placeholderType"] = placeholder.get("type", "obj")
         if cells:
             element["cells"] = cells
         result.append(element)
@@ -760,6 +764,8 @@ def read(path: Path) -> dict:
                 raise PptxError("invalidPackage", main_part, "invalid slide size") from None
             if width <= 0 or height <= 0:
                 raise PptxError("invalidPackage", main_part, "invalid slide size")
+            if max(width, height) > MAX_SLIDE_EMU:
+                raise PptxError("tooLarge", main_part, f"p:sldSz (max {MAX_SLIDE_EMU} EMU)")
             slides = []
             diagnostics = []
             seen = set()

@@ -243,7 +243,7 @@ def _uses(other: _Review, tree: Path) -> bool:
     root = build.get("assetRoot")
     root = Path(root).resolve() if isinstance(root, str) and root else None
     report = _recorded(other, "report")
-    paths = [other.directory, report, _recorded(other, "script"), root]
+    paths = [other.directory, report, _recorded(other, "script"), _recorded(other, "pptxPdf"), root]
     if any(path is not None and _within(path, tree) for path in paths):
         return True
     if report is None or not _within(tree, root or report.parent) or not build_viewer.is_html_report(report):
@@ -287,9 +287,9 @@ def _recorded(review: _Review, kind: str) -> Path | None:
     return None
 
 
-def _materials(review: _Review) -> tuple[Path | None, Path | None, Path | None, bool]:
+def _materials(review: _Review) -> tuple[dict[str, Path | None], Path | None, bool]:
     try:
-        found = build_viewer.resolve_sources(review.directory, review.manifest)
+        found = build_viewer.resolve_sources(review.directory, review.manifest, include_pptx_pdf=True)
     except build_viewer.BuildError:
         raise vault.VaultError("move-material-missing") from None
     video = ledger.report_format(review.manifest)[0] == "video"
@@ -298,7 +298,8 @@ def _materials(review: _Review) -> tuple[Path | None, Path | None, Path | None, 
         raise vault.VaultError("move-material-missing")
     recorded_root = (review.manifest.get("build") or {}).get("assetRoot")
     asset_root = Path(recorded_root).resolve() if isinstance(recorded_root, str) and recorded_root else None
-    return report, found["script"], asset_root, video
+    found["report"] = report
+    return found, asset_root, video
 
 
 def _retirable_copies(layout: _Layout, area: Path, others) -> None:
@@ -329,18 +330,20 @@ def _retirable_copies(layout: _Layout, area: Path, others) -> None:
 
 
 def _plan(review: _Review, destination: Path, materials: Path, *, owned_area: Path | None = None, others=()) -> _Layout:
-    """审阅目录随行。材料区只带走报告、它用到的资源、核验记录和讲稿，绝不按目录打包。"""
+    """审阅目录随行。材料区只带走报告、引用资源、核验记录、讲稿和画面 PDF。"""
     layout = _Layout()
     layout.add_tree(review.directory, destination, skip=_skipped(review.directory))
     if any(path.name == ".git" for path in (*layout.folders.values(), *layout.files.values())):
         raise vault.VaultError("move-shared-directory")
-    report, script, asset_root, video = _materials(review)
+    sources, asset_root, video = _materials(review)
+    report = sources["report"]
     aliases = (review.manifest.get("build") or {}).get("assetAliases")
     if isinstance(aliases, dict):
         layout.aliases = {key: value for key, value in aliases.items() if isinstance(value, str)}
 
     loose: dict[str, Path] = {}
-    for kind, path, root in (("report", report, asset_root), ("script", script, None)):
+    for kind, path in sources.items():
+        root = asset_root if kind == "report" else None
         if path is None:
             continue
         if not path.is_relative_to(review.directory) or (
@@ -362,9 +365,10 @@ def _plan(review: _Review, destination: Path, materials: Path, *, owned_area: Pa
         used, layout.aliases = scanner.files, scanner.aliases
 
     if loose:
-        files, report_at, script_at, root_at = vault_reviews.plan_materials(
+        files, paths, root_at = vault_reviews.plan_materials(
             loose.get("report"),
             loose.get("script"),
+            pptx_pdf=loose.get("pptxPdf"),
             asset_root=asset_root if "report" in loose else None,
             assets=used if "report" in loose else None,
         )
@@ -374,11 +378,9 @@ def _plan(review: _Review, destination: Path, materials: Path, *, owned_area: Pa
         layout.originals = sorted(path for path in set(files.values()) if not path.is_relative_to(review.directory))
         if owned_area is not None:
             _retirable_copies(layout, owned_area, others)
-        if report_at is not None:
-            layout.sources["report"] = materials / report_at
+        layout.sources.update({kind: materials / path for kind, path in paths.items()})
+        if "report" in paths:
             layout.asset_root = materials / root_at if root_at is not None else None
-        if script_at is not None:
-            layout.sources["script"] = materials / script_at
     if video and layout.sources["report"] is None:
         media = build_viewer.resolve_sources(review.directory, review.manifest)["report"]
         layout.sources["report"] = destination / media.relative_to(review.directory.resolve())
@@ -957,7 +959,7 @@ def _move_out(review: _Review, others: list[_Review], destination: Path, mount: 
         transfer.copy()
         _rewrite(review, layout, destination, destination, private=False)
         transfer.restore_folder_modes()
-        build_viewer.resolve_sources(destination)
+        build_viewer.resolve_sources(destination, include_pptx_pdf=True)
         _settle(destination / "review.json")
         transfer.assert_unchanged()
         port = _reregister(review, destination, ledger_root=None)
