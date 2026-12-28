@@ -184,10 +184,10 @@ python3 $S/video_engines.py inspect 源工程目录        # 只读巡检：引�
 
 ## PPTX（直接审阅与白名单回写）
 
-`--report 演示.pptx` 按原始顺序、尺寸和方向逐页展示。旧版二进制 `.ppt`、`.pptm`、`.potx`、`.ppsx` 请先用 PowerPoint 或 WPS 另存为 `.pptx`。页名依次取标题占位符（`title` 或 `ctrTitle`）的非空文字、首个有文字元素的首行、元素名，最后按页码显示。标题中的换行、软换行和不换行空格规整为空格，页名最多 60 个字符。对照页和 `pptx_render.py` 共用 150 DPI。13⅓ 英寸宽的 16:9 幻灯片约为 2000 × 1125 像素，舞台仍为 1280 × 720，点和区域沿用归一化坐标。内嵌图片会增大 `index.html`。
+`--report 演示.pptx` 按原始顺序、尺寸和方向逐页展示。为限制渲染时的内存占用，幻灯片宽高均不得超过 56 英寸。旧版二进制 `.ppt`、`.pptm`、`.potx`、`.ppsx` 请先用 PowerPoint 或 WPS 另存为 `.pptx`。页名依次取标题占位符（`title` 或 `ctrTitle`）的非空文字、首个有文字元素的首行、元素名，最后按页码显示。标题中的换行、软换行和不换行空格规整为空格，页名最多 60 个字符。对照页和 `pptx_render.py` 共用 150 DPI。13⅓ 英寸宽的 16:9 幻灯片约为 2000 × 1125 像素，舞台仍为 1280 × 720，点和区域沿用归一化坐标。内嵌图片会增大 `index.html`。
 
 - **默认画面**由 LibreOffice（`soffice`）转换，Poppler（`pdftoppm`）出图。横幅提醒折行和字距可能与 PowerPoint 不同。macOS 可安装 LibreOffice.app，Linux 可安装 `libreoffice` 和 `poppler-utils`，Windows 探测 `PATH`、`Program Files` 和 `LocalAppData\Programs` 等常见安装位置。缺工具、转换失败或输出为空会报错，不影响 HTML 和 DOCX 审阅。
-- **外部画面**用 `--pptx-pdf 画面.pdf` 指定，只需 Poppler。请从 PowerPoint 或 WPS 按原顺序逐页导出。AE 不操作这些应用。构建检查 PDF 可读性、总页数和每页渲染后的宽高比（允许 0.2% 的取整误差）。任一检查失败即停止，保留原对照页，不切回 LibreOffice。画面顺序、内容和导出来源仍需人工确认。
+- **外部画面**用 `--pptx-pdf 画面.pdf` 指定，只需 Poppler。请从 PowerPoint 或 WPS 按原顺序逐页导出。AE 不操作这些应用。构建检查 PDF 可读性、总页数和每页渲染后的宽高比（短边允许 0.2% 或 1 像素的取整误差，取较大值）。任一检查失败即停止，保留原对照页，不切回 LibreOffice。画面顺序、内容和导出来源仍需人工确认。
 - **清单与重建**沿用 PPTX 格式 v1。`review.json` 中 `pptx.renderer.source` 为 `libreoffice`（旧清单缺省）或 `external-pdf`。外部模式用 `sources.pptxPdf` 和 `sourcesAbs.pptxPdf` 记录相对与绝对路径，`renderer.pdfFingerprint` 记录 PDF 内容的 SHA-256，`pairedPptxFingerprint` 保存这份 PDF 首次配对时的 PPTX 指纹。重建优先使用相对路径。PDF 内容相同而 PPTX 指纹不同，`stale` 为真，命令行和横幅持续提示「画面可能过期」。更新 PDF 后重建即可解除。隐私审阅使用卷内材料副本和卷内临时区。PDF 不进入批注快照或回写目标。
 - **字体与视觉核验**先运行 `python3 $S/check_pptx_fonts.py 演示.pptx`，再加 `--pdf 画面.pdf` 检查导出字体。两种来源均保留 `pptx.unverified` 中的 `visual`。字体和页数相符也不能证明 PDF 来自这份 PPTX，交付前逐页核对换行、字距与遮挡。
 

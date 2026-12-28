@@ -346,13 +346,17 @@ def _stage_pdf(source: Path, pdf: Path) -> str:
     return digest.hexdigest()
 
 
-def _check_page_ratios(images: list[bytes], canvas: dict) -> None:
+def _check_page_ratios(images: list[bytes], canvas: dict, long_edge: int) -> None:
     """用 Poppler 实际显示的方向和尺寸检查每一页，容许导出和像素取整造成的微差。"""
+    width, height = canvas["width"], canvas["height"]
+    expected = min(width, height) / max(width, height)
     for n, image in enumerate(images, 1):
         if len(image) < 24 or not image.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"):
             raise PptxReportError("rasterFailed", f"PNG {n}")
         w, h = struct.unpack_from(">II", image, 16)
-        if not w or not h or not math.isclose(w / h, canvas["width"] / canvas["height"], rel_tol=0.002):
+        # -scale-to 固定长边，短边可能向上取整不足 1 px。按 PPTX 方向比较，避免放过旋转的页面。
+        short, long = (h, w) if width >= height else (w, h)
+        if not w or not h or not math.isclose(short / long, expected, rel_tol=0.002, abs_tol=1 / long_edge):
             raise PptxReportError("pdfRatio", f"#{n}, PDF {w}×{h}, PPTX {canvas['width']}×{canvas['height']} EMU")
 
 
@@ -383,7 +387,7 @@ def parts(report: Path, pptx_pdf: Path | None = None) -> dict:
         if len(images) != len(slides):
             raise PptxReportError("pageCount", f"rendered={len(images)} slides={len(slides)}")
         if pptx_pdf is not None:
-            _check_page_ratios(images, canvas)
+            _check_page_ratios(images, canvas, long_edge)
         # 渲染 PDF 留在受控临时目录里供字体证据读取；目录随即清理，产物不落盘到审阅目录
         fonts = font_evidence(report, pdf)
     width, height = _px(canvas["width"]), _px(canvas["height"])

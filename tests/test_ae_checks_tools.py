@@ -119,6 +119,7 @@ class ToolCheckTests(unittest.TestCase):
         self.assertEqual(lo_warn.level, WARN)
         self.assertEqual(lo_warn.code, "libreoffice")
         self.assertIn("HTML", lo_warn.message)
+        self.assertIn("--pptx-pdf", lo_warn.message)
         self.assertEqual(ppm_warn.level, WARN)
         self.assertEqual(ppm_warn.code, "pdftoppm")
         self.assertIn("poppler", ppm_warn.fix_command.lower())

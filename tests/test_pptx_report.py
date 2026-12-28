@@ -238,6 +238,45 @@ class BuildIntegrationTests(ControlledRenderMixin, unittest.TestCase):
         self.assertIn("合成备注😀", page)
         self.assertNotIn(pdf.name, page)
 
+    def test_font_diagnostic_paths_stay_in_the_manifest(self):
+        report = mp.build_sample(self.root / "deck.pptx")
+        pdf = self.external_pdf()
+        out = self.root / "rv"
+        error = f"pdffonts timed out: {self.root / 'private' / '.tmp' / 'source.pdf'}"
+        flags = {"installed": "ok", "review": True, "warning": True}
+        self.controlled(fonts={**flags, "pdf": {"error": error}})
+        code, _, stderr = self.build(report, out, "--pptx-pdf", str(pdf))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(ledger.read_manifest(out)["pptx"]["fonts"]["pdf"]["error"], error)
+        page = (out / "index.html").read_text(encoding="utf-8")
+        summary = json.JSONDecoder().raw_decode(page.split("const PPTX=", 1)[1])[0]
+        self.assertEqual(summary["fonts"], flags)
+        self.assertFalse("source.pdf" in page)
+
+    def test_external_pdf_allows_short_edge_pixel_rounding_in_both_orientations(self):
+        for portrait in (False, True):
+            with self.subTest(portrait=portrait):
+                parts = mp.sample_parts(portrait=portrait)
+                parts["ppt/presentation.xml"] = (
+                    parts["ppt/presentation.xml"].replace("12192000", "2743200").replace("6858000", "1543050")
+                )
+                report = mp.write_package(self.root / "small.pptx", parts)
+                # 3 × 1.6875 英寸，Poppler 将 253.125 px 向上取整到 254。
+                pdf = self.external_pdf([(254, 450) if portrait else (450, 254)] * 2)
+                pdf.write_bytes(blank_pdf([(121.5, 216) if portrait else (216, 121.5)] * 2))
+                code, _, stderr = self.build(report, self.root / "rv", "--pptx-pdf", str(pdf))
+                self.assertEqual(code, 0, stderr)
+
+    def test_oversized_slide_fails_before_external_rasterization(self):
+        parts = mp.sample_parts()
+        parts["ppt/presentation.xml"] = parts["ppt/presentation.xml"].replace("12192000", "51206401")
+        report = mp.write_package(self.root / "oversized.pptx", parts)
+        pdf = self.external_pdf()
+        code, _, stderr = self.build(report, self.root / "rv", "--pptx-pdf", str(pdf))
+        self.assertNotEqual(code, 0)
+        self.assertIn("sldSz", stderr)
+        self.assertIn("尺寸上限", stderr)
+
     def test_bad_external_pdf_never_replaces_a_working_review(self):
         report = mp.build_sample(self.root / "deck.pptx")
         out = self.root / "rv"
@@ -294,6 +333,7 @@ class BuildIntegrationTests(ControlledRenderMixin, unittest.TestCase):
         self.assertNotIn("画面可能过期", stderr)
         self.assertFalse(ledger.read_manifest(out)["pptx"]["renderer"]["stale"])
 
+    @unittest.skipUnless(os.name == "posix", "fake 保险箱测试需要 POSIX")
     def test_private_review_keeps_pdf_and_raster_staging_in_vault(self):
         report = mp.build_sample(self.root / "deck.pptx")
         pdf = self.external_pdf()
@@ -396,7 +436,20 @@ class BuildIntegrationTests(ControlledRenderMixin, unittest.TestCase):
             code, _o, stderr = self.build(mp.build_sample(self.root / "deck.pptx"), self.root / "rv")
         self.assertNotEqual(code, 0)
         self.assertIn("LibreOffice", stderr, "工具缺失给出安装指引")
+        self.assertIn("--pptx-pdf", stderr)
         self.assertNotIn("Traceback", stderr)
+
+    def test_external_pdf_timeout_points_to_poppler_without_office(self):
+        report = mp.build_sample(self.root / "deck.pptx")
+        pdf = self.external_pdf()
+        write_python_tool(self.bin, "pdftoppm", "import time\ntime.sleep(4)")
+        with mock.patch.object(pp, "RASTER_TIMEOUT", 0.2):
+            for locale in ("zh-CN", "en"):
+                with self.subTest(locale=locale):
+                    code, _, stderr = self.build(report, self.root / "rv", "--pptx-pdf", str(pdf), "--locale", locale)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("pdftoppm", stderr)
+                    self.assertNotIn("LibreOffice", stderr)
 
 
 class CompatibilityTests(ControlledRenderMixin, unittest.TestCase):

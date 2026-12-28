@@ -937,11 +937,14 @@ def pptx_view(meta: dict | None) -> dict | None:
 
     if meta is None:
         return None
+    # 工具报错可包含本机或保险箱暂存路径，完整字体证据只留在清单。
+    fonts = meta.get("fonts") or {}
+    renderer = meta.get("renderer") or {}
     return {
         "v": pptx_report.FORMAT_VERSION,
         "fp": meta.get("fingerprint") or "",
-        "renderer": meta.get("renderer") or {},
-        "fonts": meta.get("fonts") or {},
+        "renderer": {k: renderer[k] for k in ("source", "tool", "pages", "stale") if k in renderer},
+        "fonts": {k: fonts[k] for k in ("installed", "review", "warning") if k in fonts},
         "slides": [
             {
                 "key": s["key"],

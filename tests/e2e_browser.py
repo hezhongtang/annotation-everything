@@ -7318,8 +7318,10 @@ def pptx_review_checks(browser, tmp: Path):
     # 受控渲染工具：合成 PDF 与 16:9 PNG 由场景现场生成，工具脚本按参数约定产出
     tools = tmp / "pptx_tools"
     tools.mkdir()
+    page_count = 30
     pdf = tmp / "synthetic.pptx-render.pdf"
-    pdf.write_bytes(blank_pdf())
+    pdf_bytes = blank_pdf([(960, 540)] * page_count)
+    pdf.write_bytes(pdf_bytes)
     png = tmp / "synthetic.png"
     png.write_bytes(solid_png(2000, 1125))
     soffice_body = """\
@@ -7334,7 +7336,7 @@ import os, sys
 from pathlib import Path
 prefix = Path(sys.argv[-1])
 image = Path(os.environ["AE_FAKE_PNG"]).read_bytes()
-for n in (1, 2):
+for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
     Path(f"{prefix}-{n}.png").write_bytes(image)
 """
     if os.name == "nt":
@@ -7351,10 +7353,11 @@ for n in (1, 2):
         raster.write_text("#!%s\n" % sys.executable + raster_body, encoding="utf-8")
         raster.chmod(0o755)
     env = {**os.environ, "PATH": str(tools) + os.pathsep + os.defpath, "AE_FAKE_PDF": str(pdf), "AE_FAKE_PNG": str(png)}
+    env["AE_FAKE_PAGES"] = str(page_count)
 
     def pptx_build(out: Path, name: str, *args):
         out.mkdir(parents=True, exist_ok=True)
-        parts = mp.sample_parts()
+        parts = mp.sample_parts(extra_slides=page_count - 2)
         parts["ppt/slides/slide10.xml"] = (
             parts["ppt/slides/slide10.xml"]
             .replace("合成标题", "Title 1")
@@ -7372,12 +7375,26 @@ for n in (1, 2):
         ]
         subprocess.run(cmd, check=True, capture_output=True, env=env)
 
+    def check_last_slide(page, mode):
+        ok(page.locator("#jump option").count() == page_count, f"{mode}列出 {page_count} 页")
+        go_page(page, page_count)
+        image = page.locator("#host .pptx-render")
+        size = image.evaluate("async img => {await img.decode();return [img.naturalWidth,img.naturalHeight]}")
+        ok(
+            size == [2000, 1125] and image.get_attribute("alt") == f"合成第 {page_count} 页",
+            f"{mode}能跳到末页并解码高清图片",
+        )
+        go_page(page, 1)
+
     d = tmp / "pptx_review"
     pptx_build(d, "deck.pptx")
     meta = json.loads((d / "review.json").read_text(encoding="utf-8"))
     ok(meta["format"] == {"report": "pptx", "version": 1}, "review.json 标记 PPTX 格式版本 1")
-    ok([p["key"] for p in meta["pages"]] == ["s260", "s257"], "页面键按持久幻灯片标识登记，页序正确")
-    ok(meta["pptx"]["renderer"]["status"] == "ok" and meta["pptx"]["renderer"]["pages"] == 2, "渲染器信息进入审阅清单")
+    ok([p["key"] for p in meta["pages"][:2]] == ["s260", "s257"], "页面键按持久幻灯片标识登记，页序正确")
+    ok(
+        meta["pptx"]["renderer"]["status"] == "ok" and meta["pptx"]["renderer"]["pages"] == page_count,
+        "渲染器信息进入审阅清单",
+    )
     ok("visual" in meta["pptx"]["unverified"], "未核验项保留逐页视觉核验")
 
     ctx = browser.new_context(
@@ -7394,7 +7411,7 @@ for n in (1, 2):
         and page.locator("#host .pptx-render").get_attribute("alt") == title,
         "侧栏、页面标题和图片替代文字显示完整的幻灯片标题",
     )
-    ok(page.locator("#jump option").count() == 2, "页码选择器列出 2 页")
+    check_last_slide(page, "本地文件模式")
     first = page.locator("#host section.page").first.bounding_box()
     ok(
         first and first["width"] > first["height"] and abs(first["width"] / first["height"] - 16 / 9) < 0.05,
@@ -7734,6 +7751,7 @@ for n in (1, 2):
             "外部画面仍需逐页核验",
         )
         ok("pptx" in spage.request.get(base + "api/notes").json()["features"], "服务声明 pptx 特性")
+        check_last_slide(spage, "服务模式")
         add_note(spage, "PPT 服务模式批注", pin=(0.4, 0.2))
         ok(
             wait_until(
@@ -7843,7 +7861,7 @@ for n in (1, 2):
         )
         sd_cli("pptx_edit.py", "ops", str(sd), "--ops", str(ops_path))
         rebuilt = sd_cli("build_viewer.py", "--rebuild", str(sd))
-        ok("画面可能过期" in rebuilt.stderr and pdf.read_bytes() == blank_pdf(), "只回写 PPTX，重建提醒 PDF 可能过期")
+        ok("画面可能过期" in rebuilt.stderr and pdf.read_bytes() == pdf_bytes, "只回写 PPTX，重建提醒 PDF 可能过期")
         after = json.loads((sd / "review.json").read_text(encoding="utf-8"))
         ok(
             after["pptx"]["fingerprint"] != sd_meta["pptx"]["fingerprint"],
