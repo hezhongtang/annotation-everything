@@ -172,6 +172,38 @@ class ConfigTrialTests(unittest.TestCase):
         self.assertEqual({r for r, _ in self.scan()}, {"actions.expression", "actions.reference", "actions.shellcheck"})
         self.assertFalse(marker.exists())
 
+    def test_workflow_accepts_go_actionlint_tag_but_blocks_version_drift(self):
+        self.require_parser("yaml", "6.0.3")
+        self.require_parser("actionlint", "1.7.12")
+        self.require_parser("shellcheck", "0.11.0")
+        self.put(
+            ".github/workflows/demo.yml",
+            "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )
+        run = subprocess.run
+
+        def probe(args, **kwargs):
+            if args[1:] == ["--version"] and Path(args[0]).stem == tool:
+                return subprocess.CompletedProcess(args, 0, version + "\n", "")
+            return run(args, **kwargs)
+
+        with patch("subprocess.run", side_effect=probe):
+            for tool, version, allowed in (
+                ("actionlint", "1.7.12", True),
+                ("actionlint", "v1.7.12\nbuilt with go", True),
+                ("actionlint", "v1.7.120", False),
+                ("actionlint", "v1.7.12-dev", False),
+                ("shellcheck", "v0.11.0", False),
+            ):
+                with self.subTest(tool=tool, version=version):
+                    report = verify_text.scan(self.root)
+                    self.assertEqual(report["complete"], allowed, report["issues"])
+                    self.assertEqual([item["rule"] for item in report["issues"]], [] if allowed else ["actions.tool"])
+                    step = next(s for s in report["steps"] if s["tool"] == "actionlint")
+                    self.assertEqual(
+                        (step["status"], step["exit_code"]), ("executed", 0) if allowed else ("blocked", None)
+                    )
+
     def test_shell_dialect_and_hook_are_read_only_with_no_side_effects(self):
         self.require_parser("shellcheck", "0.11.0")
         marker = self.root / "executed"

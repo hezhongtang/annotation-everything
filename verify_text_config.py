@@ -381,9 +381,9 @@ def _lintrun(tool, path, text, steps, dialect=None):
                 if not exe:
                     raise OSError
                 probe = run([exe, "--version"])
-                if probe.returncode or not re.search(
-                    r"(?m)^(?:version: )?" + re.escape(PINNED[name]) + r"$", probe.stdout
-                ):
+                # go install 构建的 actionlint 输出模块标签 v1.7.12，Homebrew 输出 1.7.12。
+                prefix = r"(?:version: |v)?" if name == "actionlint" else r"(?:version: )?"
+                if probe.returncode or not re.search(r"(?m)^" + prefix + re.escape(PINNED[name]) + r"$", probe.stdout):
                     raise ValueError
                 return exe
 

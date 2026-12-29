@@ -1587,8 +1587,7 @@ class SkillTests(unittest.TestCase):
 
     def test_large_catalog_is_served_and_survives_always_update(self):
         out = tmpdir() / "rv"
-        out.mkdir()
-        (out / "index.html").write_text("x", encoding="utf-8")
+        build_viewer.build(FIXTURE / "report.html", None, out, no_scan_skills=True)
         names = [f"skill-{n:03d}=合成说明" for n in range(205)]
         with redirect_stdout(io.StringIO()):
             self.assertEqual(notes_cli.main(["skills", str(out), "--set", *names]), 0)

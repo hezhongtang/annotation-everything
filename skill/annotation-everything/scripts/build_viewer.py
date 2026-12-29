@@ -1484,6 +1484,17 @@ def _build(
         )
     except i18n.LocaleError as exc:
         raise SystemExit(f"错误：{exc}") from exc
+    if report.is_dir():
+        if root is not None or vault.contains_path(report):
+            raise vault.VaultError("private-engine")
+        # 先报出工程文件冲突，再按普通审阅目录规则检查其他输出。
+        project_root, destination = report.resolve(), out.resolve()
+        if destination == project_root or (
+            project_root in destination.parents
+            and not preview.get("video")
+            and any((destination / name).exists() for name in ("index.html", "review.json"))
+        ):
+            raise BuildError(diag(locale_choice, "build.video.projectOutput", path=out))
     check_output(out, preview, (report, script, pptx_pdf), locale_choice)
     # 命令行预读语言时卷可能尚未挂载。进入审阅操作锁后再继承清单中的范围和检查条件。
     stored_build = preview.get("build") or {}
@@ -1505,11 +1516,8 @@ def _build(
         raise vault.VaultError("unsafe-path")
     has_engine_opts = video_composition is not None or reuse_movie is not None or no_reuse or render_timeout is not None
     if root is not None:
-        if report.is_dir() or has_engine_opts:
+        if has_engine_opts:
             raise vault.VaultError("private-engine")
-    elif report.is_dir() and vault.contains_path(report):
-        raise vault.VaultError("private-engine")
-    if root is not None:
         is_html = is_html_report(report)
         outside_assets = asset_root is not None and not vault.contains_path(asset_root)
         scanner = None
@@ -1560,13 +1568,6 @@ def _build(
         # 从 Remotion / HyperFrames 源工程直接开始：引擎解析起始成片（复用或渲染）
         import video_engines
 
-        project_root, destination = report.resolve(), out.resolve()
-        if destination == project_root or (
-            project_root in destination.parents
-            and not preview.get("video")
-            and any((destination / name).exists() for name in ("index.html", "review.json"))
-        ):
-            raise BuildError(diag(locale_choice, "build.video.projectOutput", path=out))
         try:
             resolved = video_engines.resolve_source(
                 report,
