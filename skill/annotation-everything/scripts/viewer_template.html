@@ -3173,7 +3173,10 @@ function armDelete(on){delArmed=on;const b=$("selbar").querySelector('[data-sel=
   b.style.background=on?"var(--ae-danger-bg)":""}
 function clearSelection(){try{getSelection().removeAllRanges();if(sr.getSelection)sr.getSelection().removeAllRanges()}catch(e){}}
 // 演示层会阻止兼容的 mousedown，外点关闭需要直接监听 pointerdown。
-document.addEventListener("pointerdown",e=>{if(!$("selbar").contains(e.target)&&!$("repbox").contains(e.target))hideSelbar();
+document.addEventListener("pointerdown",e=>{
+  // 切换元素文本时保留正在改写的文字和定位，仍可在改写框里确认或取消。
+  const keepRewrite=PPTX&&$("pptxTextToggle").contains(e.target)&&$("repbox").classList.contains("on");
+  if(!keepRewrite&&!$("selbar").contains(e.target)&&!$("repbox").contains(e.target))hideSelbar();
   if(!$("pinpop").contains(e.target))closePinPop();
   if(!$("stylemenu").contains(e.target)&&e.target.id!=="styleBtn"&&!e.target.closest("#styleBtn"))closeStyleMenu()});
 let presenterPressOnBar=false;

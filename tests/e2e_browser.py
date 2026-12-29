@@ -7311,6 +7311,8 @@ def pptx_review_checks(browser, tmp: Path):
     受控合成 PDF/PNG——真实 LibreOffice/Poppler 的集成验证按父规格 Testing Decision 6
     留待 PR review 与 #153。
     """
+    import xml.etree.ElementTree as ET
+
     sys.path.insert(0, str(ROOT / "fixtures" / "pptx"))
     import make_pptx as mp
     from fake_tools import blank_pdf, solid_png
@@ -7358,10 +7360,14 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
     def pptx_build(out: Path, name: str, *args):
         out.mkdir(parents=True, exist_ok=True)
         parts = mp.sample_parts(extra_slides=page_count - 2)
-        long_slide = mp.slide_xml(paragraphs="<a:p><a:r><a:t>合成正文</a:t></a:r></a:p>" * 32)
-        target = mp.slide_xml("末尾文字").split("<p:sp>")[1].split("</p:sp>")[0]
-        target = target.replace('id="2"', 'id="3"').replace('y="914400"', 'y="4000000"')
-        parts["ppt/slides/slide13.xml"] = long_slide.replace("</p:spTree>", f"<p:sp>{target}</p:sp></p:spTree>")
+        # 第三页让第二个文本框落在滚动区下方，第四页没有可选文字。
+        long_slide = ET.fromstring(mp.slide_xml(paragraphs=f"<a:p>{mp.text_run('合成正文')}</a:p>" * 32))
+        ns = {"p": mp.P, "a": mp.A}
+        target = ET.fromstring(mp.slide_xml("末尾文字")).find(".//p:sp", ns)
+        target.find(".//p:cNvPr", ns).set("id", "3")
+        target.find(".//a:off", ns).set("y", "4000000")
+        long_slide.find(".//p:spTree", ns).append(target)
+        parts["ppt/slides/slide13.xml"] = ET.tostring(long_slide, encoding="unicode")
         parts["ppt/slides/slide14.xml"] = mp.slide_xml()
         parts["ppt/slides/slide10.xml"] = (
             parts["ppt/slides/slide10.xml"]
@@ -7663,18 +7669,30 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
     )
     ok("幻灯片定位" in page.inner_text("#nlist"), "批注卡片显示幻灯片定位行")
     saved_notes = local_notes(page)
-    toggle.click()
-    toggle.click()
-    ok(
-        local_notes(page) == saved_notes and page.is_visible("#host .ae-pin") and page.is_visible("#host .ae-region"),
-        "折叠再展开保持点、区域、元素和文字批注",
-    )
+    for state in ("折叠", "展开"):
+        toggle.click()
+        slide = canvas_box(page)
+        pin = page.locator("#host .ae-pin").bounding_box()
+        region = page.locator("#host .ae-region").bounding_box()
+        ok(
+            local_notes(page) == saved_notes
+            and abs((pin["x"] + pin["width"] / 2 - slide["x"]) / slide["width"] - 0.5) < 0.01
+            and abs((pin["y"] + pin["height"] / 2 - slide["y"]) / slide["height"] - 0.1) < 0.01
+            and abs((region["x"] - slide["x"]) / slide["width"] - 0.25) < 0.01
+            and abs((region["y"] - slide["y"]) / slide["height"] - 0.18) < 0.01
+            and abs(region["width"] / slide["width"] - 0.3) < 0.01
+            and abs(region["height"] / slide["height"] - 0.1) < 0.01,
+            f"{state}时点、框位置不变，元素与文字定位不变",
+        )
     for op in ("delete", "replace"):
         select_pptx_text(page)
         page.click(f"#selbar [data-sel='{op}']")
         if op == "replace":
             page.fill("#repText", "修改后的标题")
-            page.click("#repOk")
+            toggle.click()
+            toggle.click()
+            ok(page.is_visible("#repbox") and page.input_value("#repText") == "修改后的标题", "折叠再展开保留改写草稿")
+            page.click("#repOk", timeout=3000)
         ok(
             any(n.get("edit", {}).get("op") == op and n.get("pptx") == a for n in local_notes(page)),
             f"展开后 {op} 保留同一文字定位",
