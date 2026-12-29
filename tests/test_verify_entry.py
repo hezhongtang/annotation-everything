@@ -872,7 +872,7 @@ if {ready!r} is not None:
     while not Path({ready!r}).exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     if not Path({ready!r}).exists():
-        raise RuntimeError("verification entry did not finish planning")
+        raise RuntimeError("verification synchronization signal missing")
 deadline = time.monotonic() + float({hold!r})
 while time.monotonic() < deadline:
     time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
@@ -980,7 +980,9 @@ class IsolationLockTests(VerifyEntryTestCase):
         self.assertEqual(holder.wait(timeout=15), 0)
 
     def test_lock_wait_timeout_is_failure_and_external_holder_survives(self):
-        holder = self.start_holder(hold=2.0)
+        # 让合成占用者等到超时和存活断言都结束，避免子进程启动时间吃掉固定持锁窗口。
+        release = Path(self.temp.name) / "timeout-observed"
+        holder = self.start_holder(hold=0, ready=release)
         p = self.repo.run_verify("run", "--group", "browser", extra_env=self.lock_env(AE_LOCK_WAIT_SECONDS="0.3"))
         self.assertEqual(p.returncode, 124, p.stdout + p.stderr)
         record = read_record(self.repo.artifact_dir, self.repo.latest_run_id())
@@ -996,6 +998,7 @@ class IsolationLockTests(VerifyEntryTestCase):
         self.assertEqual(record["shadow"]["executed_groups"], [])
         self.assertFalse(record["shadow"]["coverage"]["browser"])
         self.assertIsNone(holder.poll(), "等待超时绝不停止外部占用者")
+        release.touch()
         self.assertEqual(holder.wait(timeout=15), 0, "占用者按自己的节奏退出")
 
     def test_timeout_message_uses_limit_while_record_keeps_actual_wait(self):

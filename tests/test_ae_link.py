@@ -93,7 +93,12 @@ class AeLinkCliTests(unittest.TestCase):
 
     def run_ae(self, *args, cwd=None):
         return subprocess.run(
-            [sys.executable, str(AE), *args], cwd=cwd, env=self.env, capture_output=True, text=True, timeout=60
+            [sys.executable, str(AE), *args],
+            cwd=cwd or self.home,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
 
     @property
@@ -334,6 +339,7 @@ class AeLinkCliTests(unittest.TestCase):
         self.assertEqual(self.run_ae("install", "--link", f"cursor={custom}").returncode, 0)
         os.unlink(self.custom_link())  # 链接被删：doctor 应报失败，repair 应按记录重建
         p = self.run_ae("doctor", "--json")
+        self.assertNotIn("git-hooks", {r["code"] for r in json.loads(p.stdout)["results"]})
         result = self.doctor_result("skill-links")
         self.assertEqual(result["level"], "失败")
         self.assertIn("cursor=", result["fix_command"], "修复命令应能复现自定义链接")
