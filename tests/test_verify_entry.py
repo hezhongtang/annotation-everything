@@ -371,7 +371,7 @@ class TextTrialEntryTests(VerifyEntryTestCase):
         self.assertTrue(json.loads(plan.stdout)["no_reuse"])
 
     def prepare_trial(self):
-        for rel in ("verify_text.py", "fixtures/verify-text-bytes.json"):
+        for rel in ("verify_text.py", "verify_text_policy.py", "fixtures/verify-text-bytes.json"):
             self.repo.write(rel, (ROOT / rel).read_text(encoding="utf-8"))
         self.repo.write("bin/.gitignore", "*\n")  # 合成工具不属于待检源码
         self.repo.write(

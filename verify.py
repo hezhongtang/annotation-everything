@@ -3953,7 +3953,36 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--events", default=None, metavar="FILE", help="合并 PR 事件与远端数据缺口清单")
     report.add_argument("--now", default=None, metavar="ISO", help="报告参考时间（带时区；支持重放合成历史）")
     report.set_defaults(handler=cmd_report)
+    fix = sub.add_parser("fix", add_help=False, help="只读列出本次修复范围，显式授权后修复独占 Python 文件")
+    _add_help(fix)
+    fix.add_argument("--baseline", required=True, metavar="COMMIT", help="本次改动的 Git 基线")
+    fix.add_argument(
+        "--owned",
+        action="append",
+        default=[],
+        metavar="PATH=START:END",
+        help="声明独占文件的起止 SHA256，新建用 new 作为起点，可重复",
+    )
+    fix.add_argument("--apply", action="store_true", help="仅在本地写入已复核等价且二次格式化不变的内容")
+    fix.set_defaults(handler=cmd_fix)
+    gate = sub.add_parser("text-gate", add_help=False, help="只读复查完整单元中的已晋级文本规则")
+    _add_help(gate)
+    gate.set_defaults(handler=cmd_text_gate)
     return parser
+
+
+def cmd_fix(args):
+    from verify_fix import run
+
+    return run(Path.cwd(), args)
+
+
+def cmd_text_gate(args):
+    from verify_text_policy import enforce
+
+    result = enforce(REPO)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return result["exit_code"]
 
 
 def main(argv=None) -> int:

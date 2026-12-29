@@ -158,12 +158,13 @@ def _fragments(kind, text):
             yield {"kind": KINDS.get(m[1], m[1]), "line": text.count("\n", 0, m.start()) + 1}
 
 
-def scan(root: Path, *, specialists=True) -> dict:
+def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
     """同一轮中每个主文件仅计一次。所有规则共用同一份只读输入。"""
 
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE).decode("utf-8")
 
+    started_scan = time.perf_counter()
     root = root.resolve()
     kinds = sorted(set(KINDS.values()) | {"golden", "git", "license", *NON_TEXT})
     coverage = {k: {"total": 0, "executed": 0, "seconds": 0.0} for k in kinds}
@@ -206,6 +207,8 @@ def scan(root: Path, *, specialists=True) -> dict:
     ]
     tools = {"python": platform.python_version(), "text": VERSION}
 
+    tool = "text"
+
     def report(path, rule, message, line=1, severity="error", version=VERSION, fragment=""):
         row = by_path[path]
         lines = files[path].split("\n")
@@ -217,6 +220,7 @@ def scan(root: Path, *, specialists=True) -> dict:
                 "kind": row["kind"],
                 "purpose": row["purpose"],
                 "rule": rule,
+                "tool": tool,
                 "message": message,
                 "line": line,
                 "severity": severity,
@@ -224,6 +228,7 @@ def scan(root: Path, *, specialists=True) -> dict:
                 "context": context,
                 "fragment": fragment,
                 "fingerprint": _hash(json.dumps(identity).encode()),
+                "elapsed_seconds": round(time.perf_counter() - started_scan, 6),
             }
         )
 
@@ -259,19 +264,23 @@ def scan(root: Path, *, specialists=True) -> dict:
             report(path, **issue)
         coverage[kind]["seconds"] += time.perf_counter() - start
 
+    steps = []
     if python:
-        from verify import RUFF_VERSION
-
-        tools["ruff"] = RUFF_VERSION
         start = time.perf_counter()
         for path, issue in runtime_issues(files):
             report(path, **issue)
-        steps = _ruff(root, python, report, RUFF_VERSION)
+        if only_tools is None or "ruff" in only_tools:
+            from verify import RUFF_VERSION
+
+            tool = "ruff"
+            tools[tool] = RUFF_VERSION
+            steps = _ruff(root, python, report, RUFF_VERSION)
         coverage["python"]["seconds"] += time.perf_counter() - start
-    else:
-        steps = []
     for name in ("verify_text_web", "verify_text_config") if specialists else ():
+        if only_tools is not None and name not in only_tools:
+            continue
         # 只接入开发工具自己的显式注册模块，绝不在待检目录中发现或执行插件。
+        tool = name
         source = Path(__file__).resolve().parent / (name + ".py")
         if source.parent == root and source.name not in files:
             continue
@@ -282,6 +291,7 @@ def scan(root: Path, *, specialists=True) -> dict:
             applicable = set(module.KINDS)
             tools[name] = module.VERSION
         except Exception:
+            steps.append({"tool": name, "files": 0, "blocked": len(files)})
             for path in files:
                 report(path, name, "专项模块加载失败，核对开发工具版本后重跑", severity="blocked")
             continue
@@ -330,6 +340,7 @@ def scan(root: Path, *, specialists=True) -> dict:
         counts["seconds"] = round(counts["seconds"], 6)
     return {
         "schema": SCHEMA,
+        "elapsed_seconds": round(time.perf_counter() - started_scan, 6),
         "commit": commit,
         "files": rows,
         "coverage": coverage,
@@ -476,7 +487,15 @@ def runtime_issues(files):
 
 def main():
     try:
-        result = scan(Path(__file__).resolve().parent)
+        from verify_text_policy import gate
+
+        root = Path(__file__).resolve().parent
+        result = scan(root)
+        result["policy"] = gate(result, root / "docs/verify/text-baseline.json")
+        for decision in result["policy"]["decisions"]:
+            print(
+                f"规则 {decision['rule']} · {decision['stage']} · {decision['status']} {decision.get('recovery', '')}"
+            )
         if len(sys.argv) == 2:
             with (Path(sys.argv[1]) / "text-trial.json").open("x", encoding="utf-8") as handle:
                 json.dump(result, handle, ensure_ascii=False, indent=2)

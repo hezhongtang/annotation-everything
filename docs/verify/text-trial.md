@@ -28,3 +28,5 @@ python3 verify.py report --run <ID>
 | HTML · `fixture.overflow` | `skill/annotation-everything/evals/verify-structure-and-visual/files/materials/report-draft.html` 第 25 行 | 1 | 有意例外。保留在 1280px 画布上溢出的 1600px 块。修掉会破坏判分用例 |
 
 按 `schema`、`commit`、`input_sha256`、`tools` 先确认可比性。按 `issues[].fingerprint` 逐项保留出现次数，定位依据含相对路径、类别、用途、规则及版本、片段和行内容摘要。行号单独定位，移行仍能识别。工具版本、规则或范围变化要单列复核。缺基线、缺证或不可比时保留待验。不要用本轮清单自动覆盖基线，也不要将新增和消除按总数抵销。
+
+规则比对、清理批次和开发交接见[安全修复与文本规则升级](text-policy.md)。
