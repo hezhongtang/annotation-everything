@@ -229,6 +229,14 @@ JSON 报告在记录副本上追加 `report_validation.problems` 字符串数组
 
 元数据写失败的优先级：子进程的退出码优先。测试已经失败时，记录写不进去不会把退出码改成 0；测试通过但记录写不进去，入口返回 2 并明确报告。
 
+## 当前提交与历史记录
+
+`plan --json` 保留展开后的 `selected`，另列适用的 `applicable`、本次排除的 `not_applicable`、`no_reuse` 和显式选择器附带契约后的 `selectors_effective`。用 `input.head`、`input.fingerprint` 对照运行的 `commit.head`、`input.fingerprint`。用 `selection` 对照运行和报告里的 `context.selection`，其中 `suggested` 保留策略原建议。实际启动的组看 `shadow.executed_groups`，实际用例和场景看 `groups[].cases`、`groups[].scenarios`。
+
+入口 v3 的通过证据回读时核对起止快照、指纹和提交。实际通过的单元组还须具有匹配的 `.cases.json`，校验运行编号、发现模式、选择器、逐用例记录与计数，空集合或全跳过无效。复用策略 v4 拒绝基线缺失或无法排除宿主资源依赖的来源，继续按相同版本核对来源与引用。
+
+只有显式指定 `report --gate pr`、`--gate ci` 或 `--gate ci-lint` 才检查当前提交的门禁资格，具体流程见[接入说明](onboarding.md#如何核对待合并的版本)。`report_validation.gate` 标明所核对的范围，问题保存在 `report_validation.problems`。浏览器全量验收还核对日志中的完整模式、注册顺序、逐场景通过状态及检查总数。旧版整组日志仍能按原语义回看。校验失败只影响本次读取，不修改原记录。
+
 ## 影子对照（F 项）
 
 选测建议在 `run` 开始时计算（与 `input.at_start` 同一快照），写在 `context.selection`，schema 为 `ae-verify-selection/1`；建议不改变实际执行的组。主要字段：

@@ -355,6 +355,15 @@ class ScriptCorrespondenceTests(unittest.TestCase):
         self.assertIn("2", item["detail"])
         self.assertFalse(payload["verdict"]["draftComplete"])
 
+    def test_reordered_pages_and_ambiguous_fields_retain_locations(self):
+        script = "### Page 2|Two\n**Talk**: A\n**Talk**: B\n### Page 1|One\n"
+        paths = write_case(tmpdir(), script=script)
+        code, payload, _, _ = run_check(paths, locale="en", argv_extra=["--json"])
+        self.assertEqual(code, 1)
+        self.assertIn("order", check_by_id(payload, "script.pages")["detail"])
+        self.assertTrue(any("Talk" in line and "2" in line and "3" in line for line in payload["warnings"]))
+        self.assertEqual(paths["script"].read_bytes(), script.encode())
+
     def test_extra_script_page_fails(self):
         d = tmpdir()
         extra = SCRIPT + "\n### 第 3 页｜多出来的页\n**讲法**：\n不该有。\n"
@@ -419,6 +428,24 @@ class ScriptDeclarationConsistencyTests(unittest.TestCase):
         self.assertTrue(
             any("script" in r.lower() for r in payload["verdict"]["reasons"]), payload["verdict"]["reasons"]
         )
+
+    def test_omitted_script_is_still_in_scope_by_path_or_explicit_request(self):
+        for declaration in ("path", "request"):
+            with self.subTest(declaration=declaration):
+                record = self.declared_script_record(with_scoped=False)
+                del record["links"]["sha256"]["script"]
+                if declaration == "path":
+                    record["request"].pop("script")
+                else:
+                    del record["links"]["script"]
+                paths = write_case(tmpdir(), script=None, record=record)
+                code, payload, _, _ = run_check(paths, locale="en", argv_extra=["--json"])
+                self.assertEqual(code, 0)
+                self.assertEqual(check_by_id(payload, "script.pages")["status"], "not_run")
+                self.assertEqual(payload["coverageCounts"]["content"]["total"], len(CONTENT_CHECK_IDS))
+                self.assertFalse(payload["verdict"]["deliverable"])
+                _, _, text, _ = run_check(paths, locale="en")
+                self.assertIn("--script", text)
 
     def test_undeclared_no_script_keeps_applicability_rules(self):
         """真无讲稿（无哈希声明）：适用性规则不变，可交付判定照常成立。"""
@@ -495,6 +522,7 @@ class RecordStructureTests(unittest.TestCase):
         self.assertEqual(item["status"], "fail")
         self.assertEqual(item["code"], "record.page-missing")
         self.assertIn("ghost", item["detail"])
+        self.assertIn("findings[0].pages[0]", item["detail"])
         self.assertFalse(payload["verdict"]["draftComplete"])
 
 

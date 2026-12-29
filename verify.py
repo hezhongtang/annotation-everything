@@ -2074,15 +2074,20 @@ def cmd_plan(args) -> int:
     if phase is not None and phase not in PHASES:
         raise UsageError("未知的开发阶段：%s（可选：%s）" % (phase, "、".join(PHASES)))
     groups = build_groups(args.selectors)
-    selected = expand_groups(args.group or ["unit"], groups)
+    requested = args.group or (["unit-related"] if args.selectors else ["unit"])
+    selected = expand_groups(requested, groups)
     # 选测计划（issue #55）：--json 与 --phase 时计算；解释范围，不启动任何产品测试
     selection = None
+    snapshot = {}
     if args.as_json or phase is not None:
+        snapshot = snapshot_input()
         selection = build_selection_for(
-            phase or DEFAULT_PHASE, resolve_baseline(getattr(args, "baseline", None)), snapshot_input()
+            phase or DEFAULT_PHASE, resolve_baseline(args.baseline), snapshot, artifact_root(args.out_dir)
         )
         if (selection.get("policy_guard") or {}).get("active"):
             selected = expand_guarded_groups(selected, groups)
+    exempt = () if args.no_reuse else doc_pr_exempt_groups(phase, selection)
+    applicable = [name for name in selected if name not in exempt]
     plan_seconds = round(time.monotonic() - started, 6)
     if args.as_json:
         payload = {
@@ -2090,7 +2095,12 @@ def cmd_plan(args) -> int:
             "plan_seconds": plan_seconds,
             "wrapper_version": WRAPPER_VERSION,
             "default_group": "unit",
-            "requested": args.group or ["unit"],
+            "requested": requested,
+            "input": {"head": snapshot.get("head"), "fingerprint": snapshot.get("fingerprint")},
+            "applicable": applicable,
+            "not_applicable": [name for name in selected if name in exempt],
+            "no_reuse": args.no_reuse or bool((selection.get("policy_guard") or {}).get("active")),
+            "selectors_effective": display_argv(expand_related_selectors(args.selectors)[0]) if args.selectors else [],
             "selected": selected,
             "artifact_dir": ARTIFACT_DIRNAME,
             "isolation": {
@@ -2134,8 +2144,10 @@ def cmd_plan(args) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return EXIT_OK
     print("验证入口 verify.py（记录 schema %s，入口版本 %d）" % (SCHEMA, WRAPPER_VERSION))
-    exempt = doc_pr_exempt_groups(phase, selection)
-    applicable = [name for name in selected if name not in exempt]
+    if snapshot:
+        print("输入指纹：%s" % (snapshot.get("fingerprint") or "不可用"))
+    if args.no_reuse:
+        print("--no-reuse 强制实际执行，以下建议只作对照。")
     if len(applicable) < len(selected):
         print(verify_selection.DOC_PR_REASON)
     if applicable:
@@ -2456,7 +2468,8 @@ def render_selection_text(selection: dict) -> str:
         lines.append("  回退完整检查（%s）：%s" % (fallback["kind"], fallback["reason"]))
     suggested = selection.get("suggested") or {}
     for note in suggested.get("notes") or []:
-        lines.append("  - %s" % note)
+        if not fallback or note != "回退完整检查：" + fallback["reason"]:
+            lines.append("  - %s" % note)
     if suggested.get("runs_tests") is False:
         lines.append("  建议范围：本阶段不自动启动测试（不是「不用测」）。")
     else:
@@ -3240,9 +3253,53 @@ def valid_duration(value) -> bool:
         return False
 
 
+def unit_evidence_matches(record: dict, group: dict, run_dir: Path) -> bool:
+    """以子进程给出的实际范围核对通过记录，防止仅凭选择器声明扩大覆盖。"""
+    name = group["name"]
+    filename = name + ".cases.json"
+    try:
+        payload = json.loads((run_dir / filename).read_text(encoding="utf-8"))
+        cases = payload["cases"]
+        entries = record["evidence"]["cases"]
+        expected = [TEST_START_DIR] if name == "unit" else record["context"]["selectors_effective"]
+        return (
+            payload["schema"] == CASES_SCHEMA
+            and payload["run_id"] == record["run_id"]
+            and payload["mode"] == ("discover" if name == "unit" else "names")
+            and payload["targets"] == expected
+            and not (payload.get("load_error") or payload.get("runner_error") or payload.get("interrupted"))
+            and any(
+                item["group"] == name and item["path"] == filename and item["cases"] == len(cases) for item in entries
+            )
+            and payload["counts"] == group["counts"]
+            and group["counts"]["cases"] == len(cases)
+            and trim_cases(cases) == group["cases"]
+            and all(case["status"] in (PASSED, SKIPPED, "expected_failure") for case in cases)
+            and any(case["status"] != SKIPPED for case in cases)
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def validate_local_evidence(record: dict, run_dir: Path) -> list:
     """报告、G 复用与 H 投影共用必要字段、实际组日志和有效时长校验。"""
     problems = []
+    if record.get("wrapper_version") not in (1, 2) and (record.get("result") or {}).get("usable_as_evidence"):
+        info = record.get("input") or {}
+        fingerprint = info.get("fingerprint")
+        if (
+            not fingerprint
+            or info.get("covers_final_input") is not True
+            or info.get("final_fingerprint") != fingerprint
+            or any(
+                not isinstance(info.get(key), dict)
+                or info[key].get("available") is not True
+                or info[key].get("fingerprint") != fingerprint
+                or info[key].get("head") != (record.get("commit") or {}).get("head")
+                for key in ("at_start", "at_end")
+            )
+        ):
+            problems.append("通过记录的起止快照、提交或输入指纹不一致")
     evidence = record.get("evidence")
     if not isinstance(evidence, dict):
         problems.append("缺少 evidence 对象")
@@ -3329,6 +3386,13 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
         if group.get("name") == "text-trial":
             if not group.get("trial_sha256") or digest_file(run_dir / "text-trial.json") != group["trial_sha256"]:
                 problems.append("试行清单 text-trial.json 缺失或摘要不符")
+        if (
+            group.get("name") in ("unit", "unit-related")
+            and group.get("outcome") == PASSED
+            and record.get("wrapper_version") not in (1, 2)
+            and not unit_evidence_matches(record, group, run_dir)
+        ):
+            problems.append("组 %s 单元明细缺失、全跳过或与执行范围不一致" % group["name"])
         if group.get("name") == "lint" and record.get("wrapper_version") not in (1, 2):
             if not lint_log or any(group.get(key) != value for key, value in lint_log.items()):
                 problems.append("AE-LINT-EXEC-01 缺少 Ruff 两步证据或与日志不一致")
@@ -3375,6 +3439,8 @@ def load_record(run_dir: Path, visiting: Optional[set] = None) -> tuple:
     if schema != SCHEMA:
         return None, ["不支持的记录 schema：%r（本入口支持 %s）" % (schema, SCHEMA)]
     problems = []
+    if record.get("run_id") != run_dir.name:
+        problems.append("run ID 与证据目录不一致")
     if record.get("state") != "complete":
         problems.append("记录状态是 %r：本次运行没有正常结束" % record.get("state"))
     problems.extend(validate_local_evidence(record, run_dir))
@@ -3392,10 +3458,73 @@ def report_exit(record: Optional[dict], problems: list) -> int:
     return EXIT_OK if (record.get("result") or {}).get("usable_as_evidence") else EXIT_FAILED
 
 
+def gate_problems(record: dict, gate: str, root: Path) -> list:
+    """只在明确验收当前检出时调用。历史报告与效率统计仍按当时的执行事实读取。"""
+    groups = build_groups()
+    required = {"pr": groups["all"].expands, "ci": ("unit", "serve-check"), "ci-lint": ("lint",)}[gate]
+    phase = "pr" if gate == "pr" else "ci"
+    if record["context"].get("phase") != phase:
+        return ["记录阶段不符，需要 %s 阶段的实际验收" % phase]
+    if verify_evidence is None or verify_selection is None or record.get("wrapper_version") != WRAPPER_VERSION:
+        return ["当前门禁策略或验证入口版本无法核实"]
+    ended = verify_evidence.parse_timestamp(record.get("ended_at"))
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if ended is None or not 0 <= (now - ended).total_seconds() <= verify_evidence.FRESHNESS_HOURS * 3600:
+        return ["门禁证据已过期或结束时间不可信"]
+    snapshot = snapshot_input()
+    info = record["input"]
+    if (
+        not snapshot["available"]
+        or any(snapshot["counts"].values())
+        or record["commit"]["head"] != snapshot["head"]
+        or info.get("fingerprint") != snapshot["fingerprint"]
+        or info.get("final_fingerprint") != snapshot["fingerprint"]
+        or info.get("covers_final_input") is not True
+    ):
+        return ["待验提交、工作树或输入指纹不符，请在目标提交上重新验证"]
+    if record["result"].get("usable_as_evidence") is not True or record["result"].get("outcome") != PASSED:
+        return ["本次记录没有有效通过结论"]
+    actual = {group["name"]: group for group in record["groups"]}
+    if len(actual) != len(record["groups"]) or not set(required).issubset(actual):
+        return ["门禁分组重复或未覆盖 %s" % "、".join(required)]
+    if any(group.get("outcome") == NOT_APPLICABLE for group in actual.values()):
+        # 禁止用过窄的显式基线或守卫生效前的文档记录免除当前门禁。
+        current = build_selection_for(phase, resolve_baseline(None), snapshot, root)
+        if not doc_pr_exempt_groups(phase, current) or info["baseline"]["commit"] != current["baseline"]["commit"]:
+            return ["当前基线、有效差异或效率守卫不允许豁免产品测试"]
+    for name in required:
+        group = actual[name]
+        if group["outcome"] == NOT_APPLICABLE:
+            continue  # load_record 已检查文档豁免的阶段、组名和原判定。
+        if group["outcome"] != PASSED or group.get("exit_status") != 0 or not group.get("started_at"):
+            return ["组 %s 没有实际通过" % name]
+        if name in ("browser", "serve-check"):
+            text = (root / "runs" / record["run_id"] / (name + ".log")).read_text(encoding="utf-8", errors="replace")
+            counts = parse_log_counts(text)
+            if not counts or counts != group["counts"] or not counts["total"] or counts["passed"] != counts["total"]:
+                return ["组 %s 的实际检查数缺失或与日志不符" % name]
+            if name == "browser":
+                summary = parse_scenario_summary(text)
+                ids, error = verify_selection.load_scenario_ids(REPO)
+                scenarios = group["scenarios"]
+                if (
+                    error
+                    or not summary
+                    or summary.get("mode") != "full"
+                    or summary.get("plan") != list(ids)
+                    or summary["scenarios"] != scenarios
+                    or [item["id"] for item in scenarios] != list(ids)
+                    or any(item["status"] != PASSED or not item["checks"]["total"] for item in scenarios)
+                    or sum(item["checks"]["total"] for item in scenarios) != counts["total"]
+                ):
+                    return ["浏览器缺少全部注册场景的实际通过证据"]
+    return []
+
+
 def cmd_report(args) -> int:
     if args.efficiency:
-        if args.run or args.latest:
-            raise UsageError("--efficiency 不与 --run / --latest 混用")
+        if args.run or args.latest or args.gate:
+            raise UsageError("--efficiency 不与 --run / --latest / --gate 混用")
         import verify_report
 
         now = verify_report.instant(args.now) if args.now else None
@@ -3432,6 +3561,15 @@ def cmd_report(args) -> int:
         print("latest.json 里没有 run_id：证据不可用", file=sys.stderr)
         return EXIT_FAILED
     record, problems = load_record(root / "runs" / run_id)
+    if args.gate and record is not None:
+        record["report_validation"]["gate"] = args.gate
+        if not problems:
+            try:
+                problems.extend(gate_problems(record, args.gate, root))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                problems.append("门禁记录缺少可核实的执行范围")
+        if problems:
+            degrade_evidence(record, problems)
     if args.as_json:
         print(
             json.dumps(
@@ -3481,6 +3619,9 @@ def render_report(record: dict, problems: Optional[list] = None, root: Optional[
             "；可作为通过证据" if result.get("usable_as_evidence") else "；不能作为通过证据",
         ),
     ]
+    gate = (record.get("report_validation") or {}).get("gate")
+    if gate:
+        lines.append("当前提交的 %s 门禁记录：%s" % (gate, "待补验" if problems else "符合要求"))
     if record.get("state") != "complete":
         lines.append("状态：%s（没有正常结束）" % record.get("state"))
     context = record.get("context") or {}
@@ -3641,6 +3782,12 @@ def render_report(record: dict, problems: Optional[list] = None, root: Optional[
         reverse=True,
     )[:5]
     shadow = record.get("shadow")
+    selection = context.get("selection")
+    if isinstance(selection, dict) and not problems:
+        try:
+            lines.append(render_selection_text(selection))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            lines.append("原选测说明不完整，请查看记录中的 context.selection")
     if shadow:
         suggested_parts = ["、".join(shadow.get("suggested_groups") or ["（无）"])]
         if shadow.get("suggested_selectors"):
@@ -3755,6 +3902,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--phase", default=None, metavar="PHASE", help="给出阶段后输出选测建议与回退原因：%s" % "、".join(PHASES)
     )
     plan.add_argument("--baseline", default=None, metavar="SHA", help="选测用的基线提交")
+    plan.add_argument("--out-dir", default=None, metavar="DIR", help="读取与 run 相同的效率守卫")
+    plan.add_argument("--no-reuse", action="store_true", help="预览全部实际执行的范围，含纯文档 PR")
     plan.add_argument("--json", action="store_true", dest="as_json", help="输出结构化计划")
     plan.add_argument("selectors", nargs="*", help=argparse.SUPPRESS)
     plan.set_defaults(handler=cmd_plan)
@@ -3789,6 +3938,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_help(report)
     report.add_argument("--run", default=None, metavar="ID", help="run ID；缺省读 latest.json")
     report.add_argument("--latest", action="store_true", help="读最近一次运行")
+    report.add_argument(
+        "--gate", choices=("pr", "ci", "ci-lint"), help="只读核对当前提交的本地 PR、CI 产品或 CI Lint 门禁"
+    )
     report.add_argument("--out-dir", default=None, metavar="DIR", help="验证产物目录，缺省 .verify/")
     report.add_argument("--json", action="store_true", dest="as_json", help="输出记录与当前证据校验结果 JSON")
     report.add_argument("--efficiency", action="store_true", help="只读已有历史的效率摘要，不运行测试")

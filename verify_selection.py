@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Optional
 
 SCHEMA = "ae-verify-selection/1"
-STRATEGY_VERSION = 23
+STRATEGY_VERSION = 24
 
 # 覆盖映射的环境变量（只记「用了覆盖」这个事实，路径不进记录）
 OVERRIDE_ENV = "AE_SELECTION_MAP"
@@ -669,7 +669,10 @@ def collect_changes(repo: Path, baseline_commit: Optional[str], snapshot: dict) 
 # ── 分类与建议 ─────────────────────────────────────────────────────────────
 
 
-def _allowlist_category(path: str, allowlist: tuple) -> Optional[str]:
+def allowlist_category(path: str, allowlist: tuple = DOC_ALLOWLIST) -> Optional[str]:
+    # git 给出规范的仓库相对路径。读取损坏记录时，不能仅凭目录前缀信任路径。
+    if not isinstance(path, str) or any(part in ("", ".", "..") for part in path.split("/")):
+        return None
     for entry in allowlist:
         if entry.prefix.endswith("/"):
             if path.startswith(entry.prefix):
@@ -709,6 +712,9 @@ def documentation_only(selection: dict) -> bool:
         not isinstance(selection, dict)
         or selection.get("available") is not True
         or selection.get("strategy_source") != "builtin"
+        or type(selection.get("strategy_version")) is not int
+        or not isinstance(selection.get("baseline"), dict)
+        or not selection["baseline"].get("commit")
         or selection.get("fallback") is not None
     ):
         return False
@@ -734,7 +740,7 @@ def documentation_only(selection: dict) -> bool:
         paths.extend((entry.get("from"), entry.get("to")))
     if any(not isinstance(path, str) or not path for path in paths):
         return False
-    return bool(paths) and all(_allowlist_category(path, DOC_ALLOWLIST) is not None for path in paths)
+    return bool(paths) and all(allowlist_category(path) is not None for path in paths)
 
 
 def _classify(repo: Path, changes: dict, strategy: dict, scenario_ids: Optional[tuple]) -> dict:
@@ -751,7 +757,7 @@ def _classify(repo: Path, changes: dict, strategy: dict, scenario_ids: Optional[
     }
     touched_tests = False
     for path in _relevant_paths(changes):
-        category = _allowlist_category(path, allowlist)
+        category = allowlist_category(path, allowlist)
         if category is not None:
             result["doc_exempt"].append({"path": path, "category": category})
             continue

@@ -180,11 +180,18 @@ class SectionRequirementsTests(unittest.TestCase):
         self.assertIn("第 3 页“Item p3”", detail)
         self.assertNotIn("归属", detail)
 
-    def test_duplicate_keys_do_not_make_unchanged_pages_switch_sections(self):
-        self.write_report(keys=["same", "same", "last"])
+    def test_duplicate_keys_fail_before_section_inference_and_preserve_old_pair(self):
         self.build("--sections", "甲:1,乙:2-3", "--require-sections")
-        self.build(rebuild=True)
-        self.assertNotIn("板块范围", self.stderr)
+        old = self.built_files()
+        self.write_report(keys=["same", "same", "last"])
+        for locale, hint in (("zh-CN", "重复"), ("en", "Duplicate")):
+            detail = self.build("--locale", locale, "--lenient", rebuild=True, fails=True)
+            self.assertIn(hint, detail)
+            self.assertIn("same", detail)
+            self.assertIn("1, 2", detail)
+            self.assertIn("data-key", detail)
+            self.assertNotIn("板块范围", detail)
+            self.assertEqual(self.built_files(), old)
 
     def test_a_new_gap_can_replace_an_intentional_gap_at_the_same_page_number(self):
         self.write_report(keys=["cover", "body", "end"])

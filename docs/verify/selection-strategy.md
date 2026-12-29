@@ -96,15 +96,15 @@ cat .verify/runs/<run ID>/shadow.json
 策略 v19–v20（issue #191）新增 `video-review` 规则并覆盖视频共享边界：`video_review.py` / `video_source.py` / `video_engines.py` / `fixtures/video/` 以及承载视频状态机、接口、投递、对照页与词典的 `notes.py` / `notes_store.py` / `serve.py` / `viewer_template.html` / `build_viewer.py` / `wakeup.py` / `i18n.py` / `locales/` 共同映射到全部 `tests/test_video_*.py`、`video-review` 浏览器场景与 `serve-check`。与既有规则取并集，不缩小完整 PR 门禁。
 
 
-## 文档允许列表核实（策略 v11，issue #117；策略 v16 起 GLOSSARY 与 ADR 撤销豁免，#162）
+## 文档允许列表核实
 
-新增允许项只用于术语和设计决策说明。核实覆盖根目录的 `ae.py`、`verify*.py`、`host_isolation.py`，以及 `tests/`、`tools/`、`.github/` 和 `skill/annotation-everything/scripts/` 下的程序。技能指引、运行协议、安装资源、词典、fixture 和其他 `docs/` 文档继续按原规则处理。
+选测策略 v24（#267）与复用策略 v4 共用同一匹配逻辑。只接受规范的仓库相对路径，目录名中的空段、`.` 或 `..` 会取消豁免。当前允许列表只含双语 README 和头图、截图所在目录。核实覆盖根目录的 `ae.py`、`verify*.py`、`host_isolation.py`，以及 `tests/`、`tools/`、`.github/` 和 `skill/annotation-everything/scripts/` 下的程序。技能指引、运行协议、安装资源、词典、fixture 和其他 `docs/` 文档继续按原规则处理。
 
 策略 v11（#117）曾豁免 `GLOSSARY.md` 与 `docs/adr/`。策略 v16（#162）起，`tests/test_overview_docs.py` 读取 `GLOSSARY.md` 并遍历 `docs/adr/`（总览首页文档契约），按「开始消费文档内容时应先撤销豁免，不能用契约例外掩盖新依赖」的规则，这两条从允许列表撤销：它们的差异不再豁免产品测试，其契约测试由常规选测覆盖。
 
 `AGENTS.md` 和 `docs/agents/domain.md` 指引 Agent 阅读这两处说明；这种人工或 Agent 阅读不属于程序依赖。统一入口仍对所有有效改动计算完整内容指纹，通用文件哈希仅用来确认门禁覆盖最终输入，不把文档内容作为产品行为输入。
 
-防漂移契约在 `tests/test_verify_doc_allowlist.py`，合成输入在 `fixtures/verify-doc-allowlist.json`。契约扫描上述程序中的可执行字符串，忽略注释、说明字符串及内置允许列表声明自身；直接路径、分段路径、`docs/` 通配遍历，以及仓库根的 Markdown / 全文件递归遍历，以及直接或别名导入的 `glob` / `walk` 均有合成消费者反例。可能覆盖允许路径的 Python 通配遍历、未知模式与文件遍历默认要求复核；16 个受限扫描函数在 fixture 中逐项附有范围依据，并绑定不含行号和格式的函数 AST 摘要，函数变化即要求重新核实，不能沿用旧例外。停止审阅只在当前审阅目录枚举等待标记 JSON，并逐项核对文件名和进程号。测试数据中的文档路径集中放在 fixture 中，只用于构建临时合成仓库，不读取真实说明文档。新增允许项必须同时补充核实记录与契约清单。动态计算且不含路径线索的依赖仍需代码审查确认；开始消费文档内容时应先撤销豁免，不能用契约例外掩盖新依赖。
+防漂移契约在 `tests/test_verify_doc_allowlist.py`，合成输入在 `fixtures/verify-doc-allowlist.json`。契约扫描上述程序中的可执行字符串，忽略注释、说明字符串及内置允许列表声明自身；直接路径、分段路径、`docs/` 通配遍历，以及仓库根的 Markdown / 全文件递归遍历，以及直接或别名导入的 `glob` / `walk` 均有合成消费者反例。可能覆盖允许路径的 Python 通配遍历、未知模式与文件遍历默认要求复核；16 个受限扫描函数在 fixture 中逐项附有范围依据，并绑定不含行号和格式的函数 AST 摘要，函数变化即要求重新核实，不能沿用旧例外。停止审阅只在当前审阅目录枚举等待标记 JSON，并逐项核对文件名和进程号。契约还核对本页和接入说明中的 `DOC_ALLOWLIST` 声明、内置列表及复用判断。产品测试只在临时合成仓库中演示豁免。新增允许项必须同时补充核实记录与契约清单。动态计算且不含路径线索的依赖仍需代码审查确认；开始消费文档内容时应先撤销豁免，不能用契约例外掩盖新依赖。
 
 `python3 verify.py run --group all --phase pr` 对合格的文档 PR 保留三个组，但将 `outcome` 记为 `not_applicable`，`started_at` 和 `counts` 留空，不写执行日志、不计入通过数或效率执行样本。原因明确写为「差异仅在文档允许列表内，由 CI 兜底」。记录仍检查起止输入指纹，可以作为本地 PR 门禁证据；它不证明任何产品测试已经通过，也不能被复用为产品测试结果。`report` 读取时重新校验文档判定。纯文档 PR 也会在 Linux Python 3.12 CI 上执行完整单元与服务安全自检。
 
