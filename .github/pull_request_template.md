@@ -32,6 +32,14 @@ Closes #
 ## PR review（用户手动调用 agents 后填写，合并前完成）
 
 <!-- 以下项目不作为开 PR 的前置条件。开发 Agent 填写待验证范围后交接；审查 Agent 完成全量审查、测试和 CI 收敛。统一验证入口生成结构化证据，直接诊断命令的输出不能替代门禁记录。 -->
+<!-- 交接条件与审查门禁的区分：仅下方前两项「交接前核对」是开发 Agent 开 PR 或推送后、结束交接前要核对的交接条件（核对无冲突与 CI 已触发即可，不要求 CI 全部通过）；「待验证范围」及其后各项仍不作为开 PR 的前置条件，留待审查阶段与合并前完成。 -->
+
+PR 存在合并冲突时，GitHub 不运行 `pull_request` 事件触发的工作流（此时 `gh pr checks` 可能显示 `no checks reported`，不代表在排队）。开发 Agent 在开 PR 或推送后、结束交接前核对以下两项（「CI 已触发」指当前 head 已有运行记录，不等于「CI 全部通过」，排队中 `queued` 或运行中 `in_progress` 即算已触发）：
+
+- [ ] 交接前核对·无合并冲突：`gh pr view --json mergeable,headRefOid` 的 `mergeable` 不是 `CONFLICTING`（`UNKNOWN` 时稍后重查）。若为 `CONFLICTING`，在本分支合并 `origin/main` 解决冲突后再推送、核对；已推送分支不 rebase、不 force push。核对结果：
+- [ ] 交接前核对·当前 head 已触发 CI：当前 `headRefOid` 对应提交已有 CI 运行记录——`gh run list --branch <分支> --limit 5 --json databaseId,headSha,status` 中 `headSha` 与 `headRefOid` 一致的记录（或 `gh run list --branch <分支> --limit 5` / `gh pr checks <PR号>`），不能只有旧提交的运行记录。运行 ID 与状态：
+
+<!-- 若因环境阻塞无法完成上述交接前核对，保持未勾选，并在下方「待验证范围 / 已知阻塞」写明未完成交接及阻塞原因；没有 CI 运行记录时如实写未触发，不能写成「CI 在跑」。以上核对不要求等待 CI 全部通过。 -->
 
 - 待验证范围 / 已知阻塞：
 - [ ] 全量代码审查（非小改动包含独立审查）
