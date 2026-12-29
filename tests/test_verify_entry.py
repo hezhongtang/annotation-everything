@@ -106,7 +106,7 @@ if args == ["format", "--check", "."]:
 sys.exit(64)
 """
 
-# 合成服务安全自检：只打印与真自检相同的摘要行，退出码由 SYNTH_SERVE_FAILED 决定
+# 合成服务安全自检：输出与真自检一致的逐项判定和摘要，退出码由 SYNTH_SERVE_FAILED 决定
 SERVE_STUB = """#!/usr/bin/env python3
 import os
 import sys
@@ -114,9 +114,9 @@ import sys
 total = int(os.environ.get("SYNTH_SERVE_TOTAL", "3"))
 failed = int(os.environ.get("SYNTH_SERVE_FAILED", "0"))
 for index in range(total - failed):
-    print("通过  合成自检项 %d" % index)
+    print("PASS  合成自检项 %d" % index)
 for index in range(failed):
-    print("失败  合成自检项 %d" % (total - failed + index))
+    print("FAIL  合成自检项 %d" % (total - failed + index))
 print("\\n%d/%d 通过" % (total - failed, total))
 sys.exit(1 if failed else 0)
 """
@@ -1096,6 +1096,20 @@ class IsolationLockTests(VerifyEntryTestCase):
         self.assertFalse(record["shadow"]["coverage"]["browser"])
         self.assertIsNone(holder.poll(), "等待超时绝不停止外部占用者")
         self.assertEqual(holder.wait(timeout=15), 0, "占用者按自己的节奏退出")
+        self.assertEqual(group["lock"]["held_seconds"], 0.0)
+
+        # 合法重试继续走原协议，旧记录不随新一轮通过而变成有效证据。
+        timed_out_id = self.repo.latest_run_id()
+        retry = self.repo.run_verify("run", "--group", "browser", extra_env=self.lock_env())
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        retried = read_record(self.repo.artifact_dir, self.repo.latest_run_id())["groups"][0]
+        self.assertEqual(retried["outcome"], "passed")
+        self.assertIsNotNone(retried["started_at"])
+        self.assertEqual(retried["lock"]["resources"], ["host-state"])
+        self.assertGreater(retried["timing"]["child_seconds"], 0)
+        self.assertGreaterEqual(retried["lock"]["held_seconds"], retried["timing"]["child_seconds"])
+        self.assertIn("持锁 %s 秒" % retried["lock"]["held_seconds"], retry.stdout)
+        self.assertEqual(self.repo.run_verify("report", "--run", timed_out_id).returncode, 1)
 
     def test_timeout_message_uses_limit_while_record_keeps_actual_wait(self):
         """调度延迟使实际等待越过上限时，提示上限与耗时记录不能混为一谈。"""
@@ -1174,6 +1188,7 @@ def acquire(resources, timeout=None, env=None):
         self.assertIn("等待共享资源 host-state", group["note"])
         self.assertIn("本组没有执行", group["note"])
         self.assertGreaterEqual(group["lock"]["wait_seconds"], 0.2)
+        self.assertEqual(group["lock"]["held_seconds"], 0.0)
         self.assertEqual(record["timing"]["lock_wait_seconds"], group["lock"]["wait_seconds"])
         self.assertLess(record["timing"]["wrapper_seconds"], record["timing"]["wall_seconds"] - 0.2)
         self.assertFalse((self.repo.artifact_dir / "runs" / run_id / "unit.log").exists())
@@ -1227,6 +1242,8 @@ while time.monotonic() < deadline:
         hi.release(handle)
         record = read_record(self.repo.artifact_dir, self.repo.latest_run_id())
         self.assertEqual(record["groups"][0]["outcome"], "interrupted")
+        self.assertGreater(record["timing"]["cleanup_seconds"], 0)
+        self.assertGreaterEqual(record["groups"][0]["lock"]["held_seconds"], record["timing"]["cleanup_seconds"])
 
     def test_concurrent_sensitive_groups_serialize_without_false_failure(self):
         env = dict(os.environ)
@@ -1629,6 +1646,51 @@ class OtherGroupTests(VerifyEntryTestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         record = read_record(self.repo.artifact_dir, self.repo.latest_run_id())
         self.assertEqual(record["groups"][0]["outcome"], "empty")
+
+    def test_serve_check_requires_consistent_results_even_on_zero_exit(self):
+        path = "skill/annotation-everything/scripts/serve.py"
+        for log in (
+            "2/2 通过",
+            "FAIL  origin\n1/1 passed",
+            "PASS  host\n2/1 通过",
+            "PASS  host\n1/1 通过（上次）",
+        ):
+            with self.subTest(log=log):
+                self.repo.write(path, "print(%r)\n" % log)
+                run = self.repo.run_verify("run", "serve-check", "--phase", "ci")
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                record = read_record(self.repo.artifact_dir, self.repo.latest_run_id())
+                self.assertEqual(record["groups"][0]["outcome"], "error")
+                self.assertFalse(record["result"]["usable_as_evidence"])
+
+        self.repo.write(path, "print('PASS  host\\n1/1 passed')\n")
+        self.repo.commit_all("恢复合成自检")
+        run = self.repo.run_verify("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        check = self.repo.run_verify("report", "--latest", "--gate", "ci")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
+        run_id = self.repo.latest_run_id()
+        evidence = self.repo.artifact_dir / "runs" / run_id / "record.json"
+        original = evidence.read_bytes()
+        for damage in ("counts", "lock_timeout", "lock_shape", "lock_held"):
+            with self.subTest(damage=damage):
+                record = json.loads(original)
+                if damage == "counts":
+                    record["groups"][1]["counts"].update(total=2, passed=2)
+                elif damage == "lock_timeout":
+                    record["groups"][0]["lock"]["timeout"] = True
+                elif damage == "lock_shape":
+                    record["groups"][0]["lock"] = "broken"
+                else:
+                    record["groups"][0]["lock"]["held_seconds"] = -1
+                evidence.write_text(json.dumps(record), encoding="utf-8")
+                report = self.repo.run_verify("report", "--latest")
+                self.assertEqual(report.returncode, 1)
+                self.assertNotIn("Traceback", report.stderr)
+                self.assertEqual(self.repo.run_verify("report", "--latest", "--gate", "ci").returncode, 1)
+        evidence.write_bytes(original)
+        self.assertEqual(self.repo.run_verify("report", "--latest", "--gate", "ci").returncode, 0)
 
     def test_all_runs_the_three_groups_in_order_under_one_record(self):
         p = self.repo.run_verify("run", "--group", "all", "--phase", "pr", "--pr", "50")
@@ -4173,9 +4235,9 @@ if touch:
 total = int(os.environ.get("SYNTH_SERVE_TOTAL", "3"))
 failed = int(os.environ.get("SYNTH_SERVE_FAILED", "0"))
 for index in range(total - failed):
-    print("通过  合成自检项 %d" % index)
+    print("PASS  合成自检项 %d" % index)
 for index in range(failed):
-    print("失败  合成自检项 %d" % (total - failed + index))
+    print("FAIL  合成自检项 %d" % (total - failed + index))
 print("\\n%d/%d 通过" % (total - failed, total))
 sys.exit(1 if failed else 0)
 """
@@ -4437,15 +4499,21 @@ class EvidenceReuseTests(VerifyEntryTestCase):
         self.assertEqual(self.trace(self.serve_touch), 2)
 
     def test_session_identity_is_hashed_in_the_record(self):
-        secret = "synthetic-private-chat-identity"
+        secret = os.urandom(24).hex()
         p = self.verify(
             "run", "--group", "serve-check", "--phase", "development", extra_env={"AE_VERIFY_SESSION": secret}
         )
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 0)
         record = self.record()
         self.assertEqual(record["context"]["session"]["source"], "AE_VERIFY_SESSION")
         self.assertTrue(record["context"]["session"]["id"].startswith("sha256:"))
-        self.assertNotIn(secret, json.dumps(record))
+        # 泄漏回归的诊断也不应带上标记、日志正文或来源路径。
+        report = self.verify("report", "--latest", "--json")
+        self.assertEqual(report.returncode, 0)
+        self.assertFalse(secret in p.stdout + p.stderr + report.stdout + report.stderr)
+        for path in self.repo.path.rglob("*"):
+            if path.is_file():
+                self.assertFalse(secret.encode() in path.read_bytes(), "验证输出或合成仓库残留会话标记")
 
     def test_doc_change_with_code_change_reruns(self):
         """文档之外还有任何有效输入变化时无法证明无关，回退重新验证。"""

@@ -225,7 +225,7 @@ class EfficiencyCliTests(unittest.TestCase):
             "host_isolation.py",
         ):
             shutil.copy2(ROOT / name, repo / name)
-        (scripts / "serve.py").write_text("print('1/1 通过')\n")
+        (scripts / "serve.py").write_text("print('PASS  host\\n1/1 通过')\n")
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
         subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
         subprocess.run(
