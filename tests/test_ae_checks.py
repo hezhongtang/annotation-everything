@@ -210,6 +210,10 @@ class CheckFunctionTests(unittest.TestCase):
                 "scripts/pptx_build.py",
                 "scripts/pptx_render.py",
                 "word-taskpane/word-evidence.js",
+                "references/protocol.md",
+                "references/workflow.en.md",
+                "references/workflow.zh-CN.md",
+                "references/report-base.css",
             ):
                 required = other / ae.SKILL_SRC / name
                 script = required.read_bytes()

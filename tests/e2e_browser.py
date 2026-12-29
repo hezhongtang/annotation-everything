@@ -8570,6 +8570,13 @@ def generated_draft_checks(browser, tmp: Path):
     report, script = case / "report.html", case / "script.md"
     report.write_text(head_html + sec_sum + sec_rev + sec_next + tail_html, encoding="utf-8")
     script.write_text(script_md, encoding="utf-8")
+    source = case / "materials" / "q3-notes.md"
+    source.parent.mkdir()
+    source.write_text(
+        "# 三季度笔记\n\n## 1. 渠道\n上季堂食、外卖占比 66%、34%，本季 62%、38%。\n"
+        "## 2. 收入\n本季收入 112 万元，上年同期 100 万元。新开 3 家门店贡献主要增量。\n",
+        encoding="utf-8",
+    )
 
     def sha(path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -8584,7 +8591,9 @@ def generated_draft_checks(browser, tmp: Path):
             "length": "3 页",
             "script": "yes",
         },
-        "sources": [{"path": "materials/q3-notes.md", "status": "read", "coverage": "全文", "note": ""}],
+        "sources": [
+            {"path": "materials/q3-notes.md", "status": "read", "coverage": "全文", "sha256": sha(source), "note": ""}
+        ],
         "method": {"kind": "builtin", "name": "annotation-everything 内置范式", "version": "0.9.0", "unavailable": []},
         "links": {
             "report": "report.html",
@@ -8624,19 +8633,29 @@ def generated_draft_checks(browser, tmp: Path):
         return done
 
     # 公开核验入口：初稿通过，可交付未被支持（内容与视觉核验未执行）
-    checked = json.loads(
-        cli(
-            "report_check.py",
-            str(report),
-            "--script",
-            str(script),
-            "--record",
-            str(record_path),
-            "--locale",
-            "zh-CN",
-            "--json",
-        ).stdout
-    )
+    def check_draft():
+        return json.loads(
+            cli(
+                "report_check.py",
+                str(report),
+                "--script",
+                str(script),
+                "--record",
+                str(record_path),
+                "--locale",
+                "zh-CN",
+                "--json",
+            ).stdout
+        )
+
+    initial = check_draft()["record"]
+    ok(initial["fresh"] is False, "仅有文件摘要不能冒充已核验的输入版本")
+    inputs = initial["currentInputs"]
+    ok(inputs["sources"].get("materials/q3-notes.md") == sha(source), "初稿材料摘要来自实际合成文件")
+    # 只登记本次初稿所用的输入版本，内容和视觉项仍未执行。
+    record["verifiedInputs"] = inputs
+    record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    checked = check_draft()
     ok(checked["schema"] == "ae-report-check/1", "核验入口输出 ae-report-check/1 结构化结果")
     ok(checked["verdict"]["draftComplete"] is True, "初稿生成判定为完成")
     ok(checked["verdict"]["deliverable"] is False, "未执行内容与视觉核验时不支持可交付")
@@ -8801,7 +8820,11 @@ def report_verdict_checks(browser, tmp: Path):
         "### 第 2 页｜收入结构\n**讲法**：\n外卖占比继续上升。\n"
         "### 第 3 页｜下一步\n**讲法**：\n两件事。\n"
     )
-    material_text = "# 三季度笔记\n\n三季度收入 112 万元，上年同期 100 万元。\n"
+    material_text = (
+        "# 三季度笔记\n\n## §1 收入\n2025 年三季度收入 112 万元，上年同期 100 万元。\n"
+        "## §2 变动与结构\n新开 3 家门店贡献主要增量。堂食占比由上季 66% 降至 62%，"
+        "外卖占比由 34% 升至 38%。咖啡豆成本上升 9%。\n"
+    )
 
     def sha_text(text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()

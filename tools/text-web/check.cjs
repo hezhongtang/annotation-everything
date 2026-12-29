@@ -101,17 +101,32 @@ for (const [index, [file, kind, , text]] of fragments.entries()) {
   }
   // Babel can keep a type declaration as the sole global for a name also used at runtime.
   const runtimeGlobals = Object.create(null);
+  const enumScopes = new Map();
+  const referencedTypes = new Set();
+  function typeImport(binding) {
+    return binding && (binding.path.node.importKind === "type" || binding.path.parent.importKind === "type");
+  }
   traverse(ast, {
     Program(p) {
-      for (const key of Object.keys(p.scope.bindings)) shared.add(key);
+      for (const [key, binding] of Object.entries(p.scope.bindings)) {
+        if (!tsx || !typeImport(binding)) shared.add(key);
+      }
       if (!tsx) p.stop();
+    },
+    TSEnumDeclaration(p) {
+      if (!enumScopes.has(p.scope)) enumScopes.set(p.scope, new Set());
+      enumScopes.get(p.scope).add(p.node.id.name);
     },
     "Identifier|JSXIdentifier"(p) {
       const {name} = p.node;
-      if (!p.scope.hasGlobal(name) || p.scope.getBinding(name)) return;
+      const binding = p.scope.getBinding(name);
+      if (binding && typeImport(binding) && p.isReferencedIdentifier()) referencedTypes.add(binding);
+      else if (binding || !p.scope.hasGlobal(name)) return;
       if (!p.isReferencedIdentifier() && !p.isBindingIdentifier()) return;
       if (p.findParent(q => q.isTSType() || q.isTSInterfaceDeclaration() || q.isTSTypeAliasDeclaration())) return;
-      runtimeGlobals[name] = p.node;
+      const owner = p.findParent(q => q.isTSEnumDeclaration());
+      if (owner && owner.node.members.some(m => m.id.name === name)) return;
+      (runtimeGlobals[name] ??= []).push(p);
     }
   });
   programs.push(() => {
@@ -133,13 +148,21 @@ for (const [index, [file, kind, , text]] of fragments.entries()) {
           checkImport(p.node.arguments[0]);
       },
       Program(p) {
-        for (const [name, ref] of Object.entries(tsx ? runtimeGlobals : p.scope.globals)) {
-          if (!Object.hasOwn(allowed, name) && !shared.has(name)) report(category + "undefined", ref.loc.start.line);
+        for (const [name, refs] of Object.entries(tsx ? runtimeGlobals : p.scope.globals)) {
+          if (Object.hasOwn(allowed, name) || shared.has(name)) continue;
+          // Enums are runtime values, including in nested scopes. Babel omits them from bindings.
+          const ref = tsx ? refs.find(r => {
+            for (let scope = r.scope; scope; scope = scope.parent) {
+              if (enumScopes.get(scope)?.has(name)) return false;
+            }
+            return true;
+          })?.node : refs;
+          if (ref) report(category + "undefined", ref.loc.start.line);
         }
       },
       Scope(p) {
         for (const binding of Object.values(p.scope.bindings)) {
-          if (!binding.referenced && binding.kind !== "param" && !binding.path.isCatchClause() && !binding.path.isFunctionExpression() && !binding.identifier.name.startsWith("_") &&
+          if (!binding.referenced && !referencedTypes.has(binding) && binding.kind !== "param" && !binding.path.isCatchClause() && !binding.path.isFunctionExpression() && !binding.identifier.name.startsWith("_") &&
               !(p.isProgram() && pane)) report(category + "unused", binding.identifier.loc.start.line);
         }
       }

@@ -200,6 +200,20 @@ else:
             self.issues(), {("tsx.undefined", "c.tsx", 2): "error", ("tsx.undefined", "d.tsx", 1): "error"}
         )
 
+    @unittest.skipUnless(
+        (ROOT / "tools/text-web/node_modules/@babel/parser").exists() and shutil.which("node"),
+        "Web 解析器仅在已安装锁版工具的独立试行环境中可用",
+    )
+    def test_tsx_enums_and_type_only_imports_in_expressions(self):
+        self.put("types.tsx", "export type Card = {text: string};\n")
+        self.put("a.tsx", "import type {Card} from './types';\nexport const element = <Card/>;\n")
+        self.put("b.tsx", "import {type Card} from './types';\nexport const view = (c: Card) => <p>{c.text}</p>;\n")
+        self.put("c.tsx", "enum Mode {A, B = A + 1}\nexport const view = <p>{Mode.B}</p>;\n")
+        self.put("d.tsx", "export function f() {enum Mode {A} return Mode.A;}\nconsole.log(Mode);\n")
+        self.assertEqual(
+            self.issues(), {("tsx.undefined", "a.tsx", 2): "error", ("tsx.undefined", "d.tsx", 2): "error"}
+        )
+
     def test_bilingual_versions_and_remote_evidence(self):
         serve = "skill/annotation-everything/scripts/serve.py"
         self.put(serve, 'VERSION = "1.0.0"\n')

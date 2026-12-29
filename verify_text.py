@@ -506,40 +506,84 @@ def _ruff(root, python, report, version):
 
 
 def _literal_imports(tree):
-    """跟踪直接导入的函数别名，不把函数中的局部别名带到别的作用域。"""
-    names = {"import_module", "__import__"}
+    """直接调用按语句顺序检查，函数体等外层作用域的导入收集完再检查。"""
     calls = {}
 
     class Imports(ast.NodeVisitor):
+        def __init__(self, names):
+            self.names = names.copy()
+            self.functions = []
+
+        def scope(self, body):
+            for stmt in body:
+                self.visit(stmt)
+            for fn in self.functions:
+                child = Imports(self.names)
+                args = fn.args
+                for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+                    if arg:
+                        child.names.discard(arg.arg)
+                child.scope([fn.body] if isinstance(fn, ast.Lambda) else fn.body)
+
         def visit_ImportFrom(self, node):
             for alias in node.names:
                 if not node.level and (node.module, alias.name) in {
                     ("importlib", "import_module"),
                     ("builtins", "__import__"),
                 }:
-                    names.add(alias.asname or alias.name)
+                    self.names.add(alias.asname or alias.name)
                 else:
-                    names.discard(alias.asname or alias.name)
+                    self.names.discard(alias.asname or alias.name)
+
+        def visit_Import(self, node):
+            for alias in node.names:
+                self.names.discard(alias.asname or alias.name.partition(".")[0])
 
         def visit_FunctionDef(self, node):
-            outer = names.copy()
-            self.generic_visit(node)
-            names.clear()
-            names.update(outer)
+            # 默认参数、装饰器和注解在外层求值，函数形参只能遮蔽函数体中的同名导入。
+            self.visit(node.args)
+            if not isinstance(node, ast.Lambda):
+                for decorator in node.decorator_list:
+                    self.visit(decorator)
+                if node.returns:
+                    self.visit(node.returns)
+                self.names.discard(node.name)
+            self.functions.append(node)
 
-        visit_AsyncFunctionDef = visit_ClassDef = visit_Lambda = visit_FunctionDef
+        visit_AsyncFunctionDef = visit_Lambda = visit_FunctionDef
 
-        def visit_arg(self, node):
-            names.discard(node.arg)
-            self.generic_visit(node)
+        def visit_ClassDef(self, node):
+            for expr in [*node.decorator_list, *node.bases, *node.keywords]:
+                self.visit(expr)
+            # 方法的自由变量从类的外层查找。
+            child = Imports(self.names)
+            for stmt in node.body:
+                child.visit(stmt)
+            self.functions.extend(child.functions)
+            self.names.discard(node.name)
+
+        def visit_Name(self, node):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                self.names.discard(node.id)
+
+        def is_import(self, expr):
+            return (
+                isinstance(expr, ast.Name)
+                and expr.id in self.names
+                or isinstance(expr, ast.Attribute)
+                and expr.attr in ("import_module", "__import__")
+            )
+
+        def visit_Assign(self, node):
+            self.visit(node.value)
+            alias = self.is_import(node.value)
+            for target in node.targets:
+                self.visit(target)
+                if alias and isinstance(target, ast.Name):
+                    self.names.add(target.id)
 
         def visit_Call(self, node):
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id in names
-                or isinstance(node.func, ast.Attribute)
-                and node.func.attr in ("import_module", "__import__")
-            ):
+            if self.is_import(node.func):
                 target = (
                     node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
                 )
@@ -547,7 +591,7 @@ def _literal_imports(tree):
                     calls[node] = target.value
             self.generic_visit(node)
 
-    Imports().visit(tree)
+    Imports({"import_module", "__import__"}).scope(tree.body)
     return calls
 
 

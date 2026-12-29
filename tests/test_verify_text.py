@@ -181,6 +181,29 @@ class RuntimeImportsTests(unittest.TestCase):
             [("python.stdlib", line) for line in (7, 8, 9, 10, 15)],
         )
 
+    def test_deferred_import_aliases_and_local_shadowing(self):
+        source = (
+            "def later():\n"
+            "    return load('external')\n"
+            "from importlib import import_module as load\n"
+            "later()\n"
+            "def shadow():\n"
+            "    load = lambda s: s\n"
+            "    return load('local')\n"
+            "def default(load=load('external_default')):\n"
+            "    return load('local')\n"
+            "def via_alias():\n"
+            "    fetch = load\n"
+            "    fetch('external_alias')\n"
+            "def local_function():\n"
+            "    def load(s): return s\n"
+            "    load('local')\n"
+        )
+        self.assertEqual(
+            [(item["rule"], item["line"]) for _, item in verify_text.runtime_issues({"ae.py": source})],
+            [("python.stdlib", line) for line in (2, 8, 12)],
+        )
+
     def test_shipped_runtime_obeys_existing_dependency_contract(self):
         root = Path(__file__).resolve().parents[1]
         paths = [root / "ae.py", *(root / "skill/annotation-everything/scripts").rglob("*.py")]
