@@ -7311,6 +7311,8 @@ def pptx_review_checks(browser, tmp: Path):
     受控合成 PDF/PNG——真实 LibreOffice/Poppler 的集成验证按父规格 Testing Decision 6
     留待 PR review 与 #153。
     """
+    import xml.etree.ElementTree as ET
+
     sys.path.insert(0, str(ROOT / "fixtures" / "pptx"))
     import make_pptx as mp
     from fake_tools import blank_pdf, solid_png
@@ -7358,6 +7360,18 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
     def pptx_build(out: Path, name: str, *args):
         out.mkdir(parents=True, exist_ok=True)
         parts = mp.sample_parts(extra_slides=page_count - 2)
+        # 第三页让第二个文本框落在滚动区下方，第四页没有可选文字。
+        long_slide = ET.fromstring(mp.slide_xml(paragraphs=f"<a:p>{mp.text_run('合成正文')}</a:p>" * 32))
+        ns = {"p": mp.P, "a": mp.A}
+        paragraphs = f"<a:p>{mp.text_run(' ')}</a:p>" * 10 + f"<a:p>{mp.text_run('末尾文字')}</a:p>"
+        target = ET.fromstring(mp.slide_xml(paragraphs=paragraphs)).find(".//p:sp", ns)
+        target.find(".//p:cNvPr", ns).set("name", "很长的元素名称" * 25)
+        target.find(".//p:cNvPr", ns).set("id", "3")
+        target.find(".//a:off", ns).set("y", "4000000")
+        long_slide.find(".//p:spTree", ns).append(target)
+        parts["ppt/slides/slide13.xml"] = ET.tostring(long_slide, encoding="unicode")
+        parts["ppt/slides/slide14.xml"] = mp.slide_xml()
+        parts["ppt/slides/slide15.xml"] = mp.slide_xml("   ")
         parts["ppt/slides/slide10.xml"] = (
             parts["ppt/slides/slide10.xml"]
             .replace("合成标题", "Title 1")
@@ -7435,6 +7449,84 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
             f"return {{x:s.left,y:s.top,width:s.width,height:s.height}}}}"
         )
 
+    def check_text_panel(page):
+        toggle = page.locator("#pptxTextToggle")
+        text_list = page.locator("#pptxTextList")
+        hint = toggle.locator("#pptxTextHint")
+        ok(
+            toggle.is_visible() and hint.is_visible() and "在此拖选文字" in hint.inner_text() and text_list.is_hidden(),
+            "首次打开仅显示元素文本标题和拖选提示",
+        )
+        go_page(page, 3)
+        toggle.press("Enter")
+        expanded = canvas_box(page)["width"]
+        ok(
+            toggle.get_attribute("aria-controls") == "pptxTextList"
+            and toggle.get_attribute("aria-expanded") == "true"
+            and text_list.is_visible(),
+            "回车展开可访问的文本区",
+        )
+        toggle.press("Space")
+        folded = canvas_box(page)["width"]
+        ok(
+            toggle.get_attribute("aria-expanded") == "false" and text_list.is_hidden() and folded >= 1.4 * expanded,
+            f"空格折叠后幻灯片宽度至少增加 40%（{expanded:.1f} → {folded:.1f}）",
+        )
+        target = page.locator('#host .pptx-el[data-key="e3"]')
+
+        def target_visible():
+            text = page.locator("#pptxTextList .on p span", has_text="末尾文字")
+            return text.is_visible() and text.evaluate("""span => {
+                const box = span.getBoundingClientRect(), list = span.closest('#pptxTextList').getBoundingClientRect();
+                return box.top >= list.top && box.bottom <= list.bottom;
+            }""")
+
+        target.click()
+        ok(target_visible(), "点选末尾元素自动展开并滚动到高亮文字")
+        page.fill("#ntext", "待提交的元素意见")
+        toggle.click()
+        ok(
+            page.input_value("#ntext") == "待提交的元素意见" and page.is_visible("#pptxChip.on"),
+            "折叠保留未提交的草稿与目标",
+        )
+        target.click()
+        page.reload()
+        ok(text_list.is_hidden(), "自动展开不覆盖手动折叠偏好")
+        go_page(page, 3)
+        page.click("#focusBtn")
+        target.click()
+        ok(
+            page.is_hidden("#pptxTextPanel") and toggle.get_attribute("aria-expanded") == "false",
+            "全屏点选文字不展开文本区",
+        )
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        toggle.wait_for(state="visible", timeout=3000)
+        ok(text_list.is_hidden(), "退出全屏保持折叠")
+        toggle.click()
+        page.click("#focusBtn")
+        ok(page.is_hidden("#pptxTextPanel") and canvas_box(page)["width"] > folded, "全屏隐藏已展开的文本区并重新适配")
+        page.keyboard.press("Escape")
+        text_list.wait_for(state="visible", timeout=3000)
+        go_page(page, 4)
+        ok(page.is_hidden("#pptxTextPanel"), "无文字页隐藏整个文本区")
+        go_page(page, 5)
+        ok(page.is_hidden("#pptxTextPanel"), "仅有空白字符时隐藏整个文本区")
+        go_page(page, 3)
+        ok(text_list.is_visible(), "退出全屏并翻页沿用手动展开状态")
+        page.set_viewport_size({"width": 390, "height": 844})
+        toggle.click()
+        ok(text_list.is_hidden() and toggle.evaluate("b => b.scrollWidth <= b.clientWidth"), "窄屏标题可折叠且不溢出")
+        target.click()
+        ok(target_visible(), "窄屏点选长名称元素后可见首段有效文字")
+
+    panel_page = browser.new_page(viewport={"width": 1512, "height": 860})
+    panel_page.goto((d / "index.html").as_uri())
+    check_text_panel(panel_page)
+    panel_page.close()
+
+    toggle = page.locator("#pptxTextToggle")
+    text_list = page.locator("#pptxTextList")
     add_note(page, "PPT 整页批注")
     page.click('[data-act="pin"]')  # 点标注：进入标注模式后在画布 (0.5, 0.1) 落点
     pin_at = canvas_box(page)
@@ -7471,6 +7563,7 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
         and "合成图片" in page.inner_text("#pptxChip"),
         "点选元素后输入区显示元素目标",
     )
+    ok(text_list.is_hidden(), "点选图片不展开文本区")
     ok(wait_toast(page, "只读元素", condition="只读元素提示出现"), "选中只读元素时提示不能自动回写")
     group = slide_point(page, 0.15, 0.5)  # 组合形状（组合内文本之外）
     page.keyboard.down("Control")  # Mouse.click 不带 modifiers：修饰键经键盘按下再点
@@ -7530,15 +7623,18 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
         "整页批注记录幻灯片身份与定位来源（页缩略图）",
     )
 
+    toggle.click()
     # 文本从可见的元素文本区选择，不在渲染图上覆盖与原稿排版不同的透明字。
     ok(
-        page.locator("#pptxTextPanel").is_visible() and page.locator("#host .pptx-text").count() == 0,
+        text_list.is_visible() and page.locator("#host .pptx-text").count() == 0,
         "元素文本可见，幻灯片上没有错位的透明文字层",
     )
     visible = page.locator("#pptxTextList .pptx-text").first.evaluate("el => getComputedStyle(el).color")
     ok(visible not in ("transparent", "rgba(0, 0, 0, 0)"), "用户按可见字符选择，选择位置与显示位置一致")
 
     def select_pptx_text(p):
+        if p.is_hidden("#pptxTextList"):
+            p.click("#pptxTextToggle")
         para = p.locator("#pptxTextList .pptx-text p").first
         para.scroll_into_view_if_needed()
         line = para.evaluate("""el => {
@@ -7584,8 +7680,38 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
         "跨 run 选区保留逻辑段落、码点偏移、引用原文与样式边界（😀 按 1 个码点计）",
     )
     ok("幻灯片定位" in page.inner_text("#nlist"), "批注卡片显示幻灯片定位行")
+    saved_notes = local_notes(page)
+    for state in ("折叠", "展开"):
+        toggle.click()
+        slide = canvas_box(page)
+        pin = page.locator("#host .ae-pin").bounding_box()
+        region = page.locator("#host .ae-region").bounding_box()
+        ok(
+            local_notes(page) == saved_notes
+            and abs((pin["x"] + pin["width"] / 2 - slide["x"]) / slide["width"] - 0.5) < 0.01
+            and abs((pin["y"] + pin["height"] / 2 - slide["y"]) / slide["height"] - 0.1) < 0.01
+            and abs((region["x"] - slide["x"]) / slide["width"] - 0.25) < 0.01
+            and abs((region["y"] - slide["y"]) / slide["height"] - 0.18) < 0.01
+            and abs(region["width"] / slide["width"] - 0.3) < 0.01
+            and abs(region["height"] / slide["height"] - 0.1) < 0.01,
+            f"{state}时点、框位置不变，元素与文字定位不变",
+        )
+    for op in ("delete", "replace"):
+        select_pptx_text(page)
+        page.click(f"#selbar [data-sel='{op}']")
+        if op == "replace":
+            page.fill("#repText", "修改后的标题")
+            toggle.click()
+            toggle.click()
+            ok(page.is_visible("#repbox") and page.input_value("#repText") == "修改后的标题", "折叠再展开保留改写草稿")
+            page.click("#repOk", timeout=3000)
+        ok(
+            any(n.get("edit", {}).get("op") == op and n.get("pptx") == a for n in local_notes(page)),
+            f"展开后 {op} 保留同一文字定位",
+        )
 
     page.reload()
+    ok(text_list.is_visible(), "刷新保留手动展开")
     texts = page.inner_text("#nlist")  # 列表只显示当前页（第 1 页）；多元素批注在第 2 页，由 local_notes 另行核对
     ok(
         all(
@@ -7733,7 +7859,10 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
     ok(len(saved) == 2, "未知版本定位仍按完整内容去重，不丢弃展示名字段")
     page.keyboard.press("Escape")
     page.select_option("#localePick", "en")
-    ok(page.inner_text("#pptxTextTitle") == "Element text", "元素文本区随界面切换为英文")
+    ok(
+        page.inner_text("#pptxTextTitle") == "Element text" and "Drag" in page.inner_text("#pptxTextHint"),
+        "元素文本标题和拖选提示随界面切换为英文",
+    )
     ctx.close()
 
     # 服务模式：批注落盘；旧服务（不声明 pptx 特性）时阻断写入
@@ -7884,6 +8013,7 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
             "回写后重建，运行中的页面顶部出现更新提示",
         )
         spage.reload()
+        ok(spage.is_visible("#pptxTextList"), "重建后保留手动展开")
         ok("画面可能过期" in spage.inner_text("#pptxBanner"), "重建后的横幅保留过期提示")
         ok(
             wait_mode(spage, "server", condition="重建后页面回到服务模式")

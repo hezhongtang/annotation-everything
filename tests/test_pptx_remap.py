@@ -465,7 +465,7 @@ class PptxRemapTests(unittest.TestCase):
         self.assertEqual(store.load(d)["rev"], rev)
 
 
-def build(source: Path, out: Path, *extra: str) -> tuple[int, str, str]:
+def build(source: Path, out: Path, *extra: str, rebuild=False) -> tuple[int, str, str]:
     """真实 build_viewer 构建（渲染注入受控 PNG，页数随源文件）。"""
     import pptx_report
 
@@ -473,9 +473,8 @@ def build(source: Path, out: Path, *extra: str) -> tuple[int, str, str]:
     pages = [PNG_1PX] * len(pr.read(source)["slides"])
     with redirect_stdout(o), redirect_stderr(e), mock.patch.object(pptx_report, "render_slides", lambda p, w: pages):
         try:
-            code = build_viewer.main(
-                ["--report", str(source), "--out", str(out), "--no-scan-skills", "--locale", "zh-CN", *extra]
-            )
+            inputs = ["--rebuild", str(out)] if rebuild else ["--report", str(source), "--out", str(out)]
+            code = build_viewer.main([*inputs, "--no-scan-skills", "--locale", "zh-CN", *extra])
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else 1
             e.write(str(exc.code))
@@ -496,6 +495,39 @@ def viewer_pages(out: Path) -> list[dict]:
 
 class PptxBuildRemapTests(unittest.TestCase):
     """公开构建入口的重建重映射：构建 → 批注 → 改源文件 → 重建。"""
+
+    @mock.patch("pptx_report.font_evidence", return_value={"installed": "ok"})
+    def test_manual_ranges_after_adding_and_removing_slides(self, _fonts):
+        source, out = deck(mp.sample_parts()), tmp() / "rv"
+        self.assertEqual(build(source, out, "--sections", "正文:2")[0], 0)
+        mp.write_package(source, mp.sample_parts(extra_slides=1))
+        code, _, err = build(source, out, rebuild=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("第 3 页“合成第 3 页”", err)
+        self.assertNotIn("第 1 页", err)
+        code, _, err = build(source, out, "--sections", "正文:2-3", "--require-sections", rebuild=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("板块范围", err)
+        old = {f: (out / f).read_bytes() for f in ("index.html", "review.json")}
+        mp.write_package(source, mp.sample_parts())
+        code, _, err = build(source, out, rebuild=True)
+        self.assertNotEqual(code, 0)
+        self.assertIn("页数从 3 变为 2", err)
+        self.assertIn("正文:2-3", err)
+        for f, content in old.items():
+            self.assertEqual((out / f).read_bytes(), content)
+
+    @mock.patch("pptx_report.font_evidence", return_value={"installed": "ok"})
+    def test_reordered_slides_warn_by_slide_id_and_keep_annotation_remapping(self, _fonts):
+        source, out = deck(mp.sample_parts()), tmp() / "rv"
+        self.assertEqual(build(source, out, "--sections", "甲:1,乙:2")[0], 0)
+        store.add(out, {"page": 1, "key": "s260", "text": "意见", "pptx": anchor("page", "thumb")})
+        mp.write_package(source, reorder(mp.sample_parts()))
+        code, _, err = build(source, out, "--locale", "en", rebuild=True)
+        self.assertEqual(code, 0, err)
+        self.assertRegex(err, "first page of “甲”.*s260.*s257")
+        self.assertIn("moved from “甲” to “乙”", err)
+        self.assertEqual(store.load(out)["notes"][0]["page"], 2)
 
     def test_rebuild_moves_anchored_note_and_keeps_the_review_id(self):
         source, out = deck(mp.sample_parts(), "src.pptx"), tmp() / "rv"
