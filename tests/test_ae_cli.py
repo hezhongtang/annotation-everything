@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -25,6 +27,39 @@ AE = ROOT / "ae.py"
 SKILL_SRC = ROOT / "skill" / "annotation-everything"
 SERVE_PY = SKILL_SRC / "scripts" / "serve.py"
 RECORD_NAME = ".install-record.json"
+EVAL_SKILL_ENTRIES = (
+    "evals/align-navigation-visual-external/files/installed-skills/synthetic-brief-kit/SKILL.md",
+    "evals/generate-method-specified/files/installed-skills/synthetic-brief-kit/SKILL.md",
+    "evals/generate-method-external-gaps/files/installed-skills/synthetic-brief-lite/SKILL.md",
+    "evals/english-apply-and-stop/files/installed-skills/synthetic-script-scope/SKILL.md",
+)
+
+
+def content_manifest_module():
+    spec = importlib.util.spec_from_file_location(
+        "ae_test_content_manifest", SKILL_SRC / "scripts" / "content_manifest.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def has_eval_tree_keys(tree: dict) -> bool:
+    return any(key == "evals" or key.startswith("evals/") for key in tree)
+
+
+def can_symlink() -> bool:
+    probe = Path(tempfile.mkdtemp(prefix="ae-sym-probe-"))
+    try:
+        target = probe / "target"
+        target.mkdir()
+        link = probe / "link"
+        os.symlink(str(target), str(link), target_is_directory=True)
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
 
 
 def read_version():
@@ -36,13 +71,19 @@ def read_version():
 
 
 def snapshot(root: Path):
-    """目录内容快照：相对路径 -> 内容哈希；排除安装记录与缓存。"""
+    """目录内容快照：相对路径 -> 内容哈希；排除安装记录、缓存与不随安装分发的顶层 evals/。"""
     entries = {}
     for path in sorted(root.rglob("*")):
         if path.is_dir():
             continue
         rel = path.relative_to(root).as_posix()
-        if rel == RECORD_NAME or "__pycache__" in path.parts or rel.endswith((".pyc", ".DS_Store")):
+        if (
+            rel == RECORD_NAME
+            or rel == "evals"
+            or rel.startswith("evals/")
+            or "__pycache__" in path.parts
+            or rel.endswith((".pyc", ".DS_Store"))
+        ):
             continue
         entries[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
     return entries
@@ -80,8 +121,45 @@ class AeCliTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue((self.copy_dir / "SKILL.md").is_file(), "副本里有 SKILL.md")
         self.assertTrue((self.copy_dir / "scripts" / "serve.py").is_file(), "副本里有 serve.py")
-        self.assertTrue((self.copy_dir / "evals" / "build-review-page" / "prompt.md").is_file())
-        self.assertEqual(snapshot(self.copy_dir), snapshot(SKILL_SRC), "副本内容与技能本体一致")
+        self.assertFalse((self.copy_dir / "evals").exists(), "正式安装副本不含顶层 evals/")
+        self.assertTrue((SKILL_SRC / "evals" / "build-review-page" / "prompt.md").is_file(), "源码 evals/ 原样保留")
+        self.assertEqual(snapshot(self.copy_dir), snapshot(SKILL_SRC), "除顶层 evals/ 外副本内容与技能本体一致")
+
+    def test_install_excludes_evals_entries_and_records_distribution_tree(self):
+        link_args = ("--link", "codex") if can_symlink() else ()
+        p = self.run_ae("install", *link_args)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse((self.copy_dir / "evals").exists())
+        skill_md = sorted(path.relative_to(self.copy_dir).as_posix() for path in self.copy_dir.rglob("SKILL.md"))
+        self.assertEqual(skill_md, ["SKILL.md"], "安装副本递归枚举 SKILL.md 只找到正式根入口")
+        for rel in EVAL_SKILL_ENTRIES:
+            self.assertFalse((self.copy_dir / rel).exists(), f"副本不含评测入口 {rel}")
+            self.assertTrue((SKILL_SRC / rel).is_file(), f"源码仍保留评测入口 {rel}")
+
+        record = json.loads((self.copy_dir / RECORD_NAME).read_text(encoding="utf-8"))
+        self.assertIsInstance(record["tree"], dict)
+        self.assertFalse(has_eval_tree_keys(record["tree"]), "安装记录 tree 不登记 evals/")
+        cm = content_manifest_module()
+        self.assertEqual(record["tree"], cm.snapshot(self.copy_dir))
+        self.assertTrue(cm.matches_installed_tree(self.copy_dir, record["tree"]))
+        self.assertEqual(cm.missing_required(self.copy_dir), [], "运行时必需文件完整")
+
+        # 直接对源码 evals/ 目录或源码技能根做 include_evals 快照，仍能看到评测样例。
+        self.assertIn("discovery-cases.json", cm.snapshot(SKILL_SRC / "evals"))
+        source_tree = cm.snapshot(SKILL_SRC, include_evals=True)
+        self.assertTrue(has_eval_tree_keys(source_tree))
+        cases = json.loads((SKILL_SRC / "evals" / "discovery-cases.json").read_text(encoding="utf-8"))["cases"]
+        self.assertTrue(cases, "仓库内评测仍能访问源码 evals/ 与模拟技能配置")
+
+        if link_args:
+            link = self.home / ".codex" / "skills" / "annotation-everything"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), self.copy_dir.resolve())
+            self.assertTrue((link / "SKILL.md").is_file(), "软链接仍能定位父技能 SKILL.md")
+
+        _, doc = self.doctor_json()
+        install = [r for r in doc["results"] if r["category_id"] == "install"]
+        self.assertTrue(install and all(r["status"] == "pass" for r in install), install)
 
     def test_installed_language_guides_and_their_links_are_complete(self):
         """安装副本能按语言找到操作说明，说明里的本地引用也必须随安装交付。"""
@@ -311,6 +389,122 @@ class AeUpgradeTests(unittest.TestCase):
         text = serve.read_text(encoding="utf-8")
         serve.write_text(re.sub(r'^VERSION = "[^"]+"', f'VERSION = "{version}"', text, flags=re.M), encoding="utf-8")
         (self.repo / "skill" / "annotation-everything" / "upgrade-marker.txt").write_text(version, encoding="utf-8")
+
+    def write_legacy_install(self) -> dict:
+        """构造旧版安装状态：副本磁盘含 evals/，安装记录 tree 也含 evals/ 键。"""
+        import ae
+
+        src = self.repo / "skill" / "annotation-everything"
+        if self.copy.exists():
+            shutil.rmtree(self.copy)
+        shutil.copytree(src, self.copy, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
+        record = {
+            "repo": str(self.repo),
+            "commit": "0" * 40,
+            "version": ae.read_version(self.repo),
+            "installed_at": "2026-12-01T00:00:00+00:00",
+            "links": [],
+            "tree": content_manifest_module().snapshot(self.copy, include_evals=True),
+        }
+        (self.copy / RECORD_NAME).write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.assertTrue((self.copy / "evals").is_dir())
+        self.assertTrue(has_eval_tree_keys(record["tree"]))
+        return record
+
+    def assert_install_clean(self):
+        self.assertFalse((self.copy / "evals").exists(), "升级/重装/修复后副本不再含 evals/")
+        skill_md = sorted(p.relative_to(self.copy).as_posix() for p in self.copy.rglob("SKILL.md"))
+        self.assertEqual(skill_md, ["SKILL.md"])
+        record = json.loads((self.copy / RECORD_NAME).read_text(encoding="utf-8"))
+        self.assertFalse(has_eval_tree_keys(record["tree"]))
+        cm = content_manifest_module()
+        self.assertEqual(cm.missing_required(self.copy), [])
+        self.assertTrue(cm.matches_installed_tree(self.copy, record["tree"]))
+        p = self.run_repo_ae("doctor", "--json", "--locale", "zh-CN")
+        install = [r for r in json.loads(p.stdout)["results"] if r["category_id"] == "install"]
+        self.assertTrue(install and all(r["status"] == "pass" for r in install), install)
+
+    def test_upgrade_from_legacy_evals_copy_retires_samples_and_keeps_nested_dirs(self):
+        legacy = self.write_legacy_install()
+        src = self.repo / "skill" / "annotation-everything"
+        # 升级来源新增评测场景不应装入副本；嵌套同名 evals 目录属于运行时资源，应照常复制。
+        future = src / "evals" / "future-scenario" / "files" / "SKILL.md"
+        future.parent.mkdir(parents=True)
+        future.write_text("synthetic future eval skill", encoding="utf-8")
+        nested = src / "references" / "evals" / "keep.txt"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("nested runtime evals dir", encoding="utf-8")
+        self.bump_repo_version("9.9.9")
+
+        link_args = ("--link", "codex") if can_symlink() else ()
+        p = self.run_repo_ae("upgrade", "--locale", "en", *link_args)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.copy / "upgrade-marker.txt").read_text(encoding="utf-8"), "9.9.9")
+        self.assert_install_clean()
+        self.assertEqual(
+            (self.copy / "references" / "evals" / "keep.txt").read_text(encoding="utf-8"), "nested runtime evals dir"
+        )
+        record = json.loads((self.copy / RECORD_NAME).read_text(encoding="utf-8"))
+        self.assertIn("references/evals/keep.txt", record["tree"])
+        self.assertNotEqual(record["tree"], legacy["tree"])
+        self.assertTrue(future.is_file(), "源码树新增评测样例不被改动")
+        self.assertTrue((src / "evals" / "discovery-cases.json").is_file())
+        if link_args:
+            link = self.home / ".codex" / "skills" / "annotation-everything"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), self.copy.resolve())
+            self.assertTrue((link / "SKILL.md").is_file())
+
+    def test_upgrade_from_legacy_evals_copy_blocks_modified_or_unknown_evals(self):
+        legacy = self.write_legacy_install()
+        sample = self.copy / "evals" / "discovery-cases.json"
+        original = sample.read_bytes()
+        self.bump_repo_version("9.9.9")
+
+        sample.write_bytes(original + b"\nlocally edited\n")
+        p = self.run_repo_ae("upgrade", "--locale", "en")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("local", p.stderr.lower())
+        self.assertEqual(sample.read_bytes(), original + b"\nlocally edited\n", "被改过的旧样例不静默覆盖")
+        self.assertTrue((self.copy / "evals").is_dir())
+        sample.write_bytes(original)
+
+        unknown = self.copy / "evals" / "user-kept" / "SKILL.md"
+        unknown.parent.mkdir(parents=True)
+        unknown.write_text("user unknown skill", encoding="utf-8")
+        p = self.run_repo_ae("upgrade", "--locale", "en")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("local", p.stderr.lower())
+        self.assertEqual(unknown.read_text(encoding="utf-8"), "user unknown skill", "evals 下未知文件不静默清除")
+        shutil.rmtree(unknown.parent)
+
+        sample.unlink()
+        p = self.run_repo_ae("upgrade", "--locale", "en")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("local", p.stderr.lower())
+        self.assertFalse(sample.exists(), "本地删除受管理样例同样按本地改动拦截")
+        self.assertEqual(
+            json.loads((self.copy / RECORD_NAME).read_text(encoding="utf-8"))["version"], legacy["version"]
+        )
+        self.assertFalse((self.copy / "upgrade-marker.txt").exists())
+
+    def test_reinstall_from_legacy_evals_copy_removes_samples(self):
+        self.write_legacy_install()
+        self.bump_repo_version("9.9.8")
+        p = self.run_repo_ae("install")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assert_install_clean()
+
+    def test_upgrade_blocks_unexpected_evals_added_to_new_record_copy(self):
+        self.assertEqual(self.run_repo_ae("install").returncode, 0)
+        extra = self.copy / "evals" / "local-note.txt"
+        extra.parent.mkdir()
+        extra.write_text("unexpected local file", encoding="utf-8")
+        self.bump_repo_version("9.9.9")
+        p = self.run_repo_ae("upgrade", "--locale", "en")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("local", p.stderr.lower())
+        self.assertEqual(extra.read_text(encoding="utf-8"), "unexpected local file")
 
     def test_upgrade_updates_clean_copy_and_preserves_review_and_ledger_data(self):
         self.assertEqual(self.run_repo_ae("install", "--locale", "en").returncode, 0)

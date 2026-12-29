@@ -448,6 +448,8 @@ def copy_tracked_skill(release: Path, stage: Path) -> None:
         relative = Path(name[len(prefix) :])
         if relative.is_absolute() or ".." in relative.parts:
             raise UpdateError("cli.update.badRelease")
+        if relative.parts and relative.parts[0] in content_manifest.TOP_LEVEL_EXCLUDED_DIRS:
+            continue
         source = release / name
         if source.is_symlink() or not source.is_file():
             raise UpdateError("cli.update.badRelease")
@@ -491,8 +493,8 @@ def install_release(copy: Path, record: dict, release: Path, tag: str, commit: s
         previous = Path(record["repo"]) / "skill" / SKILL
         if not previous.is_dir():
             raise UpdateError("cli.update.modified", latest=tag[1:])
-        expected = content_manifest.snapshot(previous)
-    if content_manifest.snapshot(copy) != expected:
+        expected = content_manifest.snapshot(previous, include_evals=True)
+    if not content_manifest.matches_installed_tree(copy, expected):
         raise UpdateError("cli.update.modified", latest=tag[1:])
 
     temp = Path(tempfile.mkdtemp(prefix=".ae-update-", dir=copy.parent))
@@ -513,7 +515,7 @@ def install_release(copy: Path, record: dict, release: Path, tag: str, commit: s
         }
         updated.pop("files", None)
         (stage / RECORD).write_text(json.dumps(updated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        if content_manifest.snapshot(copy) != expected:
+        if not content_manifest.matches_installed_tree(copy, expected):
             raise UpdateError("cli.update.modified", latest=tag[1:])
         # 一旦开始交换就保留临时目录：它可能持有旧副本及并发写入的内容。
         exchange_started = True
@@ -522,7 +524,7 @@ def install_release(copy: Path, record: dict, release: Path, tag: str, commit: s
             old_tree = content_manifest.snapshot(stage)
         except OSError:
             raise UpdateError("cli.update.concurrentChanges", path=stage, latest=tag[1:]) from None
-        if old_tree != expected:
+        if old_tree != content_manifest.without_evals(expected):
             raise UpdateError("cli.update.concurrentChanges", path=stage, latest=tag[1:])
     finally:
         if not exchange_started:

@@ -88,7 +88,45 @@ def missing_required(root: Path) -> list[str]:
     return [name for name in REQUIRED_FILES if not (root / name).is_file() or (root / name).is_symlink()]
 
 
-def snapshot(root: Path) -> dict:
+# 正式安装与更新排除的顶层目录：只按传入技能根下的顶层路径排除，不波及嵌套同名目录。
+TOP_LEVEL_EXCLUDED_DIRS = ("evals",)
+
+
+def _excluded_key(rel: str) -> bool:
+    return rel.split("/", 1)[0] in TOP_LEVEL_EXCLUDED_DIRS
+
+
+def snapshot(root: Path, include_evals: bool = False) -> dict:
+    """目录内容快照；默认排除顶层 evals/（与正式分发一致），include_evals=True 时保留。
+
+    只跳过传入 root 直属的 evals 条目；若 root 本身就是 evals/ 目录，其内部照常登记。
+    """
+    return _snapshot(root, include_evals)
+
+
+def without_evals(tree: dict) -> dict:
+    """去掉快照或安装记录 tree 里顶层评测目录的条目，统一两侧的分发范围口径。"""
+    return {key: value for key, value in tree.items() if not _excluded_key(key)}
+
+
+def matches_installed_tree(root: Path, expected: dict) -> bool:
+    """核对安装副本与安装记录 tree 是否一致，同时保护旧副本里的 evals/ 本地改动。
+
+    非评测部分在两侧同时剔除 evals 条目后精确比对。评测部分：旧记录登记过 evals/ 时，
+    要求磁盘上的 evals/ 与旧记录完全一致（无本地修改、删除或混入未知文件）才允许退出；
+    记录不含 evals/ 时，副本里也不得多出 evals/ 内容。
+    """
+    actual = _snapshot(root, True)
+    if without_evals(actual) != without_evals(expected):
+        return False
+    expected_evals = {key: value for key, value in expected.items() if _excluded_key(key)}
+    actual_evals = {key: value for key, value in actual.items() if _excluded_key(key)}
+    if expected_evals:
+        return actual_evals == expected_evals
+    return not actual_evals
+
+
+def _snapshot(root: Path, include_evals: bool) -> dict:
     result = {".": ["dir", stat.S_IMODE(root.stat().st_mode)]}
 
     def visit(directory: Path) -> None:
@@ -96,6 +134,8 @@ def snapshot(root: Path) -> dict:
             for item in sorted(items, key=lambda entry: entry.name):
                 path = Path(item.path)
                 rel = path.relative_to(root).as_posix()
+                if not include_evals and _excluded_key(rel):
+                    continue
                 if rel == ".install-record.json" or item.name == ".DS_Store":
                     continue
                 if item.is_symlink():

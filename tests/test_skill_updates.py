@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from unittest import mock
 
 _POSIX_AUTO_UPDATE = unittest.skipIf(os.name == "nt", "Windows 首期不执行自动原地更新")
@@ -21,6 +23,12 @@ _POSIX_AUTO_UPDATE = unittest.skipIf(os.name == "nt", "Windows 首期不执行�
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = "annotation-everything"
+EVAL_SKILL_ENTRIES = (
+    "evals/align-navigation-visual-external/files/installed-skills/synthetic-brief-kit/SKILL.md",
+    "evals/generate-method-specified/files/installed-skills/synthetic-brief-kit/SKILL.md",
+    "evals/generate-method-external-gaps/files/installed-skills/synthetic-brief-lite/SKILL.md",
+    "evals/english-apply-and-stop/files/installed-skills/synthetic-script-scope/SKILL.md",
+)
 sys.path.insert(0, str(ROOT))
 import host_isolation  # noqa: E402
 
@@ -184,6 +192,115 @@ class SkillUpdateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("local changes", result.stderr)
         self.assertEqual(local.read_text(encoding="utf-8"), "keep local changes")
+        self.assertEqual((self.copy / "release-marker.txt").read_text(encoding="utf-8"), "0.9.0")
+
+    def _load_manifest(self):
+        spec = importlib.util.spec_from_file_location(
+            f"ae_update_cm_{uuid.uuid4().hex}", self.copy / "scripts" / "content_manifest.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _write_legacy_evals_state(self) -> dict:
+        """在副本里放回旧版安装的 evals/ 与含 evals/ 键的 tree（运行新 update.py）。"""
+        source_evals = self.repo / "skill" / SKILL / "evals"
+        shutil.copytree(source_evals, self.copy / "evals", dirs_exist_ok=True)
+        record_path = self.copy / ".install-record.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["tree"] = self._load_manifest().snapshot(self.copy, include_evals=True)
+        record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue((self.copy / "evals").is_dir())
+        self.assertTrue(any(key == "evals" or key.startswith("evals/") for key in record["tree"]))
+        return record
+
+    def _assert_updated_clean(self, expected_version: str):
+        self.assertEqual((self.copy / "release-marker.txt").read_text(encoding="utf-8"), expected_version)
+        self.assertFalse((self.copy / "evals").exists(), "更新后正式副本不含 evals/")
+        skill_md = sorted(p.relative_to(self.copy).as_posix() for p in self.copy.rglob("SKILL.md"))
+        self.assertEqual(skill_md, ["SKILL.md"], "更新后副本递归枚举 SKILL.md 只有正式根入口")
+        for rel in EVAL_SKILL_ENTRIES:
+            self.assertFalse((self.copy / rel).exists(), f"副本不含评测入口 {rel}")
+        record = json.loads((self.copy / ".install-record.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["version"], expected_version)
+        self.assertFalse(any(k == "evals" or k.startswith("evals/") for k in record["tree"]))
+        cm = self._load_manifest()
+        self.assertEqual(cm.missing_required(self.copy), [])
+        self.assertTrue(cm.matches_installed_tree(self.copy, record["tree"]))
+        source_root = self.repo / "skill" / SKILL
+        self.assertTrue((source_root / "evals").is_dir(), "源码仓库 evals/ 保留")
+        for rel in EVAL_SKILL_ENTRIES:
+            self.assertTrue((source_root / rel).is_file(), f"源码评测样例 {rel} 保留")
+
+    @_POSIX_AUTO_UPDATE
+    def test_auto_update_excludes_evals_from_tracked_release(self):
+        tracked = self.git("-C", str(self.repo), "ls-files", f"skill/{SKILL}/evals").stdout.splitlines()
+        self.assertTrue(tracked, "合成 release 的 git ls-files 确实跟踪 evals/ 文件")
+        nested = self.repo / "skill" / SKILL / "references" / "evals" / "keep.txt"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("nested keep", encoding="utf-8")
+        self.publish("0.10.0")
+
+        result = self.run_command(self.copy / "scripts" / "update.py", "auto", "--locale", "en")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("0.10.0", result.stdout)
+        self._assert_updated_clean("0.10.0")
+        self.assertEqual((self.copy / "references" / "evals" / "keep.txt").read_text(encoding="utf-8"), "nested keep")
+
+    @_POSIX_AUTO_UPDATE
+    def test_auto_update_from_legacy_evals_record_retires_unmodified_samples(self):
+        self._write_legacy_evals_state()
+        future = self.repo / "skill" / SKILL / "evals" / "future-release-case" / "SKILL.md"
+        future.parent.mkdir(parents=True)
+        future.write_text("future eval skill", encoding="utf-8")
+        self.publish("0.10.0")
+
+        result = self.run_command(self.copy / "scripts" / "update.py", "now", "--locale", "en")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("0.10.0", result.stdout)
+        self.assertEqual(result.stderr, "", "旧样例未修改时更新与交换后自校验均不误报")
+        self._assert_updated_clean("0.10.0")
+        self.assertTrue(future.is_file(), "release 来源里的新增评测仍留在仓库")
+
+    @_POSIX_AUTO_UPDATE
+    def test_auto_update_protects_modified_or_unknown_legacy_evals(self):
+        self._write_legacy_evals_state()
+        self.publish("0.10.0")
+        sample = self.copy / "evals" / "discovery-cases.json"
+        original = sample.read_bytes()
+
+        sample.write_bytes(original + b"\nuser modified eval\n")
+        result = self.run_command(self.copy / "scripts" / "update.py", "now", "--locale", "en")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("local changes", result.stderr)
+        self.assertEqual(sample.read_bytes(), original + b"\nuser modified eval\n", "本地改过的旧样例不静默清除")
+        self.assertTrue((self.copy / "evals").is_dir())
+        sample.write_bytes(original)
+
+        unknown = self.copy / "evals" / "user-extra" / "SKILL.md"
+        unknown.parent.mkdir(parents=True)
+        unknown.write_text("user extra skill", encoding="utf-8")
+        result = self.run_command(self.copy / "scripts" / "update.py", "now", "--locale", "en")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("local changes", result.stderr)
+        self.assertEqual(unknown.read_text(encoding="utf-8"), "user extra skill", "evals 下未知文件保留")
+        record = json.loads((self.copy / ".install-record.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["version"], "0.9.0")
+
+    @_POSIX_AUTO_UPDATE
+    def test_auto_update_blocks_unexpected_evals_added_to_new_install(self):
+        extra = self.copy / "evals" / "local-only.txt"
+        extra.parent.mkdir()
+        extra.write_text("keep local eval file", encoding="utf-8")
+        self.publish("0.10.0")
+
+        result = self.run_command(self.copy / "scripts" / "update.py", "now", "--locale", "en")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("local changes", result.stderr)
+        self.assertEqual(extra.read_text(encoding="utf-8"), "keep local eval file")
         self.assertEqual((self.copy / "release-marker.txt").read_text(encoding="utf-8"), "0.9.0")
 
     @_POSIX_AUTO_UPDATE

@@ -148,6 +148,8 @@ LINK_AGENTS = ("codex", "claude-code") + tuple(name for name, _parts in _SKILL_R
 EXCLUDED_DIRS = {"__pycache__"}
 EXCLUDED_NAMES = {".DS_Store"}
 EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
+# 技能根下的顶层排除目录：评测用例只留在仓库，不进入正式安装副本与分发指纹
+EXCLUDED_TOP_LEVEL_DIRS = {"evals"}
 
 # 体检的级别与类别（文字即对用户的输出，勿改为英文）
 LEVEL_PASS, LEVEL_WARN, LEVEL_FAIL = "通过", "警告", "失败"
@@ -571,8 +573,11 @@ def copy_skill(src: Path, dst: Path) -> None:
 
     def ignore(directory, names):
         kept = []
+        at_root = Path(directory) == Path(src)
         for name in names:
             path = Path(directory) / name
+            if at_root and name in EXCLUDED_TOP_LEVEL_DIRS:
+                continue
             if path.is_dir() and name in EXCLUDED_DIRS:
                 continue
             suffix = Path(name).suffix
@@ -961,7 +966,7 @@ def cmd_upgrade(args) -> int:
         if not isinstance(expected, dict):
             print(T("cli.ae.upgrade.unverifiedCopy", path=dst, command=install_fix(repo, target)), file=sys.stderr)
             return 1
-        if manifest_mod.snapshot(dst) != expected:
+        if not manifest_mod.matches_installed_tree(dst, expected):
             print(T("cli.ae.upgrade.modified", path=dst), file=sys.stderr)
             return 1
 
@@ -1184,7 +1189,9 @@ def install_fix(repo: Optional[Path], target: Optional[Path] = None) -> str:
 
 
 def _excluded_rel(rel: Path) -> bool:
-    """比对时忽略的相对路径：缓存文件与安装记录（后者只存在于副本）。"""
+    """比对时忽略的相对路径：顶层评测目录、缓存文件与安装记录（后者只存在于副本）。"""
+    if rel.parts and rel.parts[0] in EXCLUDED_TOP_LEVEL_DIRS:
+        return True
     if EXCLUDED_DIRS.intersection(rel.parts[:-1]):
         return True
     return rel.name in EXCLUDED_NAMES or rel.suffix in EXCLUDED_SUFFIXES or rel.as_posix() == RECORD_NAME
