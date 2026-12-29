@@ -17,7 +17,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "skill/annotation-everything/scripts"), str(ROOT / "fixtures/docx")]
@@ -73,6 +73,35 @@ class TaskpaneInteractionTests(unittest.TestCase):
 
     def test_overlapping_or_unreadable_threads_keep_suggestions_pending_and_separate_ranges_can_be_edited(self):
         self.exercise_pane()
+
+
+def review_server(review):
+    import word_taskpane
+
+    server = serve.ReviewServer(review, 0, log_to_file=False)
+    if server.port != word_taskpane.PORT:
+        return server
+    # 临时端口可能撞上窗格固定端口。先绑定另一个，再释放冲突端口，避免再次抽中。
+    with server:
+        return serve.ReviewServer(review, 0, log_to_file=False)
+
+
+class ReviewServerFixtureTests(unittest.TestCase):
+    def test_review_holds_the_taskpane_port_until_another_is_bound(self):
+        import word_taskpane
+
+        reserved = MagicMock(port=word_taskpane.PORT)
+        replacement = MagicMock(port=word_taskpane.PORT + 1)
+
+        def allocate():
+            yield reserved
+            reserved.__exit__.assert_not_called()
+            yield replacement
+
+        with patch.object(serve, "ReviewServer", side_effect=allocate()):
+            self.assertIs(review_server(Path("synthetic")), replacement)
+        reserved.__exit__.assert_called_once()
+        replacement.__exit__.assert_not_called()
 
 
 @unittest.skipUnless(shutil.which("openssl"), "HTTPS test certificate requires openssl")
@@ -143,7 +172,7 @@ class TaskpaneTests(unittest.TestCase):
         nid = notes_store.load(review)["notes"][0]["id"]
         if session:
             wakeup.bind_wait(review, "Codex", session)
-        server = serve.ReviewServer(review, 0, log_to_file=False)
+        server = review_server(review)
         ledger.claim_port(rid, review, server.port)
         serve.write_status(server)
         self.start(server)
@@ -657,6 +686,15 @@ class TaskpaneTests(unittest.TestCase):
             self.request(route + "observe", dict(base, status="unexecuted", after=None, permit=""))[0], 409
         )
         self.assertEqual(self.request(route + "plan", dict(identity, items=[self.nid]))[0], 409)
+
+    def test_binding_rejects_a_review_on_the_taskpane_port(self):
+        import word_taskpane
+
+        with (
+            patch.object(word_taskpane, "PORT", ledger.get(self.rid)["port"]),
+            self.assertRaisesRegex(word_taskpane.Refused, "review-unavailable"),
+        ):
+            word_taskpane.Binding(self.review, self.file)
 
     def test_reserved_port_is_left_available_for_its_existing_owner(self):
         import word_taskpane
