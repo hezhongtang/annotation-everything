@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Optional
 
 SCHEMA = "ae-verify-selection/1"
-STRATEGY_VERSION = 23
+STRATEGY_VERSION = 24  # pptx-review 规则纳入 pptx_powerpoint.py 与两个新测试文件
 
 # 覆盖映射的环境变量（只记「用了覆盖」这个事实，路径不进记录）
 OVERRIDE_ENV = "AE_SELECTION_MAP"
@@ -147,6 +147,7 @@ SELECTION_RULES = (
             "tests/test_report_check_deliverables.py",
             "tests/test_docx_review.py",
             "tests/test_docx_anchor.py",
+            "tests/test_build_commit.py",
         ),
         scenarios=(
             "full-check",
@@ -181,6 +182,7 @@ SELECTION_RULES = (
             "tests/test_report_alignment.py",
             "tests/test_docx_review.py",
             "tests/test_docx_anchor.py",
+            "tests/test_build_commit.py",
         ),
         scenarios=(ALL_SCENARIOS,),
         serve_check=True,
@@ -249,11 +251,13 @@ SELECTION_RULES = (
             "skill/annotation-everything/scripts/pptx_reader.py",
             "skill/annotation-everything/scripts/pptx_report.py",
             "skill/annotation-everything/scripts/pptx_edit.py",
+            "skill/annotation-everything/scripts/pptx_powerpoint.py",
             "fixtures/pptx/",
         ),
         selectors=(
             "tests/test_pptx_reader.py",
             "tests/test_pptx_report.py",
+            "tests/test_pptx_powerpoint.py",
             "tests/test_pptx_annotations.py",
             "tests/test_pptx_remap.py",
             "tests/test_pptx_edit.py",
@@ -263,6 +267,7 @@ SELECTION_RULES = (
         ),
         scenarios=("pptx-review",),
         why="PPTX 读取、构建、回写与合成样例：包读取、能力矩阵、渲染诊断、幻灯片定位、重映射与白名单回写由 PPT 用例覆盖；"
+        "PowerPoint 导出协议与失败清理由假 osascript 覆盖；"
         "浏览器场景钉住直接审阅、元素/文本/区域批注、只读元素、旧服务阻断与改后重建（服务安全自检由 pr 门禁覆盖）",
     ),
     SelectionRule(

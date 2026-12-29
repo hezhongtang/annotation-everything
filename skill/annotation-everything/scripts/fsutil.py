@@ -9,9 +9,11 @@ import hashlib
 import os
 import re
 import shlex
+import signal
 import stat
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -73,6 +75,39 @@ def atomic_write_bytes(path: Path, data: bytes, *, prefix: str) -> None:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
         raise
+
+
+class deferred_interrupts:
+    """把 Ctrl+C 推迟到块结束：清理与恢复过程先做完，再响应第二次、第三次按键。
+
+    进入时已有异常在传播（在 finally 或 except 里调用），块结束后只传播那个异常，不补发
+    KeyboardInterrupt，最初的失败原因不被盖掉。非主线程改不了信号处理，按原样执行。"""
+
+    def __init__(self) -> None:
+        self._pending: list[int] = []
+        self._previous = None
+        self._installed = False
+        self._in_flight = False
+
+    def _defer(self, signum, frame) -> None:
+        self._pending.append(signum)
+
+    def __enter__(self) -> "deferred_interrupts":
+        self._in_flight = sys.exc_info()[1] is not None
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGINT"):
+            # 先看清现在装的是谁。不是从 Python 装上的处理器，getsignal 给 None，装不回去，就不接管
+            self._previous = signal.getsignal(signal.SIGINT)
+            if self._previous is not None:
+                signal.signal(signal.SIGINT, self._defer)
+                self._installed = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self._installed:
+            signal.signal(signal.SIGINT, self._previous)  # 就是在 __enter__ 里看到的那个处理器
+        if exc_type is None and self._pending and not self._in_flight:
+            raise KeyboardInterrupt
+        return False
 
 
 def _win_lock_api():

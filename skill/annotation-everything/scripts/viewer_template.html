@@ -1416,6 +1416,8 @@ function renderPptx(){if(!PPTX)return;
   const renderer=PPTX.renderer||{};
   const parts=[renderer.source==="external-pdf"
     ? tMsg("build.pptx.externalPdf",{pages:renderer.pages})
+    : renderer.source==="powerpoint"
+    ? tMsg("build.pptx.powerpoint",{pages:renderer.pages})
     : tMsg("viewer.pptx.rendered",{tool:renderer.tool||"LibreOffice",pages:renderer.pages||0})];
   if(renderer.stale)parts.unshift(tMsg("build.pptx.stalePdf"));
   const unv=PPTX.unverified||[];

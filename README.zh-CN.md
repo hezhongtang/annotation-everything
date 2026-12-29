@@ -39,7 +39,7 @@ README 随 `main` 分支更新；自动更新只安装正式版本标签。升�
 - **交付前核对板块导航**。多事项审阅可以要求必须有板块，还可核对数量和名称。分组不符合要求时停止构建，保留上次的审阅页面。
 - **Word 文档直接审阅**：`.docx` 不用先转 HTML，按 Word 保存的原分页和页面方向生成对照页；分页可信度与只能近似显示的结构在页面和命令行都标明；批注记录所在段落和文字位置，Word 重排后重建对照页，批注仍跟着原段落。支持的纯文字删除／替换可按批次或批注回写 `.docx`，先校验和备份，再原子替换；只读结构会说明限制。
 - **桌面 Word 原页审阅**。在支持 WordApi 1.6 的 macOS Word 中连接新建或已有的 DOCX 审阅，Mac 16.115.2 已实测开发侧载，Windows 入口待真机验收。在原页选中文字交给 Agent，可填写附言。窗格只附上勾选的 Word 批注。发表和回复批注在 Word 的「审阅 → 批注」中操作。窗格按批次显示 Agent 说明与建议。勾选建议并预检全部所选项，再在原页写为修订。重连后逐项核对 Word 原生修订。建议若与原有 Word 批注交叠，侧栏保留建议，Mac 实测原 Word 批注和回复都在。[从 skill 打开与重连](skill/annotation-everything/references/word-native.zh-CN.md) · [原型实测步骤](docs/word-taskpane-prototype.md) · [收件人验收矩阵](docs/word-recipient-acceptance.md)
-- **PPT 演示文稿直接审阅**。每张幻灯片对应一页，保留原始尺寸、方向与顺序，页名优先取幻灯片标题。默认用 LibreOffice 与 Poppler 以 150 DPI 渲染。要按 PowerPoint 或 WPS 的排版审阅，可用 `--pptx-pdf` 指定导出的 PDF，此时只需 Poppler。只改 PPTX 后重建，横幅会提醒画面可能过期。元素、定位与回写仍使用 PPTX。演讲者备注进入讲稿侧。在幻灯片下方的「元素文本」区拖选文字，批注保留元素身份、段落和字符偏移。点和区域使用归一化坐标，重建和重排后批注按幻灯片键跟随。图表、SmartArt、图片、组合内部和媒体等只读元素可选可批注。支持的修改经过整组预检，先存 0600 快照再原子替换。交付前仍需检查字体证据并逐页核对画面。[查看文本选择示例](docs/assets/pptx-text.zh.png)。
+- **PPT 演示文稿直接审阅**。每张幻灯片对应一页，保留原始尺寸、方向与顺序，页名优先取幻灯片标题。默认用 LibreOffice 与 Poppler 以 150 DPI 渲染。要按 PowerPoint 或 WPS 的排版审阅，可用 `--pptx-pdf` 指定导出的 PDF，此时只需 Poppler；只改 PPTX 后重建，横幅会提醒画面可能过期。macOS 上装有 Microsoft PowerPoint 时，还可在征得审阅人同意后用 `--pptx-renderer powerpoint` 由 AE 打开 PowerPoint 导出，重建时 PPTX 有变就自动重新导出，没变则复用。元素、定位与回写仍使用 PPTX。演讲者备注进入讲稿侧。在幻灯片下方的「元素文本」区拖选文字，批注保留元素身份、段落和字符偏移。点和区域使用归一化坐标，重建和重排后批注按幻灯片键跟随。图表、SmartArt、图片、组合内部和媒体等只读元素可选可批注。支持的修改经过整组预检，先存 0600 快照再原子替换。交付前仍需检查字体证据并逐页核对画面。[查看文本选择示例](docs/assets/pptx-text.zh.png)。
 - **按帧和片段审阅视频**。可以直接批注本地 MP4，也可以从 Remotion 或 HyperFrames 工程开始。把选中的意见交给接收会话，改稿后从原批注对照前后画面、分别试听片段，再逐条通过或写明理由退回。也可勾选已核对的条目批量通过，通过后不可撤销。加载失败时，点击「重新加载成片」或从批注再次跳转即可重试。[视频操作与验收记录](docs/video-acceptance.zh-CN.md)。
 - **一键交给 Agent 改稿**：批注自动保存。绑定接收会话后，显式提交这一批意见，Agent 同步修改报告和讲稿、重建对照页，并逐条记录处理结果。
 - **按需要检查和复核**：可选择全量勾稽，检查数字、口径和前后表述；也可先初改再复核，或停在待复核，由审阅人决定是否定稿。
@@ -160,6 +160,7 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 | `verify.py plan` / `run` / `report` | 仓库根目录的统一验证入口：`plan` 解释将执行哪些组与命令，不启动测试（`plan --phase development` 还给出当前改动选测建议与回退原因）；`run` 执行并把结构化记录和原始日志写进 `.verify/`（已忽略），默认影子模式记录选测建议与完整检查的对照，并把当前仍有效的通过证据跨阶段引用给后续阶段（`--no-reuse` 强制全部重跑）；`report` 只读记录并展示证据链。组有 `unit`（完整单元）、`unit-related`（显式指定的相关单元，自动附带 `tests/test_i18n_catalog_contract.py` 的全局词典一致性契约）、`browser`（完整浏览器）、`serve-check`（服务安全自检）、`lint`（锁定 `ruff==0.17.5` 的全仓只读静态与格式检查；复现命令 `python3 verify.py _lint-runner` 依次执行 `ruff check .` 和 `ruff format --check .`，任一项失败返回 `1`）、`all`（按 `unit` → `serve-check` → `browser` 顺序执行）。字段契约见 [docs/verify/record-contract.md](docs/verify/record-contract.md)，选测策略见 [docs/verify/selection-strategy.md](docs/verify/selection-strategy.md) |
 | `build_viewer.py --report … [--script …] --out 审阅目录` | 从 HTML、DOCX、PPTX、本地 MP4 或单引擎视频工程生成对照页，文档可附讲稿。`--rebuild 审阅目录` 按上次记录的参数重新生成；`--locale auto`、`zh-CN` 或 `en` 设定界面语言，省略时新审阅保持中文，重建沿用已保存的选择 |
 | `build_viewer.py --report 演示.pptx --pptx-pdf 画面.pdf --out 演示审阅` | 用导出的 PDF 提供画面。`--rebuild 演示审阅` 沿用原 PDF，可加 `--pptx-pdf 新画面.pdf` 更换文件。页数或宽高比不符时停止构建。 |
+| `build_viewer.py --report 演示.pptx --pptx-renderer powerpoint --out 演示审阅` | macOS 上由本机 PowerPoint 导出画面（需先征得审阅人同意，会打开 PowerPoint）。`--rebuild` 沿用该来源：PPTX 变了自动重新导出，没变则复用；改回默认画面用 `--pptx-renderer libreoffice`。 |
 | `build_viewer.py … --require-sections` | 新建和重建时核对推断或指定的板块。用 `--expect-section-count N` 指定数量，或重复使用 `--expect-section 名称` 按导航顺序列出全部名称。`--no-sections` 清除已存检查。 |
 | `video_engines.py inspect PROJECT` / `build_viewer.py --report PROJECT --video-composition ENTRY --out REVIEW` | 列出可用合成，从选定入口开始审阅。`--reuse-movie PATH` 确认已有成片，`--no-reuse` 要求重新渲染 |
 | `notes.py video-receipt REVIEW --seq N --review-id ID --receipt-id KEY --receipt FILE --movie CUT.mp4` | 登记新成片，按原批注交回处理结果。未收到回执响应时，用原标识重试。补交修好的成片时换用新标识。渲染失败时用 `--render-error REASON` 记录原因 |
@@ -561,6 +562,7 @@ skill/annotation-everything/       技能本体，安装时整体复制
 │   ├── word_revisions.py          所选 Word 修订、逐项写入许可与原生回读
 │   ├── pptx_reader.py             PPTX 包安全读取：OOXML 元素模型、能力矩阵与幻灯片身份
 │   ├── pptx_report.py             PPTX 对照页构建，Poppler 渲染 LibreOffice 输出或外部 PDF，记录字体证据
+│   ├── pptx_powerpoint.py         用本机 PowerPoint 导出 PPTX 画面：容器内副本、按唯一名导出、失败时先关后删
 │   ├── pptx_edit.py               回写 PPTX 文本、备注与白名单几何/样式：预检、快照与原子替换
 │   ├── pptx_build.py              内置 PPTX 制作器：按 ae-pptx-deck/1 规格确定性写出可编辑文稿（版式、主题、章节、原生图表、备注）
 │   ├── pptx_check.py              生成类 PPTX 的文件层检查：部件、关系、版式、图表结构与章节
@@ -620,6 +622,8 @@ tests/test_pptx_check.py           PPTX 文件层检查与合成反例（关系�
 tests/test_pptx_render.py          假工具下的渲染探测：缺失诊断与清单哈希绑定
 tests/test_report_check_deliverables.py  额外交付判定：哈希绑定、页面覆盖、跨格式一致性与实测披露
 tests/test_pptx_report.py          PPTX 页名、画面来源、重建提示、字体证据与格式路由
+tests/test_pptx_powerpoint.py      PowerPoint 导出协议、失败清理、来源切换、发现提示与重建复用（假 osascript）
+tests/test_build_commit.py         构建提交保护：提交点前失败或 Ctrl+C 时恢复对照页、清单与导出缓存，批注不动
 tests/test_pptx_annotations.py     PPTX 幻灯片定位：存储契约与整页/元素/文本/点/区域字段
 tests/test_pptx_remap.py           PPTX 重建重映射、批注交换与演讲者备注处理
 tests/test_pptx_edit.py            PPTX 文本与备注回写、字节保留、写前闸门与命令行

@@ -1,8 +1,9 @@
 """PPTX 直接构建：安全读取层（pptx_reader）+ 本机渲染 + 字体证据 → 对照页 parts。
 
 源 PPTX 始终是事实源：结构、定位与回写能力只来自 OOXML 元素模型；渲染图是
-显示产物，不进入任何回写依据。Poppler 读取外部 PDF 或本机 LibreOffice 的输出，工具
-缺失、执行失败、超时、页数不符或输出为空时明确失败，不静默退回纯文本页面。
+显示产物，不进入任何回写依据。Poppler 读取外部 PDF、本机 PowerPoint 导出的 PDF 或本机
+LibreOffice 的输出，工具缺失、执行失败、超时、页数不符或输出为空时明确失败，不静默退回
+纯文本页面或另一种画面来源。
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import tempfile
 from pathlib import Path
 
 import fsutil
+import pptx_powerpoint
 import pptx_reader as pr
 from pptx_render import RENDER_DPI
 import vault
@@ -28,6 +30,8 @@ import vault_reviews
 FORMAT_VERSION = 1
 # 一页幻灯片的 EMU 转 96dpi 舞台像素：1 英寸 = 914400 EMU = 96 px
 EMU_PER_PX = 9525
+# 审阅目录里保存 PowerPoint 导出结果的文件：PPTX 没变时重建直接复用，不再启动 PowerPoint
+POWERPOINT_CACHE = ".pptx-export.pdf"
 
 SOFFICE_TIMEOUT = 180  # 大 deck 的 PDF 转换较慢，超时按分钟计
 RASTER_TIMEOUT = 60
@@ -37,11 +41,15 @@ RENDER_TOOL = "libreoffice+poppler"
 
 class PptxReportError(ValueError):
     """构建不了的 PPTX 报告。code 给本地化诊断用：noRenderer / noRasterizer / convertFailed /
-    rasterFailed / emptyOutput / pageCount / timeout，或 pptx_reader 的错误码原样透传。"""
+    rasterFailed / emptyOutput / pageCount / pdfRatio / timeout，PowerPoint 导出的 powerpointUnsupported /
+    noPowerpoint / noContainer / copyFailed / powerpointDenied / powerpointOpenRefused / powerpointFailed /
+    powerpointPageCount / timeout / sourceOpen / sourceChanged / powerpointLeftOpen，或 pptx_reader 的
+    错误码原样透传。
+    left_open 是没能从 PowerPoint 关闭的临时副本目录。"""
 
-    def __init__(self, code: str, detail: str = ""):
+    def __init__(self, code: str, detail: str = "", *, left_open: str | None = None):
         super().__init__(f"{code}: {detail}" if detail else code)
-        self.code, self.detail = code, detail
+        self.code, self.detail, self.left_open = code, detail, left_open
 
 
 def is_pptx(path: Path) -> bool:
@@ -360,9 +368,35 @@ def _check_page_ratios(images: list[bytes], canvas: dict, long_edge: int) -> Non
             raise PptxReportError("pdfRatio", f"#{n}, PDF {w}×{h}, PPTX {canvas['width']}×{canvas['height']} EMU")
 
 
-def parts(report: Path, pptx_pdf: Path | None = None) -> dict:
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _powerpoint_export(report: Path, cache: Path, prior: dict, fingerprint: str) -> tuple[bytes, bool]:
+    """PowerPoint 来源的画面 PDF 与「是否复用了上次的导出」。
+
+    上次确实由 PowerPoint 导出、配对的仍是这份 PPTX、缓存内容与记录的指纹一致，三者都成立才复用；
+    否则重新导出。缓存缺失或被改动按重新导出处理，画面始终来自 PowerPoint 的实际输出。
+    """
+    if prior.get("source") == "powerpoint" and prior.get("pairedPptxFingerprint") == fingerprint and cache.is_file():
+        try:
+            data = cache.read_bytes()
+        except OSError:
+            data = b""
+        if data and _digest(data) == prior.get("pdfFingerprint"):
+            return data, True
+    try:
+        return pptx_powerpoint.export(report), False
+    except pptx_powerpoint.PowerpointError as exc:
+        raise PptxReportError(exc.code, exc.detail or report.name, left_open=exc.left_open) from None
+
+
+def parts(report: Path, pptx_pdf: Path | None = None, *, powerpoint: dict | None = None) -> dict:
     """PPTX → {"title", "css", "pages", "meta"}；渲染与字体证据在内部分别经过
-    render_slides / font_evidence（可受控替换）。输入错误抛 PptxReportError。"""
+    render_slides / font_evidence（可受控替换）。画面来源三选一：默认 LibreOffice；pptx_pdf 是
+    外部 PDF；powerpoint = {"cache": 缓存路径, "prior": 上一版 renderer} 时由本机 PowerPoint
+    导出（走 pptx_powerpoint.export），meta["_pdf"] 是需要调用方写入缓存的新导出（复用时为 None）。
+    输入错误抛 PptxReportError。"""
     report = Path(report)
     try:
         model = pr.read(report)
@@ -374,19 +408,35 @@ def parts(report: Path, pptx_pdf: Path | None = None) -> dict:
     renderer = {"source": "libreoffice", "tool": RENDER_TOOL, "pages": len(slides), "status": "ok"}
     with tempfile.TemporaryDirectory(prefix="ae-pptx-render-", dir=temp_root) as raw:
         workdir = Path(raw)
-        if pptx_pdf is None:
+        if pptx_pdf is None and powerpoint is None:
             images = render_slides(report, workdir)
             pdf = _rendered_pdf(workdir, report.stem)
         else:
             pdf = workdir / "source.pdf"
-            renderer.update(source="external-pdf", tool="poppler", pdfFingerprint=_stage_pdf(pptx_pdf, pdf))
+            if powerpoint is not None:
+                data, reused = _powerpoint_export(
+                    report, powerpoint["cache"], powerpoint.get("prior") or {}, model["fingerprint"]
+                )
+                pdf.write_bytes(data)
+                renderer.update(
+                    source="powerpoint",
+                    tool="powerpoint+poppler",
+                    pdfFingerprint=_digest(data),
+                    pairedPptxFingerprint=model["fingerprint"],
+                    stale=False,
+                    reused=reused,
+                )
+            else:
+                renderer.update(source="external-pdf", tool="poppler", pdfFingerprint=_stage_pdf(pptx_pdf, pdf))
             env = vault_reviews.subprocess_temp_env(workdir) if temp_root is not None else None
             # 不按 PDF 自报的纸张大小分配像素。多取一页即可发现额外页。
             long_edge = math.ceil(max(canvas["width"], canvas["height"]) * RENDER_DPI / 914400)
             images = _rasterize(pdf, workdir, env, "-scale-to", str(long_edge), "-l", str(len(slides) + 1))
         if len(images) != len(slides):
-            raise PptxReportError("pageCount", f"rendered={len(images)} slides={len(slides)}")
-        if pptx_pdf is not None:
+            # PowerPoint 导出 PDF 时不包含隐藏幻灯片，含隐藏页的稿件到这里就停下；提示直接说出这个原因
+            code = "powerpointPageCount" if powerpoint is not None else "pageCount"
+            raise PptxReportError(code, f"rendered={len(images)} slides={len(slides)}")
+        if pptx_pdf is not None or powerpoint is not None:
             _check_page_ratios(images, canvas, long_edge)
         # 渲染 PDF 留在受控临时目录里供字体证据读取；目录随即清理，产物不落盘到审阅目录
         fonts = font_evidence(report, pdf)
@@ -426,6 +476,8 @@ def parts(report: Path, pptx_pdf: Path | None = None) -> dict:
         ],
         "unverified": ["visual"] + (["fonts"] if fonts.get("warning") or fonts.get("installed") != "ok" else []),
     }
+    if powerpoint is not None:
+        meta["_pdf"] = None if reused else data
     title = pages[0]["title"] if pages else ""
     return {"title": title, "css": "", "pages": pages, "meta": meta}
 

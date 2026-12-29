@@ -1252,11 +1252,15 @@ def _clean_fields(data: dict[str, Any], *, partial: bool) -> dict[str, Any]:
     return out
 
 
-def _commit(review_dir: Path, doc: dict[str, Any], log: dict[str, Any]) -> dict[str, Any]:
+def _commit(
+    review_dir: Path, doc: dict[str, Any], log: dict[str, Any], *, on_written: Callable[[], None] | None = None
+) -> dict[str, Any]:
     doc["rev"] = int(doc.get("rev", 0)) + 1
     doc["updatedAt"] = now_iso()
     doc["version"] = SCHEMA_VERSION
     _atomic_write(review_dir / NOTES_FILE, _dumps(doc, indent=2) + "\n")
+    if on_written is not None:  # notes.json 已落盘：之后的失败不能再按「没写过」处理
+        on_written()
     _append_log(review_dir, {"ts": doc["updatedAt"], "rev": doc["rev"], **log})
     return doc
 
@@ -5107,6 +5111,8 @@ def remap_pages(
     ambiguous: set[str] | None = None,
     docx: dict[str, Any] | None = None,
     pptx: dict[str, Any] | None = None,
+    *,
+    on_written: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """生成对照页时调用：old_keys 是上一版 review.json 的「页码 → 键」，new_pages 是新版的「键 → 页码」。
 
@@ -5121,6 +5127,7 @@ def remap_pages(
     - 有 key 且新版里还在：页码改成新页码；
     - key 在新版里找不到：标 orphan，页码不动，等用户或代理确认。
     返回 {"moved": [...], "orphans": [...], "keyed": n, "docx": [...], "pptx": [按幻灯片定位时需要说明的情况]}。
+    on_written 在 notes.json 落盘后、追加日志前调用：生成器据此判定重映射已经提交，失败时不再回退对照页。
     """
     ambiguous = ambiguous or set()
     result: dict[str, Any] = {"moved": [], "orphans": [], "keyed": 0, "docx": [], "pptx": []}
@@ -5170,5 +5177,6 @@ def remap_pages(
                     "orphans": len(result["orphans"]),
                     "keyed": result["keyed"],
                 },
+                on_written=on_written,
             )
     return result
