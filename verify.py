@@ -2099,7 +2099,9 @@ def cmd_plan(args) -> int:
             "input": {"head": snapshot.get("head"), "fingerprint": snapshot.get("fingerprint")},
             "applicable": applicable,
             "not_applicable": [name for name in selected if name in exempt],
-            "no_reuse": args.no_reuse or bool((selection.get("policy_guard") or {}).get("active")),
+            "no_reuse": args.no_reuse
+            or selected == ["text-trial"]
+            or bool((selection.get("policy_guard") or {}).get("active")),
             "selectors_effective": display_argv(expand_related_selectors(args.selectors)[0]) if args.selectors else [],
             "selected": selected,
             "artifact_dir": ARTIFACT_DIRNAME,

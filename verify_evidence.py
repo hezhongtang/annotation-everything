@@ -338,6 +338,8 @@ def _decide_group(
     name: str, meta: dict, sources: list, general_attempts: list, prefix_of, candidate_order: dict
 ) -> dict:
     """为一个可复用类组挑选最新的合格来源；找不到则给出从紧原因。"""
+    if name == "text-trial":
+        return _run_decision(name, "文本试行需要本次逐文件清单，必须实际执行")
     attempts = list(general_attempts)
     requested = meta.get("selectors_effective") or []
     counter = meta.get("counter")
