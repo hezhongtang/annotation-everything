@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+
+os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")
 
 from tests.test_report_revision import REPORT, SCRIPT, compliant_record, run_check, sha, write_case
 
@@ -117,6 +120,49 @@ class VerificationFlow(unittest.TestCase):
             locale="en",
             rebuild=self.review.exists(),
         )
+
+    def test_show_checks_literal_quotes_only_for_notes_being_edited(self):
+        from contextlib import redirect_stdout
+        import io
+        import notes
+        import notes_store as store
+
+        self.paths["report"].write_bytes(REPORT.replace("贡献主要增量", "贡献主要增量，贡献同期增幅").encode())
+        self.build()
+        for side, quote in (("报告", "贡献"), ("报告", "新开 3 家门店"), ("讲稿", "收入同比增长12%")):
+            store.add(self.review, {"page": 1, "target": side, "text": "核对", "quote": quote})
+        store.handoff_submit(self.review)
+
+        def show(locale):
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(notes.main(["show", str(self.review), "--locale", locale]), 0)
+            return out.getvalue()
+
+        self.assertNotIn("无法逐字唯一定位", show("zh-CN"))
+        store.handoff_claim(self.review)
+        store.add(self.review, {"page": 1, "target": "报告", "text": "另一批", "quote": "尚未接收"})
+        store.handoff_submit(self.review)
+        for locale, warning in (("zh-CN", "无法逐字唯一定位"), ("en", "No unique literal match")):
+            text = show(locale)
+            self.assertEqual(text.count(warning), 2)
+            self.assertIn(warning, text.split("贡献", 1)[1].split("\n- ", 1)[0])
+            self.assertIn(warning, text.split("收入同比增长12%", 1)[1].split("\n- ", 1)[0])
+        self.assertTrue(all(n["status"] == "open" for n in store.load(self.review)["notes"]))
+
+    def test_finish_with_unavailable_source_retains_progress_and_missing_evidence(self):
+        import notes_store as store
+
+        self.verify_initial()
+        self.build()
+        store.handoff_submit(self.review, "检查另一侧", target="review", full_check=True)
+        item = store.handoff_claim(self.review)
+        self.paths["script"].unlink()
+        done = store.handoff_done(self.review, seq=item["seq"], summary="讲稿缺失，待补验")
+        self.assertEqual(done["status"], "drafted")
+        check = done["stages"][-1]["verification"]
+        self.assertFalse(check["deliverable"])
+        self.assertIn("source.missing", check["issues"])
+        self.assertEqual(check["fullCheck"]["status"], "not_run")
 
     def test_rebuild_and_finish_preserve_progress_and_both_originals(self):
         import match
