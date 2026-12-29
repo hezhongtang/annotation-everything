@@ -20,7 +20,7 @@ from xml.etree import ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skill/annotation-everything/scripts"))
 sys.path.insert(0, str(ROOT / "fixtures/docx"))
-os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
+os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")
 _test_user = tempfile.mkdtemp(prefix="ae-test-user-")
 os.environ.setdefault("HOME", _test_user)
 os.environ.setdefault("USERPROFILE", _test_user)
