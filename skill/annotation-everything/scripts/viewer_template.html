@@ -115,10 +115,16 @@ main{flex:1;display:grid;grid-template-columns:var(--ae-rail) var(--ae-sidebar) 
 .pptx-page{display:block;background:#fff}
 .pptx-page img.pptx-render{display:block;width:100%;height:100%;object-fit:contain}
 .pptx-page img.pptx-render::-moz-selection{background:transparent}
-#pptxTextPanel{flex:0 1 auto;max-height:32%;overflow:auto;border-top:1px solid var(--ae-line);padding:var(--ae-space) var(--ae-space-lg);background:var(--ae-panel)}
-#pptxTextPanel[hidden]{display:none}
-#pptxTextPanel h3,#pptxTextPanel h4{font-size:var(--ae-small);margin:0 0 var(--ae-gap-4);user-select:none}
-#pptxTextHint{font-size:var(--ae-small);color:var(--ae-mut);margin:0 0 var(--ae-space);user-select:none}
+#pptxTextPanel{display:flex;flex-direction:column;max-height:32%;border-top:1px solid var(--ae-line);background:var(--ae-panel)}
+#pptxTextPanel[hidden],body.focus-mode #pptxTextPanel{display:none}
+#pptxTextPanel h3{margin:0}
+#pptxTextToggle{display:flex;align-items:center;gap:var(--ae-space);width:100%;padding:var(--ae-gap-6) var(--ae-space-lg);border:0;background:transparent;color:inherit;font-size:var(--ae-small);white-space:nowrap}
+#pptxTextToggle:hover{background:var(--ae-selected)}
+#pptxTextToggle::before{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(-45deg)}
+#pptxTextToggle[aria-expanded=true]::before{transform:rotate(45deg)}
+#pptxTextHint{color:var(--ae-mut);overflow:hidden;text-overflow:ellipsis}
+#pptxTextList{overflow:auto;padding:0 var(--ae-space-lg)}
+#pptxTextPanel h4{font-size:var(--ae-small);margin:0 0 var(--ae-gap-4);user-select:none}
 .pptx-text{padding:var(--ae-space);border:1px solid var(--ae-line);border-radius:var(--ae-radius);margin-bottom:var(--ae-space);color:var(--ae-ink);background:var(--ae-panel);font:var(--ae-body)/1.5 sans-serif;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;cursor:text}
 .pptx-text.on{border-color:var(--ae-accent)}
 .pptx-text h4{color:var(--ae-mut)}
@@ -699,7 +705,10 @@ body.focus-mode.analysis-mode #analysisPanel{display:none}
   <section id="workspace">
     <section id="analysisMain" hidden><div class="analysis-heading"><h2 id="analysisFocus"></h2><p id="analysisMeta"></p><div class="analysis-actions" id="analysisManage"></div></div><p id="analysisError" role="alert"></p><section id="analysisChanges" role="status" aria-live="polite"></section><div id="analysisBody"></div></section>
     <div id="panes">
-      <section id="reportPane" class="pane"><div class="pane-head"><span data-msg="viewer.target.report"></span><span id="docxPageNote" class="docx-page-note" hidden></span><button id="pageAnalysisStart" hidden data-msg="viewer.life.startPage"></button></div><div class="slide" id="slide"><div id="host"></div></div><section id="pptxTextPanel" aria-labelledby="pptxTextTitle" hidden><h3 id="pptxTextTitle" data-msg="viewer.pptx.textTitle"></h3><p id="pptxTextHint" data-msg="viewer.pptx.textHint"></p><div id="pptxTextList"></div></section></section>
+      <section id="reportPane" class="pane"><div class="pane-head"><span data-msg="viewer.target.report"></span><span id="docxPageNote" class="docx-page-note" hidden></span><button id="pageAnalysisStart" hidden data-msg="viewer.life.startPage"></button></div><div class="slide" id="slide"><div id="host"></div></div><section id="pptxTextPanel" aria-labelledby="pptxTextTitle" hidden>
+        <h3><button type="button" id="pptxTextToggle" aria-expanded="false" aria-controls="pptxTextList"><strong id="pptxTextTitle" data-msg="viewer.pptx.textTitle"></strong><span id="pptxTextHint" data-msg="viewer.pptx.textHint"></span></button></h3>
+        <div id="pptxTextList" hidden></div>
+      </section></section>
       <section id="scriptPane" class="pane"><div class="pane-head"><span data-msg="viewer.target.script"></span><button  class="icon-button" data-layout-toggle="script" data-title="viewer.layout.script" data-aria="viewer.layout.script" data-p-key="]" aria-controls="scriptPane"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg></button></div><div class="script" id="script"><div id="pageScript"></div></div></section>
       <button id="scriptHandle" data-layout-toggle="script" data-title="viewer.layout.script" data-p-key="]" data-msg="viewer.target.script" aria-controls="scriptPane"></button>
     </div>
@@ -1093,7 +1102,7 @@ if(!(PRIVATE&&FILE)){
 
 // ---------- 布局：只在本浏览器按审阅保存显式选择；未选择的抽屉跟随窄屏默认值 ----------
 const storedLayout=LS.get(K.layout,{}), drawerPrefs={};
-for(const name of ["side","script","panel"]){if(storedLayout&&typeof storedLayout[name]==="boolean")drawerPrefs[name]=storedLayout[name]}
+for(const name of ["side","script","panel","pptxText"]){if(storedLayout&&typeof storedLayout[name]==="boolean")drawerPrefs[name]=storedLayout[name]}
 let focusMode=false,focusComposer=false,nativeFocus=false,keepFocusOnExit=false;
 function drawerOpen(name){return name in drawerPrefs?drawerPrefs[name]:name==="panel"||innerWidth>900}
 function applyLayout(){
@@ -1481,6 +1490,14 @@ function pptxLocText(a){let body="";
   return tMsg("viewer.pptx.locLabel")+" "+body+(ro?` · ${tMsg("viewer.pptx.ro")}`:"")}
 // ---------- PPT 幻灯片定位结束 ----------
 // 画布只覆盖元素命中框；文字在可见的元素文本区选择，避免用浏览器排版猜测渲染图中的字符位置。
+function showPptxText(open){
+  $("pptxTextList").hidden=!open;
+  $("pptxTextToggle").setAttribute("aria-expanded",String(open));
+  fit()}
+$("pptxTextToggle").onclick=()=>{
+  drawerPrefs.pptxText=$("pptxTextList").hidden;
+  LS.set(K.layout,drawerPrefs);
+  showPptxText(drawerPrefs.pptxText)};
 function pptxBuildLayer(){const sec=stage.querySelector("section.page");if(!sec)return;
   if(sec.querySelector(".pptx-layer"))return;
   const slide=pptxSlide();if(!slide)return;
@@ -1495,7 +1512,7 @@ function pptxBuildLayer(){const sec=stage.querySelector("section.page");if(!sec)
       box.title=ro.length?tMsg("viewer.pptx.elTitleRo",{name:pptxElName(el),kind:tMsg("viewer.pptx.kind."+el.kind)})
         :tMsg("viewer.pptx.elTitle",{name:pptxElName(el),kind:tMsg("viewer.pptx.kind."+el.kind)});
       layer.appendChild(box)}
-    if(el.paragraphs&&el.paragraphs.some(p=>p.text)){   // 可见的源文本；按元素与逻辑段落保留精确偏移
+    if(el.paragraphs&&el.paragraphs.some(p=>p.text.trim())){   // 可见的源文本；按元素与逻辑段落保留精确偏移
       const t=document.createElement("div");t.className="pptx-text";t.dataset.key=el.key;
       const title=document.createElement("h4");title.textContent=pptxElName(el);t.appendChild(title);
       el.paragraphs.forEach(p=>{const pp=document.createElement("p");
@@ -1507,11 +1524,21 @@ function pptxBuildLayer(){const sec=stage.querySelector("section.page");if(!sec)
         t.appendChild(pp)});
       textList.appendChild(t)}});
   $("pptxTextPanel").hidden=!textList.childElementCount;
-  sec.appendChild(layer);pptxPaintSelection();fit()}
+  sec.appendChild(layer);pptxPaintSelection();showPptxText(!!drawerPrefs.pptxText)}
 function pptxPaintSelection(){[...stage.querySelectorAll(".pptx-el"),...$("pptxTextList").querySelectorAll(".pptx-text")].forEach(b=>{
   b.classList.toggle("on",pptxSel.some(el=>el.key===b.dataset.key))})}
 function pptxInStage(e){const path=e.composedPath?e.composedPath():[];
   return path.some(n=>n===stage)}
+// 点选只展开当前页，不写入布局偏好。
+function revealPptxText(hit){
+  if(focusMode)return;
+  const list=$("pptxTextList"),row=list.querySelector('.pptx-text[data-key="'+CSS.escape(hit.key)+'"]');
+  if(!row)return;
+  if(list.hidden)showPptxText(true);
+  // 长元素名、空白段落和软换行可能占满视口，优先让首段实际文字可见。
+  const first=[...row.querySelectorAll("p span")].find(span=>span.textContent.trim());
+  const target=row.offsetHeight<=list.clientHeight?row:first||row;
+  target.scrollIntoView({block:"start",inline:"nearest"})}
 // 点击选元素：单击选中并打开输入区；⌘/Ctrl+点击加选或移除（有序目标列表）；点空白清除选择
 function pptxClickSelect(e){
   if(e.button!==0||!pptxInStage(e))return;
@@ -1523,9 +1550,9 @@ function pptxClickSelect(e){
   const hit=pptxHit(slide,fx,fy),multi=e.metaKey||e.ctrlKey;
   if(multi&&hit){const at=pptxSel.findIndex(el=>el.key===hit.key);
     if(at>=0){pptxSel.splice(at,1);toast(tMsg("viewer.pptx.pickedOff",{name:pptxElName(hit)}),2500)}
-    else{pptxSel.push(hit);toast(tMsg("viewer.pptx.pickedMore",{count:pptxSel.length}),2500)}
+    else{pptxSel.push(hit);revealPptxText(hit);toast(tMsg("viewer.pptx.pickedMore",{count:pptxSel.length}),2500)}
     pptxPageOn=false;pptxTargetChanged();return}
-  if(hit){pptxSel=[hit];pptxPageOn=false;pptxTargetChanged(true);
+  if(hit){pptxSel=[hit];pptxPageOn=false;pptxTargetChanged(true);revealPptxText(hit);
     const ro=pptxRoList(hit);
     if(ro.length)toast(tMsg("viewer.pptx.readonlyPick",{name:pptxElName(hit),kind:tMsg("viewer.pptx.kind."+hit.kind)}),8000);
     else toast(tMsg("viewer.pptx.picked",{name:pptxElName(hit)}),3500);
@@ -3149,7 +3176,10 @@ function armDelete(on){delArmed=on;const b=$("selbar").querySelector('[data-sel=
   b.style.background=on?"var(--ae-danger-bg)":""}
 function clearSelection(){try{getSelection().removeAllRanges();if(sr.getSelection)sr.getSelection().removeAllRanges()}catch(e){}}
 // 演示层会阻止兼容的 mousedown，外点关闭需要直接监听 pointerdown。
-document.addEventListener("pointerdown",e=>{if(!$("selbar").contains(e.target)&&!$("repbox").contains(e.target))hideSelbar();
+document.addEventListener("pointerdown",e=>{
+  // 切换元素文本时保留正在改写的文字和定位，仍可在改写框里确认或取消。
+  const keepRewrite=PPTX&&$("pptxTextToggle").contains(e.target)&&$("repbox").classList.contains("on");
+  if(!keepRewrite&&!$("selbar").contains(e.target)&&!$("repbox").contains(e.target))hideSelbar();
   if(!$("pinpop").contains(e.target))closePinPop();
   if(!$("stylemenu").contains(e.target)&&e.target.id!=="styleBtn"&&!e.target.closest("#styleBtn"))closeStyleMenu()});
 let presenterPressOnBar=false;
