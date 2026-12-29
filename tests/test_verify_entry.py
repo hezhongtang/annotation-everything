@@ -365,10 +365,36 @@ class VerifyEntryTestCase(unittest.TestCase):
 
 
 class TextTrialEntryTests(VerifyEntryTestCase):
-    def test_trial_diagnostics_and_tool_outage_leave_formal_groups_independent(self):
+    def test_trial_plan_announces_fresh_execution(self):
+        plan = self.repo.run_verify("plan", "text-trial", "--phase", "development", "--json")
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertTrue(json.loads(plan.stdout)["no_reuse"])
+
+    def prepare_trial(self):
         for rel in ("verify_text.py", "fixtures/verify-text-bytes.json"):
             self.repo.write(rel, (ROOT / rel).read_text(encoding="utf-8"))
         self.repo.write("bin/.gitignore", "*\n")  # 合成工具不属于待检源码
+        self.repo.write(
+            "bin/ruff",
+            RUFF_STUB.replace("sys.exit(64)", 'if "--output-format=json" in args: print("[]")'),
+            executable=True,
+        )
+
+    def test_mixed_trial_reruns_even_when_lint_can_reuse(self):
+        self.prepare_trial()
+        args = ["run", "--group", "lint", "--group", "text-trial", "--phase", "development", "--json"]
+        first = self.repo.run_verify(*args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.repo.run_verify(*args)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        record = json.loads(second.stdout)
+        self.assertEqual([item["outcome"] for item in record["groups"]], ["reused", "passed"])
+        self.assertTrue((self.repo.artifact_dir / "runs" / record["run_id"] / "text-trial.json").is_file())
+        report = self.repo.run_verify("report", "--latest")
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+
+    def test_trial_diagnostics_and_tool_outage_leave_formal_groups_independent(self):
+        self.prepare_trial()
         self.repo.write("README.md", "synthetic_warning")
         self.repo.write(
             "verify_text_web.py",
@@ -378,11 +404,6 @@ KINDS = {"markdown"}
 def check(path, text, files, root):
     yield dict(rule="web.sample", line=1, severity="warning", message="示例提示")
 """,
-        )
-        self.repo.write(
-            "bin/ruff",
-            RUFF_STUB.replace("sys.exit(64)", 'if "--output-format=json" in args: print("[]")'),
-            executable=True,
         )
         self.repo.git("add", "verify_text_web.py")
         for unavailable in (False, True):
