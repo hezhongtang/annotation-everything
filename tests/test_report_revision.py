@@ -29,7 +29,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 os.environ.pop("AE_LOCALE", None)  # 语言由各用例显式给定
 
-from tests.report_inputs import bind_verified_inputs  # noqa: E402
+from tests.report_inputs import bind_verified_inputs, synthetic_views  # noqa: E402
 import report_check as rc  # noqa: E402
 
 RECORD_SCHEMA = "ae-report-record/1"
@@ -106,7 +106,7 @@ def visual_evidence(pages: list | None = None, *, status: str = "pass") -> list[
 def full_pages(*, checked: bool = True, issues: list | None = None) -> list[dict]:
     entries = []
     for n in (1, 2, 3):
-        entry = {"page": n, "checked": checked, "viewport": "1280x720"}
+        entry = {"page": n, "checked": checked, "viewport": "1280x720", "views": synthetic_views()}
         if issues:
             entry["issues"] = issues
         entries.append(entry)

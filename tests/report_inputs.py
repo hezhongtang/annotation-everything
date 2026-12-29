@@ -43,3 +43,8 @@ def bind_verified_inputs(paths, *, previous=None):
                 row["reviewedPages"] = list(inputs["pages"])
                 row["note"] = record["revision"]["basis"]
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def synthetic_views():
+    """单元夹具专用。浏览器场景从独立 HTML 和对照页分别测量。"""
+    return {v: {"viewport": "1280x720", "checked": True, "rendered": True, "issues": []} for v in ("html", "viewer")}

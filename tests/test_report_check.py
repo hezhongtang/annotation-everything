@@ -36,7 +36,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 os.environ.pop("AE_LOCALE", None)  # 语言由各用例显式给定
 
-from tests.report_inputs import bind_verified_inputs  # noqa: E402
+from tests.report_inputs import bind_verified_inputs, synthetic_views  # noqa: E402
 import report_check as rc  # noqa: E402
 
 RECORD_SCHEMA = "ae-report-record/1"
@@ -76,7 +76,7 @@ def all_checks(status: str) -> list[dict]:
 
     #73 起视觉项声明 pass 必须带逐页证据（checks[].pages）；本 helper 用 status 统一
     构造时，视觉项在 pass 下携带覆盖全部报告页的证据。"""
-    pages = [{"page": n, "checked": True, "issues": []} for n in (1, 2)]
+    pages = [{"page": n, "checked": True, "issues": [], "views": synthetic_views()} for n in (1, 2)]
     return [
         {
             "id": cid,
@@ -1056,11 +1056,82 @@ class ChecklistCoverageTests(unittest.TestCase):
     """内容核验清单（#72）：可交付要求内置清单逐项通过；只声明子集、或有失败项，
     都不算内容核验通过。清单 id 只追加（含 #72 新增的 script-consistency）。"""
 
+    def test_each_required_check_needs_scope_and_evidence(self):
+        d = tmpdir()
+        for key in CONTENT_CHECK_IDS + STRUCTURE_CHECK_IDS + VISUAL_CHECK_IDS:
+            for field in ("scope", "note"):
+                with self.subTest(key=key, field=field):
+                    record = compliant_record()
+                    row = next(x for x in record["checks"] if x["id"] == key)
+                    row[field] = "   "
+                    paths = write_case(d, record=record)
+                    code, payload, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
+                    self.assertEqual(code, 0, "核验未完成不等于程序错误")
+                    self.assertFalse(payload["verdict"]["deliverable"])
+                    self.assertIn(field, payload["record"]["checklist"][key]["missing"])
+                    self.assertIn(key, rc.render_summary(payload))
+
+    def test_unconfirmed_request_method_or_unread_scope_blocks_delivery_only(self):
+        d = tmpdir()
+        for field in ("method", "audience", "script", "reading"):
+            with self.subTest(field=field):
+                record = compliant_record()
+                if field == "method":
+                    record["method"].update(requested="合成方法", note="指定方法不可用")
+                elif field == "reading":
+                    record["sources"][0].update(status="partial", coverage="第 1 节", reason="缺少附录")
+                else:
+                    record["request"][field] = "no" if field == "script" else ""
+                paths = write_case(d, record=record)
+                code, payload, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
+                self.assertEqual(code, 0)
+                self.assertTrue(payload["verdict"]["draftComplete"])
+                self.assertFalse(payload["verdict"]["deliverable"])
+                if field == "reading":
+                    record["sources"][0].update(impact="附录不影响两期收入复算", blocking=False)
+                    paths = write_case(d, record=record)
+                    _, payload, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
+                    self.assertTrue(payload["verdict"]["requestComplete"])
+                    self.assertIn("附录不影响", rc.render_summary(payload))
+
+    def test_no_script_hard_page_limit_and_partial_support_are_independent(self):
+        record = compliant_record()
+        record["request"].update(script="no", length="1 页", lengthSpec={"nature": "hard"})
+        record["checks"] = [
+            item for item in record["checks"] if item["id"] not in ("content.script-consistency", "structure.length")
+        ]
+        record["links"]["script"] = None
+        record["links"]["sha256"]["script"] = None
+        finding = record["findings"][0]
+        finding.update(
+            claim="三季度收入增长 12%，全部来自新门店",
+            support="partial",
+            basis="两期收入只支持增幅，无法证明全部归因于新店",
+        )
+        for limit in (1, 2):
+            record["request"]["length"] = f"{limit} 页"
+            code, result, _, _ = run_check(
+                write_case(tmpdir(), script=None, record=record), locale="zh-CN", argv_extra=["--json"]
+            )
+            self.assertEqual(code, 1 if limit == 1 else 0)
+            self.assertEqual(check_by_id(result, "record.length")["status"], "fail" if limit == 1 else "pass")
+            self.assertTrue(result["verdict"]["draftComplete"])
+            self.assertFalse(result["verdict"]["deliverable"])
+            self.assertEqual(result["coverage"]["content"], "partial")
+            for key in ("content.script-consistency", "structure.length"):
+                self.assertEqual(result["record"]["checklist"][key]["status"], "not_applicable")
+
     def test_partial_content_checklist_cannot_cover(self):
         d = tmpdir()
         record = compliant_record(
             checks=[
-                {"id": "content.requirements", "kind": "content", "status": "pass", "scope": "全部需求", "note": ""},
+                {
+                    "id": "content.requirements",
+                    "kind": "content",
+                    "status": "pass",
+                    "scope": "全部需求",
+                    "note": "第 1 页回应收入变化",
+                },
                 {
                     "id": "visual.pages",
                     "kind": "visual",
