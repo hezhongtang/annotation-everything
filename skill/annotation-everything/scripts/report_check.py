@@ -2364,14 +2364,14 @@ def verification_text(summary, locale):
 def batch_verification(review_dir, manifest, item, stage, evidence):
     if not manifest or manifest.get("format", {}).get("report") in ("video", "pptx", "docx"):
         return None
-    try:
-        sources = build_viewer.resolve_sources(review_dir, manifest)
+    sources = build_viewer.verification_sources(review_dir, manifest)
+    if sources is None:
+        result = {"status": "unknown", "deliverable": False, "issues": ["source.missing"]}
+    else:
         report = sources["report"]
         if not report or not build_viewer.is_html_report(report):
             return None
         result = safe_verification(report, sources.get("script"), manifest.get("locale"))
-    except build_viewer.BuildError:
-        result = {"status": "unknown", "deliverable": False, "issues": ["source.missing"]}
     check = {"status": "not_requested", "pending": []}
     if item.get("fullCheck") is True:
         check = report_freshness.full_check(evidence, manifest.get("reviewId"), item["seq"], stage, result)

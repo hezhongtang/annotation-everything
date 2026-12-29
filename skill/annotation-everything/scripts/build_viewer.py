@@ -1211,6 +1211,14 @@ def resolve_sources(
     return out
 
 
+def verification_sources(review_dir: Path, manifest: dict) -> dict[str, Path | None] | None:
+    """批次收尾查不到原件时留待补验。生成、搬迁和写回仍用严格的 resolve_sources。"""
+    try:
+        return resolve_sources(review_dir, manifest)
+    except BuildError:
+        return None
+
+
 def pptx_parts(report: Path, locale: str | None, pptx_pdf: Path | None = None) -> tuple[str, str, list[dict], dict]:
     """PPTX 报告 → (标题, 样式, 逐页 section, PPTX 元数据)。渲染走本机工具，缺工具或
     转换失败时报明确的原因，不按文本读，也不静默给空白页。"""
