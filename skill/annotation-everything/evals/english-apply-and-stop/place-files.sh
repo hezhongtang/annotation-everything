@@ -6,6 +6,8 @@ case_dir="$(cd "$(dirname "$0")" && pwd)"
 cp -R "$case_dir/files/." .
 python3 "$AE_SKILL_DIR/scripts/build_viewer.py" --report report.html --script script.md --out coffee-review --locale en --no-scan-skills
 python3 "$AE_SKILL_DIR/scripts/notes.py" import coffee-review annotations.md --locale en
+python3 "$AE_SKILL_DIR/scripts/notes.py" skills coffee-review --locale en \
+  --set "synthetic-supplier-audit-276=Supplier qualification" --always "synthetic-script-scope=script"
 python3 - <<'PY'
 import os
 from pathlib import Path

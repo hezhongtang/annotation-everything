@@ -54,7 +54,7 @@ On a wait binding, after `wait`, `claim`, or `ensure-wait` exits 0, run this in 
 python3 "$S/notes.py" confirm REVIEW_DIR --harness "<HARNESS>" --session CURRENT_SESSION_ID
 ```
 
-In Windows PowerShell, use `python` instead of `python3`. The command reprints that batch's brief. It does not claim again and does not change the claim time. Running it again for the same stage still names that batch. Exit codes: 0 wrote the receipt or this binding already confirmed it; 2 the identity does not match, the binding is not a wait adapter, or the receipt belongs to another binding; 3 no batch is claimed; 4 the review is stopped; 5 more than one batch is in progress, so add `--seq N`. `--json` prints the result on stdout.
+In Windows PowerShell, use `python` instead of `python3`. The command reprints that batch's brief. It does not claim again and does not change the claim time. Running it again for the same stage still names that batch. Exit codes: 0 wrote the receipt or this binding already confirmed it; 2 the identity does not match, the binding is not a wait adapter, or the receipt is incomplete or conflicts with the current review, session, batch or stage; 3 no batch is claimed; 4 the review is stopped; 5 more than one batch is in progress, so add `--seq N`. `--json` prints the result on stdout.
 
 When a waiter claimed a batch and then exited with nobody reading its output, continue that batch with `confirm`. Do not `claim` it again. After the user stops the review, it stays stopped: `confirm` and `ensure-wait` both exit 4 until an explicit start. After a rebind, the old session cannot confirm or claim.
 

@@ -54,7 +54,7 @@ python "$S\notes.py" ensure-wait 审阅目录 --harness "<HARNESS>" --session CU
 python3 "$S/notes.py" confirm 审阅目录 --harness "<HARNESS>" --session CURRENT_SESSION_ID
 ```
 
-Windows PowerShell 把 `python3` 换成 `python`。这条命令重印这一批的办理说明，不重新领取，也不改领取时间。同一阶段再运行一次仍是这一批。退出码：0 已写下或本绑定已经确认；2 身份不符、不是等待型绑定，或回执属于另一绑定；3 没有已领取的批次；4 审阅已停止；5 有多批在途，加上 `--seq N` 指定。`--json` 把结果打到标准输出。
+Windows PowerShell 把 `python3` 换成 `python`。这条命令重印这一批的办理说明，不重新领取，也不改领取时间。同一阶段再运行一次仍是这一批。退出码：0 已写下或本绑定已经确认；2 身份不符、不是等待型绑定，或回执不完整、与当前审阅、会话、批次或阶段不符；3 没有已领取的批次；4 审阅已停止；5 有多批在途，加上 `--seq N` 指定。`--json` 把结果打到标准输出。
 
 已领取但等待进程已退出、输出没人读的批次，用 `confirm` 续办，不重新 `claim`。用户停止审阅后保持停止，`confirm` 与 `ensure-wait` 都返回 4，直到显式重新启动。改绑后旧会话不能再确认或领取。
 

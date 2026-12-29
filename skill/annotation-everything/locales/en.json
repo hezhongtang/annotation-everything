@@ -2103,6 +2103,7 @@
     "cli.hand.agentBindingError": "The review delivery binding prevents this claim: {reason}",
     "cli.hand.confirmNone": "No in-progress batch can be confirmed.",
     "cli.hand.confirmAmbiguous": "More than one batch is in progress. Pass --seq to name the batch.",
+    "cli.hand.confirmMismatch": "The receipt is incomplete or belongs to another review, session, batch or stage. Check the binding and restore the matching receipt from a trusted backup before retrying confirm.",
     "cli.hand.confirmRefused": "The bound session refused this takeover receipt: {reason}",
     "cli.hand.eventWaitRefused": "This review uses event delivery. The bound chat must claim after receipt. Do not start another claiming waiter; use --no-claim for observation.",
     "cli.hand.reviewStopped": "This review is stopped or stopping; the waiter is exiting. Explicitly start the service to accept work again.",
