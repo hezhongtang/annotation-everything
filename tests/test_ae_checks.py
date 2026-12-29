@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,11 +96,11 @@ class CheckFunctionTests(unittest.TestCase):
         self.assertEqual(ae.check_copy_sync(self.ctx()).level, FAIL)
 
     def test_copy_sync_skips_comparison_when_copy_missing(self):
-        self.assertEqual(ae.check_copy_sync(self.ctx(skill_copy=self.root / "nope")).level, PASS)
+        self.assertEqual(ae.check_copy_sync(self.ctx(skill_copy=self.root / "nope")).level, WARN)
 
     def test_copy_sync_skips_comparison_when_repo_unavailable(self):
         self.install_copy()
-        self.assertEqual(ae.check_copy_sync(self.ctx(repo=None)).level, PASS)
+        self.assertEqual(ae.check_copy_sync(self.ctx(repo=None)).level, WARN)
 
     def test_copy_sync_ignores_cache_and_record_files(self):
         self.install_copy()
@@ -119,8 +123,95 @@ class CheckFunctionTests(unittest.TestCase):
 
     def test_copy_version_skips_comparison_without_record_or_repo(self):
         self.install_copy()
-        self.assertEqual(ae.check_copy_version(self.ctx(record=None)).level, PASS)
-        self.assertEqual(ae.check_copy_version(self.ctx(repo=None)).level, PASS)
+        self.assertEqual(ae.check_copy_version(self.ctx(record=None)).level, WARN)
+        self.assertEqual(ae.check_copy_version(self.ctx(repo=None)).level, WARN)
+
+    def run_maintenance(self, command, *args, expected=0):
+        env = {
+            "HOME": str(self.root),
+            "USERPROFILE": str(self.root),
+            "AE_HOME": str(self.root / "ledger"),
+            "CODEX_HOME": str(self.root / "codex"),
+            "CLAUDE_SKILLS_DIR": str(self.root / "default"),
+            "PATH": str(self.root / "empty"),
+        }
+        self.addCleanup(ae.set_locale, ae.current_locale())
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env), patch.object(ae, "list_processes", return_value=[]):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = ae.main([command, *args, "--target", str(self.copy.parent), "--locale", "en"])
+        self.assertEqual(code, expected, out.getvalue() + err.getvalue())
+        if command == "doctor":
+            doc = json.loads(out.getvalue())
+            if expected == 2:
+                return doc
+            return {item["code"]: item for item in doc["results"]}
+        return out.getvalue() + err.getvalue()
+
+    def test_doctor_exit_codes_and_preview_do_not_change_the_target(self):
+        missing = self.run_maintenance("doctor", "--json", expected=1)
+        self.assertEqual(missing["skill-copy-present"]["status"], "fail")
+        self.assertEqual(missing["skill-copy-sync"]["status"], "warn")
+        self.assertIn(str(self.copy.parent), missing["skill-copy-present"]["fix_command"])
+        self.run_maintenance("install")
+        ok = self.run_maintenance("doctor", "--json")
+        self.assertEqual(ok["skill-copy-sync"]["status"], "pass")
+        if os.name != "nt":  # Windows 还会在系统约定位置查工具
+            self.assertEqual(ok["pdffonts"]["status"], "warn")
+        extra = self.copy / "local-file.txt"
+        extra.write_bytes(b"local-only")
+        self.assertEqual(self.run_maintenance("doctor", "--json", expected=1)["skill-copy-sync"]["status"], "fail")
+        self.run_maintenance("repair", "--dry-run", expected=1)
+        self.assertEqual(extra.read_bytes(), b"local-only")
+        (self.copy / ae.RECORD_NAME).write_bytes(b"{")
+        self.assertIn("error", self.run_maintenance("doctor", "--json", expected=2))
+
+    def test_doctor_distinguishes_current_source_from_another_intact_installation(self):
+        self.run_maintenance("install")
+        self.assertEqual(self.run_maintenance("doctor", "--json")["skill-copy-source"]["status"], "pass")
+        other = self.root / "release"
+        shutil.copytree(self.copy, other / ae.SKILL_SRC)
+        for skill in (other / ae.SKILL_SRC, self.copy):
+            (skill / "SKILL.md").write_text("另一份同版本的检出", encoding="utf-8")
+        path = self.copy / ae.RECORD_NAME
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["repo"] = str(other)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        checks = self.run_maintenance("doctor", "--json")
+        self.assertEqual(checks["skill-copy-sync"]["status"], "pass")  # 与登记的来源一致
+        self.assertEqual(checks["skill-copy-source"]["status"], "warn")
+        self.assertIn("doctor", checks["skill-copy-source"]["message"])
+        self.assertIn(str(self.copy.parent), checks["skill-copy-source"]["message"])
+        self.run_maintenance("install")
+        path.unlink()
+        missing = self.run_maintenance("doctor", "--json")
+        self.assertEqual(missing["skill-copy-version"]["status"], "warn")
+        self.assertEqual(missing["skill-copy-source"]["status"], "warn")
+        self.assertFalse(path.exists())
+        self.assertFalse((self.root / "default").exists())
+
+    def test_upgrade_preserves_working_copy_when_source_lacks_a_required_script(self):
+        self.run_maintenance("install")
+        self.run_maintenance("doctor", "--json")
+        before = (self.copy / ae.RECORD_NAME).read_bytes()
+        old = json.loads(before)["version"]
+        other = self.root / "candidate"
+        shutil.copytree(self.copy, other / ae.SKILL_SRC)
+        serve = other / ae.SERVE_PY
+        serve.write_text(serve.read_text(encoding="utf-8").replace(old, "99.1.2"), encoding="utf-8")
+        required = other / ae.SKILL_SRC / "scripts" / "review_stop.py"
+        script = required.read_bytes()
+        required.unlink()
+        with patch.object(ae, "__file__", str(other / "ae.py")):
+            error = self.run_maintenance("upgrade", expected=1)
+            for value in (old, "99.1.2", required.name, str(self.copy)):
+                self.assertIn(value, error)
+            self.assertEqual((self.copy / ae.RECORD_NAME).read_bytes(), before)
+            self.assertEqual((self.copy / "scripts" / required.name).read_bytes(), script)
+            self.assertFalse(required.exists())
+            required.write_bytes(script)
+            self.run_maintenance("upgrade")
+            self.assertEqual(json.loads((self.copy / ae.RECORD_NAME).read_bytes())["version"], "99.1.2")
 
     def test_check_result_fields(self):
         result = ae.check_python(self.ctx())
