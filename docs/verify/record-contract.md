@@ -135,7 +135,9 @@
 
 组记录里 `counter` 标明计数方式：`unittest` 表示按用例计数，`log` 表示从日志末尾的「N/M 通过」摘要行计数，`composite` 表示展开组。`granularity` 标明计时粒度：`case`、`group` 或 `scenario`。浏览器组（`counter=log`）的子进程在「N/M 通过」摘要后输出一行 `AE-SCENARIOS: <JSON>` 场景执行清单；入口解析该行并填进 `groups[].scenarios`，每项含 `id`（注册表稳定场景 ID）、`status`（`passed` / `failed` / `error` / `interrupted` / `not_run`）、`checks`（`total` / `passed` / `failed`）、`started_at`、`ended_at`、`seconds`，场景出错时另带 `message`；`granularity` 相应从 `group` 细化为 `scenario`。`not_run` 表示因提前停止（如中断）没有执行的场景，不算通过。日志里没有该行时保持空列表与整组粒度，兼容不带场景清单的旧输出。场景注册表与选择见 `docs/verify/browser-scenarios.md`。
 
-组记录另有两个隔离字段（C 项起有值，见 [isolation.md](isolation.md)）：`resources` 是组要求的共享资源名数组（空数组即纯逻辑组）；`lock` 记录本次锁获取——`resources`、`wait_seconds`（等待时长，锁等待不是执行耗时）与可选的 `timeout: true`（等待超时，组没有执行、结论为 `timeout`，note 写明资源与持有者 pid）。
+服务安全自检的 `serve-check.log` 必须含有逐项 `PASS` 或 `FAIL`，与唯一的中文或英文摘要一致。缺行或矛盾时记为 `error`，空集合记为 `empty`，确有失败记为 `failed`。只有非空、全部通过且子进程正常退出才可用于验收。读取入口版本 3 的通过证据时，报告还会核对日志、计数和退出状态。缺证时保留原记录，在待验提交上补跑适用门禁。
+
+分组的 `resources` 列出所需共享资源。按[同机资源隔离协议](isolation.md)，`lock.wait_seconds` 单列锁等待，`lock.held_seconds` 覆盖本组取得资源至释放期间的执行与收尾，不能重复加到墙钟上。`lock.borrowed_resources` 列出从上级借入的资源，持锁时间只计本组所用区间。旧记录缺少持锁字段时显示未知。等待超时写入 `lock.timeout=true`，组结论为 `timeout`，`started_at=null`，持锁为 0，`note` 保留资源名与持有者 pid。等待中断同样不启动本组。超时标记与执行结果矛盾时，报告拒绝采信。
 
 纯文档 PR 自策略 v11 起可将产品组记为 `outcome=not_applicable`：保留请求组，`started_at=null`、`counts=null`、`cases=[]`，执行耗时为 0，不要求本地日志，不计入 `result.counts.groups`、通过数或效率执行样本。`note` 与 `result.notes` 写明「差异仅在文档允许列表内，由 CI 兜底」。整次门禁可为 `passed` 且 `usable_as_evidence=true`，条件仍包括正常结束、起止输入一致、证据完整及可信的内置文档判定；它不构成产品测试通过证据。报告读取时重新检查该判定，旧记录不要求这个新状态。
 

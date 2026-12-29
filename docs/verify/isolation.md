@@ -85,6 +85,20 @@ serve.py——并行时盘点结果里混进对方的服务，被误判成残留
   干扰场景；`tests/test_verify_entry.py` 的 `IsolationLockTests` 覆盖入口组级
   行为。这些测试都使用合成锁目录与登记过的合成进程，不影响并行会话。
 
+## 服务与审阅的验收证据
+
+开发时仅用隔离副本模拟执行器及合成故障。PR review 在目标提交运行适用的完整门禁，再用 `python3 verify.py report --run <ID> --gate pr` 回读。下表给出核对位置，不能凭测试文件存在就勾选通过。
+
+| #278 范围 | 证据与恢复 |
+| --- | --- |
+| V07、S01 | [服务自检](../../skill/annotation-everything/scripts/serve.py)核对仅绑定 127.0.0.1、合法与伪造 Host、同源 Origin、JSON、无 CORS、对照页及 API 以外的路径拒绝。在 `serve-check.log` 核对明细和总数。缺失及失败都要补验。 |
+| S02、R11 | [LedgerTests](../../tests/test_core.py) 和浏览器 `server-mode` 核对专属端口、换错审阅后拒写和保留待补传，恢复原审阅后只向原目标补传。拒绝未经确认的跨审阅导入。 |
+| R11、S03 | [ReviewStopTests](../../tests/test_review_stop.py) 和浏览器 `review-overview-stop`、`review-overview-stop-scope` 核对未确认存储数、保存回执、逐组件状态及超时。确认范围后只重试失败目标，缺能力或保存不明保留未完全停止。 |
+| S04 | [保险箱审阅](../../tests/test_vault_reviews.py)、[总览](../../tests/test_vault_overview.py)、[移动](../../tests/test_vault_move.py)与[卷内保护](../../tests/test_vault_protection.py)核对上锁、越界路径、未授权操作、日志和卷外文件。上锁时由审阅人解锁，移出需按原流程确认。模拟卷不能替代真卷验收。 |
+| V09 | [IsolationLockTests](../../tests/test_verify_entry.py) 控制合成占用者，分别核对超时、中断、回收完成及重试。等占用者自行释放后按原命令重跑，旧记录仍保留。分组 `lock.held_seconds` 包含执行和锁内回收，和 `timing.child_seconds`、运行级 `timing.cleanup_seconds` 有重叠。 |
+
+交接只摘录合成运行编号、状态、计数和时长。真实标识、路径、口令、批注、队列、保存令牌和保险箱内容留在受控位置，不能写入开发日志、PR 或 CI。
+
 ## 组内进程隔离
 
 入口版本 2 在 POSIX 上可在原组锁内最多执行 3 个独立任务（所有敏感单元模块仍在同一串行任务中运行，浏览器场景需显式声明隔离，fork 继承原锁描述符）；Windows 首期因无 `os.fork()` 保持组内串行执行，仍遵守同一资源锁与受控子进程收尾协议。环境、收尾与串行回退见 [parallel-execution.md](parallel-execution.md)。

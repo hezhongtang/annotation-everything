@@ -1262,6 +1262,16 @@ def lint_evidence(text: str) -> Optional[dict]:
         return None
 
 
+def serve_check_counts(text: str) -> Optional[dict]:
+    """核对自检逐项结果和唯一的中英文汇总。缺行或矛盾不算通过。"""
+    rows = re.findall(r"^(PASS|FAIL)[ \t]+\S", text, flags=re.MULTILINE)
+    summaries = re.findall(r"^(\d+)/(\d+)[ \t]+(?:通过|passed)\r?$", text, flags=re.MULTILINE)
+    passed = rows.count("PASS")
+    if summaries != [(str(passed), str(len(rows)))]:
+        return None
+    return {"total": len(rows), "passed": passed, "failed": len(rows) - passed}
+
+
 def parse_log_counts(text: str) -> Optional[dict]:
     """从日志末尾的「N/M 通过」摘要行取计数；取不到返回 None。"""
     best = None
@@ -1641,7 +1651,7 @@ def execute_group(group: Group, ctx: RunContext) -> dict:
     resources = list(group.resources)
     if not resources:
         result = _execute_group_body(group, ctx)
-        result["lock"] = {"resources": [], "wait_seconds": 0.0}
+        result["lock"] = {"resources": [], "wait_seconds": 0.0, "held_seconds": 0.0}
         return result
     handle = None
     wait_started = time.monotonic()
@@ -1666,7 +1676,7 @@ def execute_group(group: Group, ctx: RunContext) -> dict:
             "cases": [],
             "seconds": {},
             "timing": {},
-            "lock": {"resources": resources, "wait_seconds": waited},
+            "lock": {"resources": resources, "wait_seconds": waited, "held_seconds": 0.0},
         }
     except host_isolation.LockTimeoutError as exc:
         holder = host_isolation.read_holder_note(exc.resource) or {}
@@ -1687,13 +1697,25 @@ def execute_group(group: Group, ctx: RunContext) -> dict:
             "cases": [],
             "seconds": {},
             "timing": {},
-            "lock": {"resources": resources, "wait_seconds": round(exc.waited_seconds, 6), "timeout": True},
+            "lock": {
+                "resources": resources,
+                "wait_seconds": round(exc.waited_seconds, 6),
+                "held_seconds": 0.0,
+                "timeout": True,
+            },
         }
     try:
+        held_started = time.monotonic()
         result = _execute_group_body(group, ctx, lock_fds=handle.file_descriptors())
     finally:
         host_isolation.release(handle)
-    result["lock"] = {"resources": resources, "wait_seconds": round(handle.waited_seconds, 6)}
+    # 从取得资源到本组释放，覆盖执行和受控回收，不能再加到墙钟上。
+    result["lock"] = {
+        "resources": resources,
+        "wait_seconds": round(handle.waited_seconds, 6),
+        "held_seconds": round(time.monotonic() - held_started, 6),
+        "borrowed_resources": list(handle.borrowed_resources),
+    }
     return result
 
 
@@ -1855,6 +1877,10 @@ def _execute_group_body(group: Group, ctx: RunContext, lock_fds: tuple = ()) -> 
                     evidence_missing = "Ruff 未启动的步骤待验，请检查工具环境后补跑 lint"
                 elif any(s["status"] == ERROR for s in steps):
                     evidence_missing = "Ruff 运行异常，请查看 lint.log"
+        elif group.name == "serve-check":
+            counts = serve_check_counts(log_text)
+            if counts is None:
+                evidence_missing = "服务安全自检明细或摘要缺失、计数不一致，请重新执行自检"
         else:
             counts = parse_log_counts(log_text)
             if counts is None:
@@ -3316,6 +3342,7 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
     logs = evidence.get("logs") if isinstance(evidence.get("logs"), list) else []
     located_groups = set()
     lint_log = None
+    serve_counts = None
     for log in logs:
         if not isinstance(log, dict):
             problems.append("日志证据条目不是对象")
@@ -3343,6 +3370,8 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
                 problems.append("日志 %s 校验和不一致" % name)
             elif group == "lint" and name == "lint.log":
                 lint_log = lint_evidence(target.read_text(encoding="utf-8", errors="replace"))
+            elif group == "serve-check" and name == "serve-check.log":
+                serve_counts = serve_check_counts(target.read_text(encoding="utf-8", errors="replace"))
         except OSError as exc:
             problems.append("日志读取失败：%s" % type(exc).__name__)
     timing = record.get("timing")
@@ -3371,6 +3400,18 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
             continue
         if group.get("outcome") == REUSED:
             continue  # 本地日志不适用于引用组，来源链仍由 validate_reuse_chain 校验。
+        lock = group.get("lock", {})
+        if not isinstance(lock, dict) or not isinstance(lock.get("resources", []), list):
+            problems.append("分组锁记录格式错误")
+        elif lock.get("timeout") and (
+            group.get("outcome") != TIMEOUT
+            or group.get("started_at") is not None
+            or lock.get("held_seconds")
+            or (record.get("result") or {}).get("usable_as_evidence")
+        ):
+            problems.append("等待共享资源超时与分组执行记录矛盾")
+        elif "held_seconds" in lock and not valid_duration(lock["held_seconds"]):
+            problems.append("持锁耗时不是有限非负时长")
         actual = group.get("started_at") is not None or group.get("outcome") in (PASSED, FAILED, SKIPPED, EMPTY)
         if not actual:
             continue
@@ -3385,6 +3426,19 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
             problems.append("实际分组 child_seconds 缺失或不是有限非负时长")
         if not isinstance(group.get("name"), str) or group["name"] not in located_groups:
             problems.append("实际分组缺少本地日志证据")
+        if (
+            group.get("name") == "serve-check"
+            and group.get("outcome") == PASSED
+            and record.get("wrapper_version") not in (1, 2)
+            and (
+                not serve_counts
+                or not serve_counts["total"]
+                or serve_counts["failed"]
+                or serve_counts != group.get("counts")
+                or group.get("exit_status") != 0
+            )
+        ):
+            problems.append("服务安全自检明细缺失、未全部通过或与记录不符")
         if group.get("name") == "text-trial":
             if not group.get("trial_sha256") or digest_file(run_dir / "text-trial.json") != group["trial_sha256"]:
                 problems.append("试行清单 text-trial.json 缺失或摘要不符")
@@ -3502,7 +3556,7 @@ def gate_problems(record: dict, gate: str, root: Path) -> list:
             return ["组 %s 没有实际通过" % name]
         if name in ("browser", "serve-check"):
             text = (root / "runs" / record["run_id"] / (name + ".log")).read_text(encoding="utf-8", errors="replace")
-            counts = parse_log_counts(text)
+            counts = serve_check_counts(text) if name == "serve-check" else parse_log_counts(text)
             if not counts or counts != group["counts"] or not counts["total"] or counts["passed"] != counts["total"]:
                 return ["组 %s 的实际检查数缺失或与日志不符" % name]
             if name == "browser":
@@ -3751,12 +3805,17 @@ def render_report(record: dict, problems: Optional[list] = None, root: Optional[
                     lines.append(lint_report_line("Ruff " + step["name"], status, step))
                 lines.append("     AE-LINT-EXEC-01 · 诊断见 lint.log 的对应步骤")
         lock = group.get("lock") or {}
-        if lock.get("resources"):
+        if isinstance(lock, dict) and isinstance(lock.get("resources"), list) and lock["resources"]:
+            held = lock.get("held_seconds")
+            duration = "持锁 %s 秒" % held if held is not None else "持锁耗时未知"
+            if lock.get("borrowed_resources"):
+                duration += "（借用上级锁）"
             lines.append(
-                "     锁：%s，等待 %s 秒%s"
+                "     锁：%s，等待 %s 秒，%s%s"
                 % (
-                    "、".join(lock["resources"]),
+                    "、".join(map(str, lock["resources"])),
                     lock.get("wait_seconds"),
+                    duration,
                     "（等待超时，本组没有执行）" if lock.get("timeout") else "",
                 )
             )
