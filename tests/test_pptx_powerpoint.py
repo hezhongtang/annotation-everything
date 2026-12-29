@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -919,6 +920,439 @@ class AppleScriptCompiles(FakePowerpoint):
                         check=False,
                     )
                     self.assertEqual(done.returncode, 0, done.stderr.strip()[-400:])
+
+
+ACCEPTANCE_TOOL = ROOT / "tools" / "verify_pptx_powerpoint.py"
+
+
+def _load_acceptance_tool():
+    spec = importlib.util.spec_from_file_location("verify_pptx_powerpoint_tool", ACCEPTANCE_TOOL)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+VERIFY_TOOL = _load_acceptance_tool()
+
+# 假 osascript：在测试临时目录生成，模拟 PowerPoint 文稿列表/打开/另存 PDF/按全路径关闭/退出与计数，
+# 并在每次 close 时记录目标文件当时是否还在磁盘上（验证「先关后删」）。只用标准库。
+ACCEPTANCE_FAKE_OSASCRIPT = r"""
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+scene_dir = Path(@@SCENE@@)
+state_path = scene_dir / "state.json"
+config_path = scene_dir / "config.json"
+events_path = scene_dir / "events.jsonl"
+state = json.loads(state_path.read_text(encoding="utf-8"))
+config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+scripts = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == "-e"]
+text = "\n".join(scripts)
+
+
+def log(event):
+    with events_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def save():
+    state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+
+def fail(message):
+    sys.stderr.write("execution error: Microsoft PowerPoint got an error: " + message + "\n")
+    sys.exit(1)
+
+
+if "repeat with |p| in presentations" in text or " in presentations" in text:
+    fail("collection iteration is not allowed")
+if "close every" in text or "active presentation" in text:
+    fail("bulk or active-document close is not allowed")
+
+delay_match = re.search(r"^\tdelay ([0-9]+\.[0-9]{3})$", text, re.MULTILINE)
+delay_seconds = float(delay_match.group(1)) if delay_match else 0.0
+
+if "running of application id" in text and "count of presentations" not in text:
+    log({"action": "running"})
+    print("true" if state.get("running") else "false")
+elif "then quit" in text:
+    log({"action": "quit", "open_count": len(state.get("open", []))})
+    if not state.get("open"):
+        state["running"] = False
+        save()
+    print("ok")
+elif 'whose name begins with "ae-"' in text:
+    log({"action": "counts"})
+    if not state.get("running"):
+        print("0 0 0")
+    else:
+        opened = state.get("open", [])
+        ae_count = sum(1 for item in opened if Path(item).name.startswith("ae-"))
+        print(f"1 {len(opened)} {ae_count}")
+elif "close (item 1 of |thePres|) saving no" in text and "as save as PDF" not in text:
+    match = re.search(r'set \|file0\| to POSIX file "([^"]+)"', text)
+    if not match:
+        fail("close script must bind |file0| via POSIX file")
+    deck = match.group(1)
+    log({"action": "close_attempt", "deck": deck, "exists_at_close": Path(deck).is_file()})
+    mode = config.get("on_close", "ok")
+    if mode == "hang":
+        time.sleep(60)
+    if mode == "fail":
+        fail("close failed (-1)")
+    if deck not in state.get("open", []):
+        print("absent")
+        sys.exit(0)
+    if mode == "stuck":
+        print("stuck")
+        sys.exit(0)
+    state["open"] = [item for item in state.get("open", []) if item != deck]
+    save()
+    print("closed")
+elif "as save as PDF" in text:
+    deck = re.search(r'set \|file0\| to POSIX file "([^"]+)"', text).group(1)
+    target = re.search(r'set \|file1\| to POSIX file "([^"]+)"', text).group(1)
+    log({"action": "export", "deck": deck, "deck_in_open": deck in state.get("open", [])})
+    if deck not in state.get("open", []):
+        fail("copy is not open")
+    if delay_seconds:
+        time.sleep(delay_seconds)
+    Path(target).write_bytes(b"%PDF-1.4\n%synthetic acceptance\n%%EOF\n")
+    print("saved")
+elif "\topen |file0|\n" in text:
+    deck = re.search(r'set \|file0\| to POSIX file "([^"]+)"', text).group(1)
+    state["running"] = True
+    if deck not in state.get("open", []):
+        state.setdefault("open", []).append(deck)
+    save()
+    log({"action": "open", "deck": deck, "exists_at_open": Path(deck).is_file()})
+    if delay_seconds:
+        time.sleep(delay_seconds)
+    if config.get("on_open") == "fail":
+        fail("open refused (-9074)")
+    print("opened")
+else:
+    fail("unrecognized script")
+"""
+
+
+class VerifyPowerpointScriptTests(unittest.TestCase):
+    """tools/verify_pptx_powerpoint.py 的假 osascript 测试：不依赖本机真实 PowerPoint，跨平台可跑。"""
+
+    SECRET_USER_DECK = "/synthetic-private/机密目录/用户的机密汇报-不要泄露.pptx"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="ae-verify-script-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.scene_dir = self.root / "scene"
+        self.scene_dir.mkdir()
+        self.fake_osascript = self.root / "bin" / "osascript"
+        self.fake_osascript.parent.mkdir()
+        body = ACCEPTANCE_FAKE_OSASCRIPT.replace("@@SCENE@@", repr(str(self.scene_dir)))
+        self.fake_osascript.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+        self.fake_osascript.chmod(0o755)
+        self.app = self.root / "Microsoft PowerPoint.app"
+        (self.app / "Contents").mkdir(parents=True)
+        (self.app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": BUNDLE_ID}))
+        self.home = self.root / "home"
+        self.container_tmp = self.home / "Library" / "Containers" / BUNDLE_ID / "Data" / "tmp"
+        self.container_tmp.mkdir(parents=True)
+        for patcher in (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.write_scene()
+
+    def write_scene(self, running: bool = True, open_decks=None, **config) -> None:
+        state = {"running": running, "open": list(open_decks or [])}
+        (self.scene_dir / "state.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        (self.scene_dir / "config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+
+    def read_state(self) -> dict:
+        return json.loads((self.scene_dir / "state.json").read_text(encoding="utf-8"))
+
+    def events(self) -> list:
+        path = self.scene_dir / "events.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def leftover_dirs(self) -> list:
+        return sorted(p for p in self.container_tmp.iterdir() if p.name.startswith("ae-"))
+
+    def cli(self, *args: str, outer_timeout: float = 20.0):
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        started = time.monotonic()
+        done = subprocess.run(
+            [
+                sys.executable,
+                str(ACCEPTANCE_TOOL),
+                "--osascript",
+                str(self.fake_osascript),
+                "--app",
+                str(self.app),
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=outer_timeout,
+            check=False,
+            env=env,
+        )
+        return done.returncode, done.stdout, done.stderr, time.monotonic() - started
+
+    def assert_all_checks_ok(self, stdout: str) -> None:
+        lines = [line for line in stdout.splitlines() if line.startswith("check ")]
+        self.assertEqual(len(lines), len(VERIFY_TOOL.CHECK_NAMES), stdout)
+        for name in VERIFY_TOOL.CHECK_NAMES:
+            self.assertTrue(any(line.startswith(f"check {name} ") and line.endswith("ok=True") for line in lines), name)
+        self.assertIn("summary ok=True timeout=False", stdout)
+
+    def assert_no_secret_leak(self, stdout: str, stderr: str) -> None:
+        for text in (stdout, stderr):
+            self.assertNotIn(self.SECRET_USER_DECK, text)
+            self.assertNotIn("用户的机密汇报", text)
+            self.assertNotIn("机密目录", text)
+            self.assertNotIn(str(self.container_tmp), text)
+            self.assertNotIn(str(self.home), text)
+
+    def test_non_macos_skips_before_touching_anything(self):
+        buf = io.StringIO()
+        with mock.patch.object(sys, "platform", "linux"):
+            code = VERIFY_TOOL.main(
+                [
+                    "--osascript",
+                    str(self.fake_osascript),
+                    "--app",
+                    str(self.app),
+                    "--max-call-seconds",
+                    "-1",
+                ],
+                out=buf,
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("ok=True reason=non_macos", buf.getvalue())
+        self.assertEqual(self.events(), [], "非 macOS 跳过不得调用假 osascript")
+        self.assertEqual(self.leftover_dirs(), [])
+
+    def test_normal_run_keeps_user_documents_and_closes_before_deleting(self):
+        self.write_scene(running=True, open_decks=[self.SECRET_USER_DECK])
+
+        code, stdout, stderr, elapsed = self.cli()
+
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertEqual(stderr, "")
+        self.assertLess(elapsed, 15.0)
+        self.assert_all_checks_ok(stdout)
+        self.assert_no_secret_leak(stdout, stderr)
+
+        state = self.read_state()
+        self.assertEqual(state["open"], [self.SECRET_USER_DECK], "使用者原本打开的文稿原样保留")
+        self.assertTrue(state["running"], "原本运行的 PowerPoint 不被退出")
+        self.assertEqual(self.leftover_dirs(), [], "自己临时目录已删除")
+
+        events = self.events()
+        close_events = [e for e in events if e["action"] == "close_attempt"]
+        self.assertTrue(close_events, "发出过关闭副本请求")
+        for event in close_events:
+            self.assertTrue(event["exists_at_close"], "每次 close 时目标临时文件仍在磁盘：先关后删")
+            self.assertNotEqual(event["deck"], self.SECRET_USER_DECK, "关闭请求绝不指向使用者文稿")
+            self.assertTrue(Path(event["deck"]).name.startswith("ae-"))
+        self.assertFalse(any(e["action"] == "quit" for e in events), "原本运行的应用不收到 quit")
+        self.assertTrue(all(e.get("deck_in_open", True) for e in events if e["action"] == "export"), "导出时副本已打开")
+
+    def test_normal_run_with_empty_document_list_keeps_running_state(self):
+        self.write_scene(running=True, open_decks=[])
+
+        code, stdout, stderr, _ = self.cli()
+
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assert_all_checks_ok(stdout)
+        self.assertIn("metric docs_total_before=0", stdout)
+        self.assertIn("metric docs_total_after=0", stdout)
+        self.assertTrue(self.read_state()["running"])
+
+    def test_powerpoint_started_by_script_quits_when_idle(self):
+        self.write_scene(running=False, open_decks=[])
+
+        code, stdout, stderr, _ = self.cli()
+
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assert_all_checks_ok(stdout)
+        self.assertIn("metric powerpoint_running_before=False", stdout)
+        self.assertIn("metric powerpoint_running_after=False", stdout)
+        state = self.read_state()
+        self.assertFalse(state["running"], "由脚本拉起的 PowerPoint 在关掉副本后恢复未运行")
+        self.assertEqual(state["open"], [])
+        self.assertTrue(any(e["action"] == "quit" for e in self.events()))
+        self.assertEqual(self.leftover_dirs(), [])
+
+    def test_hang_after_open_times_out_kills_child_and_cleans_own_copy(self):
+        self.write_scene(running=True, open_decks=[self.SECRET_USER_DECK])
+
+        code, stdout, stderr, elapsed = self.cli(
+            "--hang-step", "export_pdf", "--max-call-seconds", "0.8", outer_timeout=12.0
+        )
+
+        self.assertLess(elapsed, 5.0, "挂住 60 秒的步骤必须在 0.8 秒上限附近终止并完成清理")
+        self.assertEqual(code, 2, stdout + stderr)
+        self.assertIn("step export_pdf ok=False timeout=True", stdout)
+        self.assertIn("timeout_step=export_pdf", stdout)
+        self.assertIn("summary ok=False timeout=True", stdout)
+        self.assert_no_secret_leak(stdout, stderr)
+
+        state = self.read_state()
+        self.assertEqual(state["open"], [self.SECRET_USER_DECK], "只关闭本脚本打开的副本，使用者的文稿保留")
+        self.assertEqual(self.leftover_dirs(), [], "超时后副本目录已删除")
+        close_events = [e for e in self.events() if e["action"] == "close_attempt"]
+        self.assertTrue(
+            close_events and all(e["exists_at_close"] for e in close_events), "先关后删在超时清理中同样成立"
+        )
+        for line in stdout.splitlines():
+            if (
+                line.startswith("check ")
+                and not line.startswith("check export_completed ")
+                and not line.startswith("check pdf_valid ")
+            ):
+                self.assertTrue(line.endswith("ok=True"), line)
+
+    def test_hang_during_open_still_closes_copy_that_may_be_open(self):
+        self.write_scene(running=True, open_decks=[self.SECRET_USER_DECK])
+
+        code, stdout, stderr, elapsed = self.cli(
+            "--hang-step", "open_copy", "--max-call-seconds", "0.8", outer_timeout=12.0
+        )
+
+        self.assertLess(elapsed, 6.0)
+        self.assertEqual(code, 2, stdout + stderr)
+        self.assertIn("step open_copy ok=False timeout=True", stdout)
+        self.assertIn("timeout_step=open_copy", stdout)
+        self.assertEqual(self.read_state()["open"], [self.SECRET_USER_DECK], "打开阶段超时遗留的副本也被关掉")
+        self.assertEqual(self.leftover_dirs(), [])
+        self.assert_no_secret_leak(stdout, stderr)
+
+    def test_total_deadline_aborts_remaining_main_steps_but_still_cleans_up(self):
+        self.write_scene(running=True, open_decks=[])
+
+        code, stdout, stderr, elapsed = self.cli(
+            "--total-seconds", "0.6", "--step-delay", "export_pdf=10", "--max-call-seconds", "30", outer_timeout=12.0
+        )
+
+        self.assertLess(elapsed, 6.0)
+        self.assertEqual(code, 2, stdout + stderr)
+        self.assertIn("timeout_step=export_pdf timeout_kind=total_deadline", stdout)
+        self.assertEqual(self.read_state()["open"], [])
+        self.assertEqual(self.leftover_dirs(), [])
+
+    def test_open_refused_failure_still_runs_cleanup_and_reports_step(self):
+        self.write_scene(running=True, open_decks=[self.SECRET_USER_DECK], on_open="fail")
+
+        code, stdout, stderr, _ = self.cli()
+
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("step open_copy ok=False timeout=False", stdout)
+        self.assertIn("error step=open_copy code=open_refused", stdout)
+        self.assertNotIn("-9074", stdout + stderr, "只输出固定错误类别，不转发原始 stderr")
+        self.assertEqual(self.read_state()["open"], [self.SECRET_USER_DECK])
+        self.assertEqual(self.leftover_dirs(), [])
+        self.assert_no_secret_leak(stdout, stderr)
+
+    def test_unclosable_copy_is_never_deleted_before_close(self):
+        self.write_scene(running=True, open_decks=[self.SECRET_USER_DECK], on_close="stuck")
+
+        code, stdout, stderr, _ = self.cli()
+
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("check own_copy_closed expected=True actual=False ok=False", stdout)
+        self.assertIn("check workdir_removed expected=True actual=False ok=False", stdout)
+        leftover = self.leftover_dirs()
+        self.assertEqual(len(leftover), 1, "关不掉时保留目录，不制造文件已删除的幽灵文稿")
+        self.assertEqual(len(list(leftover[0].glob("*.pptx"))), 1, "副本文件仍在磁盘上")
+        self.assertIn(self.SECRET_USER_DECK, self.read_state()["open"])
+
+    def test_evaluate_checks_each_counterexample_fails_only_its_own_check(self):
+        metrics = VERIFY_TOOL._initial_metrics()
+        metrics.update(
+            copy_created=True,
+            copy_opened=True,
+            export_completed=True,
+            pdf_valid=True,
+            close_confirmed=True,
+            workdir_removed=True,
+            ae_open_docs_before=1,
+            ae_open_docs_after=1,
+            ae_tmp_dirs_before=2,
+            ae_tmp_dirs_after=2,
+            other_docs_delta=0,
+            powerpoint_running_before=True,
+            powerpoint_running_after=True,
+        )
+        base_expectations = VERIFY_TOOL.default_expectations(metrics)
+        good = VERIFY_TOOL.evaluate_checks(metrics, base_expectations)
+        self.assertEqual([c.name for c in good], list(VERIFY_TOOL.CHECK_NAMES))
+        self.assertTrue(all(c.ok for c in good))
+
+        for name in VERIFY_TOOL.CHECK_NAMES:
+            with self.subTest(check=name, kind="actual"):
+                broken = dict(metrics)
+                field = VERIFY_TOOL.ACTUAL_FIELDS[name]
+                broken[field] = (not broken[field]) if isinstance(broken[field], bool) else (broken[field] + 1)
+                checks = VERIFY_TOOL.evaluate_checks(broken, base_expectations)
+                self.assertEqual({c.name for c in checks if not c.ok}, {name})
+            with self.subTest(check=name, kind="inject_fault"):
+                expectations = VERIFY_TOOL.apply_fault_injection(base_expectations, [name])
+                checks = VERIFY_TOOL.evaluate_checks(metrics, expectations)
+                self.assertEqual({c.name for c in checks if not c.ok}, {name})
+                self.assertEqual(sum(1 for c in checks if c.ok), len(VERIFY_TOOL.CHECK_NAMES) - 1)
+
+    def test_evaluate_checks_does_not_confuse_bool_and_int(self):
+        expectations = dict(VERIFY_TOOL.default_expectations({}), pdf_valid=1)
+        checks = [c for c in VERIFY_TOOL.evaluate_checks({"pdf_valid": True}, expectations) if c.name == "pdf_valid"]
+        self.assertEqual(len(checks), 1)
+        self.assertFalse(checks[0].ok)
+
+    def test_cli_inject_fault_fails_only_targeted_line_and_cleans_up(self):
+        self.write_scene(running=True, open_decks=[self.SECRET_USER_DECK])
+
+        for name in ("pdf_valid", "ae_open_docs_restored"):
+            with self.subTest(check=name):
+                code, stdout, stderr, _ = self.cli("--inject-fault", name)
+                self.assertEqual(code, 1, stdout + stderr)
+                check_lines = [line for line in stdout.splitlines() if line.startswith("check ")]
+                failed = [line for line in check_lines if line.endswith("ok=False")]
+                self.assertEqual(len(failed), 1, stdout)
+                self.assertTrue(failed[0].startswith(f"check {name} "), failed[0])
+                self.assertIn("summary ok=False timeout=False", stdout)
+                self.assertIn("check own_copy_closed expected=True actual=True ok=True", stdout)
+                self.assertIn("check workdir_removed expected=True actual=True ok=True", stdout)
+                self.assertEqual(self.leftover_dirs(), [], "故障注入只改期望值，不影响清理")
+                self.assertEqual(self.read_state()["open"], [self.SECRET_USER_DECK])
+                self.assert_no_secret_leak(stdout, stderr)
+
+    def test_list_checks_needs_no_powerpoint_and_scripts_avoid_unsafe_forms(self):
+        buf = io.StringIO()
+        code = VERIFY_TOOL.main(["--list-checks"], out=buf)
+        self.assertEqual(code, 0)
+        self.assertEqual(tuple(buf.getvalue().splitlines()), VERIFY_TOOL.CHECK_NAMES)
+        self.assertEqual(self.events(), [])
+        sample = Path("/tmp/ae-synthetic.pptx")
+        pdf = Path("/tmp/ae-synthetic.pdf")
+        for script in (
+            VERIFY_TOOL.script_open_copy(BUNDLE_ID, sample),
+            VERIFY_TOOL.script_export_pdf(BUNDLE_ID, sample, pdf),
+            VERIFY_TOOL.script_close_copy(BUNDLE_ID, sample),
+            VERIFY_TOOL.script_state_counts(BUNDLE_ID),
+        ):
+            self.assertNotIn(" in presentations", script)
+            self.assertNotIn("active presentation", script)
+            self.assertNotIn("close every", script)
+            self.assertNotIn("exists (", script)
 
 
 if __name__ == "__main__":
