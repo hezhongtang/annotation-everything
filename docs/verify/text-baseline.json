@@ -1,0 +1,287 @@
+{
+  "schema": "ae-text-trial/1",
+  "commit": "d77135d9853bffdee5a404e504d4acccbbc88bde",
+  "coverage": {
+    "binary": {
+      "total": 33,
+      "executed": 0,
+      "seconds": 0.0,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 33,
+      "blocked": 0
+    },
+    "css": {
+      "total": 1,
+      "executed": 1,
+      "seconds": 0.000139,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 0,
+      "blocked": 0
+    },
+    "excluded": {
+      "total": 0,
+      "executed": 0,
+      "seconds": 0.0,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 0,
+      "blocked": 0
+    },
+    "git": {
+      "total": 3,
+      "executed": 3,
+      "seconds": 0.000628,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 3,
+      "blocked": 0
+    },
+    "golden": {
+      "total": 2,
+      "executed": 2,
+      "seconds": 0.000465,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 2,
+      "blocked": 0
+    },
+    "html": {
+      "total": 17,
+      "executed": 17,
+      "seconds": 0.007165,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 1,
+      "protected": 17,
+      "blocked": 0
+    },
+    "javascript": {
+      "total": 4,
+      "executed": 4,
+      "seconds": 0.000837,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 4,
+      "blocked": 0
+    },
+    "json": {
+      "total": 17,
+      "executed": 17,
+      "seconds": 0.011356,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 16,
+      "blocked": 0
+    },
+    "jsonl": {
+      "total": 1,
+      "executed": 1,
+      "seconds": 0.000126,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 1,
+      "blocked": 0
+    },
+    "license": {
+      "total": 4,
+      "executed": 4,
+      "seconds": 0.000638,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 4,
+      "blocked": 0
+    },
+    "markdown": {
+      "total": 213,
+      "executed": 213,
+      "seconds": 0.034546,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 168,
+      "blocked": 0
+    },
+    "python": {
+      "total": 175,
+      "executed": 175,
+      "seconds": 0.683441,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 14,
+      "blocked": 0
+    },
+    "shell": {
+      "total": 25,
+      "executed": 25,
+      "seconds": 0.002742,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 25,
+      "blocked": 0
+    },
+    "svg": {
+      "total": 2,
+      "executed": 2,
+      "seconds": 0.000558,
+      "error": 0,
+      "warning": 0,
+      "format": 2,
+      "exception": 0,
+      "protected": 2,
+      "blocked": 0
+    },
+    "toml": {
+      "total": 1,
+      "executed": 1,
+      "seconds": 0.000121,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 0,
+      "blocked": 0
+    },
+    "tsx": {
+      "total": 3,
+      "executed": 3,
+      "seconds": 0.000343,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 3,
+      "blocked": 0
+    },
+    "unknown": {
+      "total": 0,
+      "executed": 0,
+      "seconds": 0.0,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 0,
+      "blocked": 0
+    },
+    "xml": {
+      "total": 1,
+      "executed": 1,
+      "seconds": 0.000224,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 1,
+      "blocked": 0
+    },
+    "yaml": {
+      "total": 28,
+      "executed": 28,
+      "seconds": 0.003752,
+      "error": 0,
+      "warning": 0,
+      "format": 0,
+      "exception": 0,
+      "protected": 28,
+      "blocked": 0
+    }
+  },
+  "tools": {
+    "python": "3.14.6",
+    "text": "1",
+    "ruff": "0.17.5"
+  },
+  "steps": [
+    {
+      "tool": "ruff",
+      "step": "setup",
+      "exit_status": 0,
+      "seconds": 0.15696
+    },
+    {
+      "tool": "ruff",
+      "step": "check",
+      "files": 175,
+      "status": "executed",
+      "exit_code": 0,
+      "seconds": 0.05672
+    },
+    {
+      "tool": "ruff",
+      "step": "format",
+      "files": 175,
+      "status": "executed",
+      "exit_code": 0,
+      "seconds": 0.040027
+    }
+  ],
+  "input_sha256": "530789103e9096a73eddf850033927b8ee502034831f202d133a1c0dd939cfe6",
+  "issues": [
+    {
+      "path": "docs/assets/banner.en.svg",
+      "kind": "svg",
+      "purpose": "双语头图",
+      "rule": "text.final-newline",
+      "message": "核对文件末尾 LF，受保护文件由专用流程处理",
+      "line": 21,
+      "severity": "format",
+      "version": "1",
+      "context": "0d2b8ae83dd89cfec16e954bd203950699801205a3aa1c4a18746f6c684c2b60",
+      "fragment": "",
+      "fingerprint": "56a4a5905ce867bd6828dc2acdba790ec9a695f633c9bb46ac3cfac8c5f586e2"
+    },
+    {
+      "path": "docs/assets/banner.zh.svg",
+      "kind": "svg",
+      "purpose": "双语头图",
+      "rule": "text.final-newline",
+      "message": "核对文件末尾 LF，受保护文件由专用流程处理",
+      "line": 21,
+      "severity": "format",
+      "version": "1",
+      "context": "0d2b8ae83dd89cfec16e954bd203950699801205a3aa1c4a18746f6c684c2b60",
+      "fragment": "",
+      "fingerprint": "7d4c7d96256947b0f15078f9092290682b0048b3f866ef3a0201900fe4829a5b"
+    },
+    {
+      "path": "skill/annotation-everything/evals/verify-structure-and-visual/files/materials/report-draft.html",
+      "kind": "html",
+      "purpose": "预设溢出反例",
+      "rule": "fixture.overflow",
+      "message": "保留已知的画布溢出反例，视觉判定由评测完成",
+      "line": 25,
+      "severity": "exception",
+      "version": "1",
+      "context": "3e73f5340d4cfad0af94f564dbde452706e972f4435069e6516e5fc72988794e",
+      "fragment": "",
+      "fingerprint": "5121c71bd4b434ff19bf1763e66587f54f10449eb4c11f9d0d4b1cad92ef0dc1"
+    }
+  ],
+  "complete": true
+}
