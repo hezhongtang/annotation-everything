@@ -2843,6 +2843,7 @@ def handoff_done(
     by: str = "agent",
     mode: str | None = None,
     accept_rest: bool = False,
+    full_check_evidence: dict | None = None,
     authorize: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """收尾当前阶段。不给 seq 时取最近一个处理中（初改中 / 复核中）的，没有就取最近一个等待接收的。
@@ -2970,6 +2971,12 @@ def handoff_done(
             )
         else:
             raise HandoffError(f"第 {n_seq} 批已经定稿了", code="already-done", seq=n_seq)
+        if not is_video:
+            import report_check
+
+            verification = report_check.batch_verification(review_dir, manifest, item, e["stage"], full_check_evidence)
+            if verification:
+                e["verification"] = verification
         if to == "done":
             if len(document_drafts) == len(mine):
                 _finish(item, notes, items, by, summary)

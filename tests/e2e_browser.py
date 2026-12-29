@@ -64,6 +64,7 @@ sys.path.insert(0, str(ROOT))
 
 import fsutil
 import host_isolation
+from tests.report_inputs import bind_verified_inputs
 
 # 直跑本脚本（uv run …）与 verify.py 的浏览器组共用同一隔离协议：启动任何真实服务前先取宿主机资源锁；
 # 被 verify.py 拉起时父入口已持锁，环境变量会让这次获取按借入处理，不会自锁
@@ -8985,6 +8986,7 @@ def report_verdict_checks(browser, tmp: Path):
         json.dumps(record_for(good, visual=visual_pass, declared=True), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    bind_verified_inputs({"report": good["report"], "script": good["script"], "record": record_path})
     checked = json.loads(
         cli(
             "report_check.py",
@@ -9407,7 +9409,9 @@ def revision_update_checks(browser, tmp: Path):
         if item["id"] == "visual.pages":
             item["pages"] = evidence
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path})
     checked = run_check()
+    first_inputs = checked["record"]["currentInputs"]
     ok(checked["verdict"]["deliverable"] is True, "初态完整记录支持可交付判定")
     ok(checked["record"]["revision"] is None, "初次生成形态没有 revision 声明")
 
@@ -9433,6 +9437,7 @@ def revision_update_checks(browser, tmp: Path):
         "pending": [],
     }
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path}, previous=first_inputs)
     checked = run_check()
     ok(checked["verdict"]["deliverable"] is True, "受影响项重新核验并维护记录后可交付恢复（未受影响证据保留）")
     ok(checked["record"]["revision"]["rechecked"][0] == "content.numbers-charts", "结构化结果披露本次重新核验范围")
@@ -9460,6 +9465,7 @@ def revision_update_checks(browser, tmp: Path):
         "pending": [],
     }
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path}, previous=first_inputs)
     checked = run_check()
     ok(checked["verdict"]["deliverable"] is True, "只改样式经视觉重测与记录维护后恢复")
     ok(checked["coverage"]["content"] == "covered", "内容类覆盖保留（未受影响证据不重查）")
@@ -9475,6 +9481,7 @@ def revision_update_checks(browser, tmp: Path):
         "pending": [{"scope": "第 2 页图表与讲稿对应说法", "reason": "边距变化是否影响表格可读无法确认"}],
     }
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path}, previous=first_inputs)
     checked = run_check()
     ok(checked["verdict"]["deliverable"] is False, "存在待核验项时不能判可交付")
     reasons = "；".join(checked["verdict"]["reasons"])
@@ -9541,6 +9548,7 @@ def revision_update_checks(browser, tmp: Path):
         "pending": [],
     }
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path}, previous=first_inputs)
     checked = run_check()
     page_refs = [c for c in checked["checks"] if c["id"] == "record.pageRefs"][0]
     ok(page_refs["status"] == "pass", "页序重排后记录引用经稳定页面键保持关联")
@@ -9831,6 +9839,7 @@ def legacy_report_checks(browser, tmp: Path):
     }
     record_path = case / "report-record.json"
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report, "script": script, "record": record_path})
     checked = run_check(record=record_path)
     ok(checked["verdict"]["deliverable"] is True, "整体核验请求下为旧报告建立完整记录并恢复可交付判定")
     ok(checked["record"]["fresh"] is True, "补建的记录对应当前产物")
@@ -11732,6 +11741,7 @@ def alignment_navigation_checks(browser, tmp: Path):
         "verdict": {"draftComplete": True, "deliverable": True},
     }
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report, "script": script, "record": record_path})
     checked = json.loads(
         cli(
             "report_check.py",

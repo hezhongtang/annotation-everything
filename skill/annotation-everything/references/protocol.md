@@ -42,6 +42,14 @@ Correct a contradiction only when the material or user instructions provide evid
 
 When other batches or sessions can edit the same sources, coordinate the edit order and preserve their changes. Before finishing, check whether the inspected sources changed again. Recheck affected pages and references. If that cannot be verified, report that the full check is incomplete.
 
+For a requested full check, keep phase evidence inside the controlled review directory, e.g. `proof.json`. Use `record.currentInputs.fingerprint` from `report_check.py --json` at inspection time. Pass the record and script when present. Use the active `reviewId`, `seq` and `stage` (`draft` or `review`). List only the page keys inspected on each side, with an empty script list when there is no script. State specific evidence under `basis` and unresolved scope under `pending`. 一次只记本阶段实际核查的页键，未查部分写入 `pending`。收尾用 `--full-check-evidence` 提交，程序按当时的材料和批次重新比对。
+
+```json
+{"reviewId":"0123456789abcdef","seq":2,"stage":"draft","fingerprint":"<checked fingerprint>",
+ "reportPages":["sum","rev"],"scriptPages":["sum"],"basis":"逐页核对收入期间、单位、计算和引文",
+ "pending":["第 2 页讲稿尚未核对"]}
+```
+
 ## Revision verification records / 改稿核验记录
 
 A report may carry a verification record (`ae-report-record/1`) beside it. After any content, source, or style change, maintain the affected verification info: refresh the artifact hashes, update the affected findings and check results, and declare the revision — the scope rechecked this time (`revision.rechecked` with `basis`) and anything whose affected scope could not be confirmed (`revision.pending` with scope and reason). Stale records never endorse changed artifacts; the check entry keeps a record with pending items from reaching a deliverable verdict. Keep evidence you can prove unaffected; never present unverified work as verified.

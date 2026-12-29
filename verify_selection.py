@@ -126,6 +126,8 @@ SELECTION_RULES = (
             "skill/annotation-everything/scripts/notes_store.py",
             "skill/annotation-everything/scripts/ledger.py",
             "skill/annotation-everything/scripts/report_check.py",
+            "skill/annotation-everything/scripts/report_freshness.py",
+            "tests/report_inputs.py",
             "skill/annotation-everything/scripts/fsutil.py",
         ),
         selectors=(
@@ -142,6 +144,7 @@ SELECTION_RULES = (
             "tests/test_report_reading.py",
             "tests/test_report_structure_visual.py",
             "tests/test_report_revision.py",
+            "tests/test_report_freshness.py",
             "tests/test_report_external_method.py",
             "tests/test_report_alignment.py",
             "tests/test_report_check_deliverables.py",

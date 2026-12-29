@@ -31,6 +31,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 os.environ.pop("AE_LOCALE", None)  # 语言由各用例显式给定
 
+from tests.report_inputs import bind_verified_inputs  # noqa: E402
 import report_check as rc  # noqa: E402
 
 RECORD_SCHEMA = "ae-report-record/1"
@@ -219,6 +220,7 @@ def write_case(d: Path, *, report: str = REPORT, script: str | None = SCRIPT, re
     if record is not None:
         paths["record"] = d / "report-record.json"
         paths["record"].write_bytes((json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        bind_verified_inputs(paths)
     return paths
 
 

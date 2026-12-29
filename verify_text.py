@@ -377,7 +377,10 @@ def _ruff(root, python, report, version):
 
     ruff, setup = resolve_ruff(os.environ, timeout=30)
     steps = [{"tool": "ruff", "step": "setup", **setup}]
-    for name, args in (("check", ["check", "--output-format=json"]), ("format", ["format", "--check"])):
+    for name, args in (
+        ("check", ["check", "--output-format=json"]),
+        ("format", ["format", "--check", "--output-format=json"]),
+    ):
         started = time.perf_counter()
         code = None
         state = "executed"
@@ -390,10 +393,14 @@ def _ruff(root, python, report, version):
             code = proc.returncode
             if code not in (0, 1):
                 raise ValueError
-            if name == "check":
-                found = json.loads(proc.stdout)
-                for issue in found:
-                    path = Path(issue["filename"]).relative_to(root).as_posix()
+            found = json.loads(proc.stdout)
+            if not isinstance(found, list) or bool(code) != bool(found):
+                raise ValueError
+            for issue in found:
+                path = Path(issue["filename"]).relative_to(root).as_posix()
+                if path not in python:
+                    raise ValueError
+                if name == "check":
                     report(
                         path,
                         "ruff." + issue["code"],
@@ -401,12 +408,8 @@ def _ruff(root, python, report, version):
                         issue["location"]["row"],
                         version=version,
                     )
-            else:
-                found = re.findall(r"(?m)^Would reformat: (.+)$", proc.stdout)
-                for path in found:
-                    report(path, "ruff.format", "复查 Ruff 排版差异", severity="format", version=version)
-            if code and not found:
-                raise ValueError
+                else:
+                    report(path, "ruff.format", "复查 Ruff 排版差异", issue["location"]["row"], "format", version)
         except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as exc:
             state = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "blocked"
             for path in python:

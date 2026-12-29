@@ -287,6 +287,10 @@ python3 $S/pptx_edit.py apply 审阅目录 --batch N
 - **没有核验记录的既有报告**：直接审阅、批注、改稿和重建照常进行，不需要补建整套生成记录。用户明确要求整体核验时按完整清单建立记录；无法获得的原始依据登记为缺口，不把报告自身的断言当成来源证据。
 - **状态分离**：核验信息维护只影响报告质量判定，不改变批次状态与复核权限——「已初改·待复核」的批次照旧停下等用户，子代理许可、精确修改与既有停止条件继续约束改稿；重叠操作仍按既有文件锁与批次规则走，不直接改写受锁保护的状态文件。
 
+**逐条定位和补验。** 对照两侧原文，用页键、原始引文和上下文确认唯一位置。引文缺失或重复时保持该条开放，继续独立意见。处理说明要写获准改动和另一侧核对结果。用 `report_check.py --json` 的 `record.impact` 对照新旧版本、来源、页键和结论下标（从 0 起）。`pending` 为尚需补验的检查，`uncertain` 提醒影响面无法缩小。保留原 `verifiedInputs`。实际复验后把该检查 ID 列入 `revision.rechecked`，在对应 `checks[]` 项写 `verifiedFor`（检查当时的 `record.currentInputs.fingerprint`）、`reviewedPages`（涵盖受影响范围的页键列表）、具体 `note` 和实际结果。再跑入口，核对 `impact.rechecked` 和剩余缺口。刷新文件摘要不能代替复验。
+
+**只在本批选了全量勾稽时**，初改、复核各自检查，收尾用 `notes.py done 审阅目录 --seq N --summary "实际范围、修订和待办" --full-check-evidence 审阅目录/proof.json`。证据 JSON 示例见[共用协议](protocol.md#full-check--全量勾稽)。`notes.py batches 审阅目录 --json` 在 `stages[].verification` 保留收尾时的版本、缺口和 `fullCheck`。无证、漏页或版本再次变化时如实停在未完成状态，允许按原阶段要求收尾。
+
 ## 5. 先改后审（两段流程）
 
 用户在「交给 Agent」时可以选这批**做到哪一步**、**是否允许派发子代理**，`wait` 输出的「要求」一行写明：

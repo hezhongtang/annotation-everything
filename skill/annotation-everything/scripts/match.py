@@ -78,3 +78,13 @@ def counterpart(text: str, hay: str) -> tuple[str, str] | None:
     if best and best[0] >= THRESHOLD:
         return "similar", best[1][:300]
     return None
+
+
+def unique_span(text: str, quote: str) -> tuple[int, int] | None:
+    """只定位逐字唯一的引文。近似匹配、重复（包括重叠）或空引文均不授权写入。"""
+    if not quote or not quote.strip():
+        return None
+    start = text.find(quote)
+    if start < 0 or text.find(quote, start + 1) >= 0:
+        return None
+    return start, start + len(quote)

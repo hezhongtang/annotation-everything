@@ -228,6 +228,10 @@
 python3 $S/report_check.py 报告.html --script 讲稿.md --record report-record.json --locale zh-CN
 ```
 
+**核验依据对应哪个版本。** 在材料目录执行上面的命令并加 `--json`，保留结果中的 `record.currentInputs`。首次生成或获准整体核验时，登记此次实际核对的输入为核验记录的顶层 `verifiedInputs`。每个已执行的 `checks[]` 项写明范围、依据、结果，并把检查时的 `currentInputs.fingerprint` 写入该项的 `verifiedFor`。核对前后指纹须一致，期间变化的项重查。最后再跑入口。未执行项不得填写通过证据。
+
+`links` 要指向实际传入的文件。来源应是报告目录内的普通文件，相对该目录填写路径。来源无法核对、旧记录缺少版本依据时，仍可审阅，不能据此确认交付。改稿保留原 `verifiedInputs` 和未受影响的证据，按[改稿规程](workflow.zh-CN.md)补查。
+
 - `report.assets` 按报告所在目录核对媒体、字体和样式。引用缺失或越界时，先恢复资源或移除无用引用，再复核画面。程序仅核对能否打包。讲稿已由需求、路径或摘要声明却漏传时，`script.pages` 记为 `not_run`，补传 `--script` 后再核验。无效页引用会列出 `findings[i].pages[j]` 和目标键，确认并修正后才能报初稿完成。
 - `--json` 输出 `ae-report-check/1` 结构化结果；退出码 0 表示程序检查全部通过（**不代表可交付**），1 表示有检查未通过，2 表示输入或用法错误。
 - 程序检查覆盖：报告可解析、页面键唯一、讲稿逐页对应、记录结构与版本、记录对应当前产物、引用页存在、计算可复算、检查集合完整、读取登记与缺口披露、结论支持映射（support 与 refs 一致、无不受支持的结论）、材料关联（登记映射与 sha256 新鲜度）、视觉证据一致性（声明逐页检查通过就要有覆盖全部报告页的证据）、篇幅约束（`record.length`，支持 `request.lengthSpec` 的硬上限/参考目标与 `data-kind="supplement"` 补充页计数）、改稿维护声明（`revision.rechecked` 与记录检查结果一致，`pending` 披露完整）、对齐偏好与偏离披露（`record.alignment`，校验来源、委派依据、问答工具不可用原因、`pending`/内部冲突与偏离项）、跨页导航与目录范围（`report.navigation`，校验 `#page-<key>`、`data-page-ref` 与 `data-range-start`/`data-range-end` 有效）。程序不执行材料中的代码，不渲染页面，也不推断任意业务口径。摘要里会给出读取汇总（已读 / 部分读取 / 无法读取）、具体未读范围、记录披露的缺口、对齐待确认项/冲突/偏离项（旧记录标未记录偏好）与已检查范围；改稿维护过的记录还会列出本次重新核验的范围与待核验范围。

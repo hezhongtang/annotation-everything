@@ -1,0 +1,269 @@
+"""#274 用合成材料经公开入口复现改稿、核验与收尾。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.test_report_revision import REPORT, SCRIPT, compliant_record, run_check, sha, write_case
+
+
+class VerificationFlow(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.record = compliant_record()
+        self.paths = write_case(self.root, record=self.record)
+
+    def check(self, expected=0):
+        self.paths["record"].write_text(json.dumps(self.record), encoding="utf-8")
+        code, result, _, _ = run_check(self.paths, locale="zh-CN", argv_extra=["--json"])
+        self.assertEqual(code, expected)
+        return result
+
+    def test_only_verified_inputs_support_delivery(self):
+        legacy = self.check()
+        self.assertTrue(legacy["verdict"]["draftComplete"])
+        self.assertFalse(legacy["verdict"]["deliverable"])
+        self.assertEqual(legacy["record"]["impact"]["status"], "unknown")
+        self.verify_initial()
+        changed = REPORT.replace("+12%", "+15%")
+        self.paths["report"].write_bytes(changed.encode())
+        stale = self.check(1)
+        self.assertFalse(stale["verdict"]["deliverable"])
+        self.record["links"]["sha256"]["report"] = sha(changed)
+        refreshed = self.check()
+        self.assertFalse(refreshed["verdict"]["deliverable"])
+        impact = refreshed["record"]["impact"]
+        self.assertEqual(impact["pages"], ["sum"])
+        self.assertEqual(impact["findings"], [0])
+        self.assertIn("visual.pages", impact["pending"])
+        self.assertEqual(impact["previous"]["report"], sha(REPORT))
+        self.assertEqual(impact["current"]["report"], sha(changed))
+        self.assertEqual(impact["current"]["script"], sha(SCRIPT))
+
+    def verify_initial(self):
+        snapshot = self.check()["record"]["currentInputs"]
+        self.record["verifiedInputs"] = snapshot
+        for entry in self.record["checks"]:
+            entry["verifiedFor"] = snapshot["fingerprint"]
+        self.assertTrue(self.check()["verdict"]["deliverable"])
+        return snapshot
+
+    def test_partial_then_complete_source_recheck_and_concurrent_change(self):
+        self.verify_initial()
+        path = "materials/q3-notes.md"
+        material = self.root / path
+        updated = material.read_text(encoding="utf-8") + "核对日期修正。"
+        material.write_bytes(updated.encode())
+        stale = self.check(1)["record"]["impact"]
+        self.assertEqual(stale["sources"], [path])
+        self.assertEqual(stale["pages"], ["sum"])
+        self.assertEqual(stale["findings"], [0])
+        self.record["sources"][0]["sha256"] = sha(updated)
+        self.record["revision"] = {"basis": "材料补充日期", "pending": [], "rechecked": stale["pending"]}
+        result = self.check()
+        self.assertFalse(result["verdict"]["deliverable"])
+        self.assertEqual(result["record"]["impact"]["rechecked"], [])
+        current = result["record"]["currentInputs"]
+        original = self.record["verifiedInputs"]
+        self.record["verifiedInputs"] = current
+        self.assertFalse(self.check()["verdict"]["deliverable"], "只换输入摘要仍没有复验依据")
+        self.record["verifiedInputs"] = original
+
+        def recheck(key):
+            row = next(entry for entry in self.record["checks"] if entry["id"] == key)
+            row["verifiedFor"] = current["fingerprint"]
+            row["note"] = "复核第一段与第 1 页，新增核对日期不影响金额和同期口径。"
+            row["reviewedPages"] = ["sum"]
+
+        recheck("content.claims")
+        partial = self.check()
+        self.assertFalse(partial["verdict"]["deliverable"])
+        self.assertEqual(partial["record"]["impact"]["rechecked"], ["content.claims"])
+        for key in partial["record"]["impact"]["pending"]:
+            recheck(key)
+        self.assertTrue(self.check()["verdict"]["deliverable"])
+        material.write_bytes((updated + "更正。").encode())
+        self.assertFalse(self.check(1)["verdict"]["deliverable"])
+
+    def test_calculation_script_missing_and_uncertain_scope(self):
+        self.verify_initial()
+        finding = self.record["findings"][0]
+        finding["calculation"].update(inputs={"a": 200, "b": 224})
+        result = self.check()
+        self.assertEqual(result["record"]["impact"]["pages"], ["sum"])
+        self.assertIn("content.numbers-charts", result["record"]["impact"]["pending"])
+        self.assertFalse(result["verdict"]["deliverable"])
+        self.paths.pop("script").unlink()
+        result = self.check(1)
+        self.assertFalse(result["record"]["fresh"])
+        self.assertIsNone(result["record"]["currentInputs"]["script"])
+        self.assertTrue(result["record"]["impact"]["uncertain"])
+        self.assertCountEqual(result["record"]["impact"]["pages"], ["sum", "rev", "next"])
+
+    def build(self):
+        import build_viewer
+
+        self.review = self.root / "review"
+        return build_viewer.build(
+            self.paths["report"],
+            self.paths["script"],
+            self.review,
+            no_scan_skills=True,
+            locale="en",
+            rebuild=self.review.exists(),
+        )
+
+    def test_rebuild_and_finish_preserve_progress_and_both_originals(self):
+        import match
+        import notes_store as store
+
+        before = REPORT.replace("贡献主要增量", "贡献主要增量，贡献同期增幅")
+        self.paths["report"].write_bytes(before.encode())
+        self.record["links"]["sha256"]["report"] = sha(before)
+        initial = self.verify_initial()
+        self.assertTrue(self.build()["verification"]["deliverable"])
+        _, ambiguous = store.add(self.review, {"page": 1, "key": "sum", "text": "改哪处", "quote": "贡献"})
+        _, precise = store.add(self.review, {"page": 1, "key": "sum", "text": "修订增量说明", "quote": "新开 3 家门店"})
+        store.handoff_submit(self.review, target="review")
+        stage = store.handoff_claim(self.review)
+        self.assertIsNone(match.unique_span(before, ambiguous["quote"]))
+        start, end = match.unique_span(before, precise["quote"])
+        updated = before[:start] + "季内新开 3 家门店" + before[end:]
+        self.paths["report"].write_bytes(updated.encode())
+        store.set_status(
+            self.review,
+            precise["id"],
+            "resolved",
+            by="agent",
+            seq=stage["seq"],
+            resolution="修订报告，讲稿未列门店数，无需改",
+        )
+        rebuilt = self.build()
+        self.assertIn("sum", " ".join(rebuilt["warnings"]))
+        self.assertEqual(rebuilt["verification"]["previous"], initial["fingerprint"])
+        self.assertEqual(
+            self.paths["report"].read_bytes(), before.replace("新开 3 家门店", "季内新开 3 家门店").encode()
+        )
+        self.assertEqual(self.paths["script"].read_bytes(), SCRIPT.encode())
+        done = store.handoff_done(self.review, seq=stage["seq"], summary="仅修订增量说明")
+        self.assertEqual(done["status"], "drafted")
+        self.assertEqual(done["draftedCount"], 1)
+        self.assertEqual(store.load(self.review)["notes"][0]["status"], "open")
+        self.assertIn("无需改", store.load(self.review)["notes"][1]["resolution"])
+        verification = done["stages"][-1]["verification"]
+        self.assertEqual(verification["fullCheck"]["status"], "not_requested")
+        self.assertEqual(verification["pages"], ["sum"])
+        self.assertFalse(verification["deliverable"])
+        self.assertEqual(verification["current"], rebuilt["verification"]["current"])
+
+    def test_full_check_tied_to_scope_stage_and_checked_version(self):
+        import notes_store as store
+
+        inputs = self.verify_initial()
+        review_id = self.build()["reviewId"]
+        for status in ("complete", "partial", "stale"):
+            store.handoff_submit(self.review, "核对口径", full_check=True)
+            batch = store.handoff_claim(self.review)
+            evidence = {
+                "reviewId": review_id,
+                "seq": batch["seq"],
+                "stage": "draft",
+                "fingerprint": inputs["fingerprint"],
+                "basis": "逐页核对两侧数字、时间、引用和口径",
+                "reportPages": ["sum", "rev", "next"],
+                "scriptPages": ["sum", "rev", "next"],
+                "pending": [],
+            }
+            if status == "partial":
+                evidence["scriptPages"].pop()
+            if status == "stale":
+                self.paths["script"].write_bytes((SCRIPT + "更正").encode())
+            done = store.handoff_done(
+                self.review, seq=batch["seq"], summary="实际检查范围见记录", full_check_evidence=evidence
+            )
+            check = done["stages"][-1]["verification"]["fullCheck"]
+            self.assertEqual(check["status"], status)
+            if status != "complete":
+                self.assertTrue(check["pending"])
+                self.assertFalse(done["stages"][-1]["verification"]["deliverable"])
+
+    def test_damaged_record_never_prevents_review_or_gets_rewritten(self):
+        self.verify_initial()
+        self.build()
+        for bad, code in [
+            (b"{", "record.broken"),
+            (b'{"schema":"future"}', "record.version-unknown"),
+            (b'{"schema":"ae-report-record/1"}', "record.field-missing"),
+        ]:
+            self.paths["record"].write_bytes(bad)
+            result = self.build()
+            self.assertFalse(result["verification"]["deliverable"])
+            self.assertIn(code, " ".join(result["warnings"]))
+            self.assertEqual(self.paths["record"].read_bytes(), bad)
+        self.paths["record"].unlink()
+        self.assertFalse(self.build()["verification"]["deliverable"])
+        self.assertFalse(self.paths["record"].exists())
+
+    def test_unresolved_file_mismatched_path_and_duplicate_fields(self):
+        self.verify_initial()
+        path = "materials/q3-notes.md"
+        original = (self.root / path).read_bytes()
+        (self.root / path).unlink()
+        unverified = self.check()
+        source = next(c for c in unverified["checks"] if c["id"] == "record.sources")
+        self.assertEqual(source["status"], "not_run")
+        self.assertEqual(source["code"], "record.source-unavailable")
+        self.assertFalse(unverified["verdict"]["deliverable"])
+        (self.root / path).write_bytes(original)
+        self.record["links"]["report"] = "renamed.html"
+        self.assertFalse(self.check(1)["verdict"]["deliverable"])
+        self.record["links"]["report"] = "report.html"
+        self.assertTrue(self.check()["verdict"]["deliverable"])
+        valid = json.dumps(self.record)
+        for duplicate in ['"schema": "other"', '"x": NaN']:
+            self.paths["record"].write_text("{" + duplicate + "," + valid[1:], encoding="utf-8")
+            code, result, _, _ = run_check(self.paths, locale="en", argv_extra=["--json"])
+            self.assertEqual(code, 1)
+            self.assertFalse(result["verdict"]["deliverable"])
+
+    def test_done_cli_retains_evidence_and_flags_phase_mismatch(self):
+        from contextlib import redirect_stdout
+        import io
+        import notes
+        import notes_store as store
+
+        inputs = self.verify_initial()
+        review_id = self.build()["reviewId"]
+        store.handoff_submit(self.review, "全量核对", target="review", full_check=True)
+        batch = store.handoff_claim(self.review)
+        proof = self.review / "proof.json"
+        proof.write_text(
+            json.dumps(
+                {
+                    "reviewId": review_id,
+                    "seq": batch["seq"],
+                    "stage": "review",
+                    "fingerprint": inputs["fingerprint"],
+                    "basis": "逐页核对",
+                    "reportPages": ["sum", "rev", "next"],
+                    "scriptPages": ["sum", "rev", "next"],
+                    "pending": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(
+                notes.main(["done", str(self.review), "--seq", str(batch["seq"]), "--full-check-evidence", str(proof)]),
+                0,
+            )
+            self.assertEqual(notes.main(["batches", str(self.review)]), 0)
+        self.assertIn("reviewId/seq/stage", out.getvalue())
+        stored = store.handoff_load(self.review)["items"][-1]["stages"][-1]["verification"]
+        self.assertEqual(stored["fullCheck"]["status"], "unknown")
+        self.assertFalse(stored["deliverable"])

@@ -41,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_viewer
 import fsutil
 import i18n
+import report_freshness
 
 RECORD_SCHEMA = "ae-report-record/1"
 RESULT_SCHEMA = "ae-report-check/1"
@@ -320,7 +321,8 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
         c.set("record.structure", "fail", code="record.broken", reason=str(exc))
         return None, False
     try:
-        record = json.loads(raw.decode("utf-8"))
+        invalid_numbers = []
+        record = report_freshness.load_json(raw, invalid_numbers)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         c.set("record.structure", "fail", code="record.broken", reason=str(exc))
         return None, False
@@ -342,12 +344,18 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
         c.set("record.structure", "fail", code="record.field-missing", fields="、".join(missing))
         return None, False
     type_errors = []
+    if not isinstance(record["generatedAt"], str) or not record["generatedAt"].strip():
+        type_errors.append("generatedAt")
+    if "verifiedInputs" in record and not report_freshness.valid_snapshot(record["verifiedInputs"]):
+        type_errors.append("verifiedInputs")
     if "summary" in record and not isinstance(record["summary"], str):
         type_errors.append("summary")
     links = record["links"]
     if (
         not isinstance(links, dict)
         or not isinstance(links.get("report"), str)
+        or not links["report"].strip()
+        or (links.get("script") is not None and not isinstance(links["script"], str))
         or not isinstance(links.get("sha256"), dict)
         or not isinstance(links.get("sha256", {}).get("report"), str)
     ):
@@ -373,6 +381,10 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
         not isinstance(item, dict) or not isinstance(item.get("id"), str) for item in record["checks"]
     ):
         type_errors.append("checks[].id")
+    if isinstance(record["checks"], list) and not type_errors:
+        ids = [row["id"] for row in record["checks"]]
+        if len(ids) != len(set(ids)):
+            type_errors.append("checks[].id")
     if isinstance(record["findings"], list):
         for i, finding in enumerate(record["findings"]):
             if not isinstance(finding, dict):
@@ -388,21 +400,33 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
     if type_errors:
         c.set("record.structure", "fail", code="record.bad-type", fields="、".join(type_errors))
         return None, False
+    if invalid_numbers:
+        check_calculations(record, c)
+        c.set("record.structure", "fail", code="record.broken", reason="invalid JSON number")
+        return None, False
     c.set("record.structure", "pass")
     return record, True
 
 
-def check_freshness(record: dict | None, report_sha: str, script_sha: str | None, c: Checks) -> bool:
+def check_freshness(
+    record: dict | None, report_sha: str, script_sha: str | None, c: Checks, report_path: Path, script_path: Path | None
+) -> bool:
     """记录里的产物哈希对不对得上当前文件（传入当前文件的 sha256，没有讲稿为 None）；
     返回记录是否新鲜（无记录为 False）。"""
     if record is None:
         return False
     links = record["links"]
     changed = []
-    if links["sha256"]["report"] != report_sha:
+    if (
+        links["sha256"]["report"] != report_sha
+        or report_freshness.local_file(report_path.parent, links["report"]) != report_path.resolve()
+    ):
         changed.append(str(links.get("report") or "report"))
     script_hash = links["sha256"].get("script")
-    if script_sha is not None and script_hash != script_sha:
+    if script_path is not None and (
+        script_hash != script_sha
+        or report_freshness.local_file(report_path.parent, links.get("script")) != script_path.resolve()
+    ):
         changed.append(str(links.get("script") or "script"))
     if changed:
         c.set("record.freshness", "fail", code="record.stale", items="、".join(changed))
@@ -706,7 +730,7 @@ def content_cap(
 # ── 材料关联（#72：结论引用的材料登记在案，sha256 对应材料内容） ─────────────
 
 
-def check_record_sources(record: dict, base_dir: Path, info: dict, c: Checks) -> bool:
+def check_record_sources(record: dict, hashes: dict, info: dict, c: Checks) -> bool:
     """材料关联检查：登记项合法、结论引用的材料已登记、sha256 与报告旁材料一致。
 
     返回是否存在过期或无法对应的材料：旧核验结果均标为 unverified。
@@ -743,9 +767,8 @@ def check_record_sources(record: dict, base_dir: Path, info: dict, c: Checks) ->
         h = s.get("sha256")
         if not (isinstance(h, str) and h):
             continue
-        try:
-            current = sha256_bytes((base_dir / s["path"]).read_bytes())
-        except OSError:
+        current = hashes.get(s["path"])
+        if current is None:
             unresolved.append(s["path"])
             continue
         if current != h:
@@ -757,7 +780,11 @@ def check_record_sources(record: dict, base_dir: Path, info: dict, c: Checks) ->
         c.add_warning("check.warn.sourceUnresolved", items="、".join(dict.fromkeys(unresolved)))
     if info["no_hash"]:
         c.add_warning("check.warn.sourceNoHash", items=join_claims(sorted(dict.fromkeys(info["no_hash"]))))
-    c.set("record.sources", "pass")
+    if unresolved:
+        c.set("record.sources", "not_run", code="record.source-unavailable")
+        c.items["record.sources"]["detail"] = t(c.locale, "check.warn.sourceUnresolved", items="、".join(unresolved))
+    else:
+        c.set("record.sources", "pass")
     return bool(unresolved)
 
 
@@ -1734,6 +1761,7 @@ def summarize(
     alignment: dict | None = None,
     length_info: dict | None = None,
     deliverables: list[dict] | None = None,
+    impact: dict | None = None,
 ) -> dict:
     reasons: list[str] = []
     failed_program = [item for item in checks.failed() if item["id"] != "record.deliverables"]
@@ -1762,6 +1790,20 @@ def summarize(
         if cap is not None and CAP_SEVERITY[cap] > CAP_SEVERITY[coverage[kind]]:
             capped[kind] = True
             coverage[kind] = cap
+    if impact and impact["status"] != "current":
+        for key in impact["pending"]:
+            kind = KNOWN_RECORD_CHECKS[key]
+            if coverage[kind] == "covered":
+                coverage[kind] = "unverified"
+                capped[kind] = True
+        reasons.append(
+            t(
+                checks.locale,
+                "check.reason.inputs",
+                pages=", ".join(impact["pages"]) or "?",
+                items=", ".join(impact["pending"]),
+            )
+        )
     dev_names = _alignment_dev_names(alignment)
     if alignment and (alignment.get("conflicts") or dev_names):
         if CAP_SEVERITY["partial"] > CAP_SEVERITY[coverage["content"]]:
@@ -1877,7 +1919,13 @@ def summarize(
         "warnings": list(checks.warnings),
         "record": {
             "version": None if record is None else record["schema"],
-            "fresh": bool(record is not None and fresh),
+            "fresh": bool(
+                record is not None
+                and fresh
+                and not script_missing
+                and not source_stale
+                and (not impact or impact["status"] == "current")
+            ),
             "method": method_info,
             "declaredDeliverable": declared,
             "declaredDraftComplete": None if record is None else bool(record["verdict"].get("draftComplete")),
@@ -1890,6 +1938,8 @@ def summarize(
             },
             "scopes": scopes,
             "revision": revision,
+            "impact": impact,
+            "currentInputs": impact["current"] if impact else None,
             "alignment": alignment,
             "length": length_info,
         },
@@ -1907,7 +1957,12 @@ def summarize(
 
 
 def check_report(
-    report_path: Path, script_path: Path | None = None, record_path: Path | None = None, locale: str | None = None
+    report_path: Path,
+    script_path: Path | None = None,
+    record_path: Path | None = None,
+    locale: str | None = None,
+    *,
+    inspect_deliverables: bool = True,
 ) -> dict:
     """检查一套报告产物；返回结构化结果（字段名与状态值语言无关）。"""
     loc = i18n.resolve_locale(locale, system_languages=i18n.system_languages())
@@ -1960,7 +2015,7 @@ def check_report(
     record, record_ok = load_record(record_path, c)
     report_sha = sha256_bytes(report_bytes)
     script_sha = None if script_bytes is None else sha256_bytes(script_bytes)
-    fresh = check_freshness(record, report_sha, script_sha, c)
+    fresh = check_freshness(record, report_sha, script_sha, c, report_path, script_path)
     claims_info = None
     calc_pending: list[str] = []
     source_stale = False
@@ -1969,21 +2024,37 @@ def check_report(
     alignment = None
     length_info = None
     deliverables = None
+    impact = None
     if record is not None:
         claims_info = analyze_claims(record)
         check_page_refs(record, pages, c)
         calc_pending = check_calculations(record, c)
         check_record_claims(claims_info, c)
         check_record_method(record, c)
-        source_stale = check_record_sources(record, report_path.parent, claims_info, c)
+        hashes = report_freshness.source_hashes(record, report_path.parent)
+        source_stale = check_record_sources(record, hashes, claims_info, c)
+        current = report_freshness.snapshot(record, report_doc, pages, report_sha, script_sha, hashes)
+        applicable = set(KNOWN_RECORD_CHECKS)
+        if script_text is None and not script_declared_but_missing(record, False):
+            applicable.difference_update(SCRIPT_SCOPED_CHECKS)
         check_record_checks(record, c, script_present=script_text is not None)
         reading = check_reading(record, c)
         check_record_visual(record, pages, c)
         length_info = check_record_length(record, pages, c)
         revision = check_record_revision(record, c)
+        impact = report_freshness.impact(record, current, all(p["stable"] for p in pages), applicable, revision)
         alignment = check_record_alignment(record, c)
-        deliverables = check_record_deliverables(record, report_path.parent, c)
+        if impact["status"] != "current" and c.items["record.freshness"]["status"] == "pass":
+            c.set("record.freshness", "not_run", code="record.recheck-required")
+            c.items["record.freshness"]["detail"] = t(
+                loc, "check.reason.inputs", pages=", ".join(impact["pages"]) or "?", items=", ".join(impact["pending"])
+            )
+        if inspect_deliverables:
+            deliverables = check_record_deliverables(record, report_path.parent, c)
         if script_declared_but_missing(record, script_text is not None):
+            if c.items["record.freshness"]["status"] == "pass":
+                c.set("record.freshness", "not_run", code="script.missing")
+                c.items["record.freshness"]["detail"] = t(loc, "check.reason.scriptDeclaredMissing")
             c.set("script.pages", "not_run", code="script.missing")
             c.items["script.pages"]["detail"] = t(loc, "check.reason.scriptDeclaredMissing")
             c.add_warning("check.warn.scriptDeclaredMissing")
@@ -2002,7 +2073,12 @@ def check_report(
         alignment=alignment,
         length_info=length_info,
         deliverables=deliverables,
+        impact=impact,
     )
+    if not record:
+        result["record"]["currentInputs"] = report_freshness.snapshot(
+            {"findings": []}, report_doc, pages, report_sha, script_sha, {}
+        )
     result["schema"] = RESULT_SCHEMA
     result["inputs"] = {
         "report": {"path": report_path.name, "sha256": report_sha},
@@ -2010,6 +2086,88 @@ def check_report(
         "record": None if record_path is None else {"path": record_path.name},
     }
     result["locale"] = loc
+    return result
+
+
+def review_verification(report, script, locale):
+    """构建与阶段收尾共用同一只读入口，只核对主报告及其材料，额外交付另验。"""
+    candidate = report.parent / "report-record.json"
+    if candidate.is_symlink() or candidate.exists() and not candidate.is_file():
+        raise UsageError("record.broken")
+    path = candidate if candidate.is_file() else None
+    result = check_report(report, script, path, locale, inspect_deliverables=False)
+    data = result["record"]
+    impact = data["impact"] or {}
+    inputs = data["currentInputs"]
+    failures = [item["code"] or item["id"] for item in result["checks"] if item["status"] in ("fail", "not_run")]
+    if path is None:
+        failures.append("record.missing")
+    missing = [name for name, value in inputs["sources"].items() if not value]
+    pending = [entry["scope"] for entry in (data["revision"] or {}).get("pending", [])]
+    return {
+        "status": "current" if result["verdict"]["deliverable"] else "pending",
+        "deliverable": result["verdict"]["deliverable"],
+        "previous": impact.get("previous", {}).get("fingerprint"),
+        "current": inputs["fingerprint"],
+        "reportPages": list(inputs["pages"]),
+        "scriptPages": list(inputs["pages"]) if inputs["script"] else [],
+        "inputGaps": missing
+        + [
+            x
+            for x in failures
+            if x.startswith(("report.", "script.", "record.broken", "record.field-", "record.bad-", "record.version-"))
+        ],
+        "issues": failures + missing,
+        "pages": impact.get("pages", []),
+        "sources": impact.get("sources", []),
+        "findings": impact.get("findings", []),
+        "rechecked": impact.get("rechecked", []),
+        "pending": impact.get("pending", []) + pending,
+    }
+
+
+def safe_verification(report, script, locale):
+    # 损坏的旁证不能妨碍保存或按进度收尾。绝不把异常当作通过。
+    try:
+        return review_verification(report, script, locale)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError, UsageError):
+        return {"status": "unknown", "deliverable": False, "issues": ["record.broken"]}
+
+
+def verification_text(summary, locale):
+    locale = locale or i18n.DEFAULT_LOCALE
+    parts = []
+    if not summary.get("deliverable"):
+        parts.append(t(locale, "check.deliverable.no"))
+        for key in ("issues", "pages", "sources", "findings", "rechecked", "pending"):
+            if summary.get(key):
+                parts.append(f"{key}={', '.join(map(str, summary[key]))}")
+        if summary.get("current"):
+            parts.append(f"{summary.get('previous') or '?'} → {summary['current']}")
+        parts.append(t(locale, "check.review.restore"))
+    full = summary.get("fullCheck", {})
+    if full and full["status"] != "not_requested":
+        parts.append(t(locale, "check.review.full", status=full["status"], pending=", ".join(full["pending"]) or "—"))
+    return " · ".join(parts)
+
+
+def batch_verification(review_dir, manifest, item, stage, evidence):
+    if not manifest or manifest.get("format", {}).get("report") in ("video", "pptx", "docx"):
+        return None
+    try:
+        sources = build_viewer.resolve_sources(review_dir, manifest)
+        report = sources["report"]
+        if not report or not build_viewer.is_html_report(report):
+            return None
+        result = safe_verification(report, sources.get("script"), manifest.get("locale"))
+    except build_viewer.BuildError:
+        result = {"status": "unknown", "deliverable": False, "issues": ["source.missing"]}
+    check = {"status": "not_requested", "pending": []}
+    if item.get("fullCheck") is True:
+        check = report_freshness.full_check(evidence, manifest.get("reviewId"), item["seq"], stage, result)
+        if check["status"] != "complete":
+            result.update(status="pending", deliverable=False)
+    result["fullCheck"] = check
     return result
 
 
