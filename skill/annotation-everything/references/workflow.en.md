@@ -97,6 +97,10 @@ For a multi-topic review that needs navigation, add `--require-sections` on a bu
 
 A successful build saves the checks in `review.json` under `build.sectionCheck` for subsequent rebuilds. Without requirements, zero sections are valid. `--no-sections` hides navigation and clears saved checks. It cannot be combined with a request to require sections.
 
+**Check manual `--sections` ranges after adding, removing, or reordering pages.** Ranges use page numbers. When reusing saved ranges, the builder reports changes in page count and lists pages newly outside all sections. With unique, stable keys, it also identifies changes to each section’s first or last page and pages that switched sections. You can leave pages such as the cover outside all sections.
+
+By default the builder warns and uses the saved ranges. With current or saved section checks, these changes cause a nonzero exit and leave `index.html` and `review.json` intact. Check the displayed `--sections` value, edit it if needed, and pass it again, for example `python3 "$S/build_viewer.py" --rebuild "$R" --sections "Opening:1-2,Body:3-5"`. Explicit ranges must still satisfy the declared checks.
+
 For PPTX inputs, run `check_pptx_fonts.py input.pptx --locale en` before conversion and add `--pdf converted.pdf` afterwards. Exit codes are 0 for no detected difference, 1 for discrepancies or unknowns, and 2 for input or tool errors. Verify wrapping, spacing, and overlap on every converted page; matching font names do not prove correct glyph rendering.
 
 `--report` also accepts a Word document (`.docx`) directly: the review page is generated with the pagination, page size, and orientation Word saved — no HTML conversion step. The generator prints the **pagination confidence** (verified / unverified / estimated) and records it in the page banner; estimated page numbers are not Word page numbers, and the page suggests saving the document once in Word or WPS and rebuilding. Structure and write-back limits, including the support matrix, are in the [format reference](formats.en.md) under "Word documents (DOCX)." **Read the pagination and limits warnings before delivery.**

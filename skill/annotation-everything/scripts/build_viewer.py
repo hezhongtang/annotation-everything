@@ -38,6 +38,7 @@ import os
 import re
 import secrets
 import sys
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
@@ -440,7 +441,89 @@ def parse_sections_arg(arg: str, *, locale: str | None = None) -> list[list]:
     return out
 
 
-def check_sections(sections: list[list], page_numbers: set[int], check: dict, locale: str | None) -> None:
+def manifest_pages(pages: list[dict], sections: list[list]) -> list[dict]:
+    return [
+        {
+            "n": p["n"],
+            "key": p["key"],
+            "stable": p["stable"],
+            "title": html.unescape(p["title"]),
+            "section": next((s[0] for s in sections if s[1] <= p["n"] <= s[2]), ""),
+            **(
+                {"w": p["w"], "h": p["h"], "orient": p["orient"], "label": p["label"]}
+                if "w" in p and "label" in p
+                else {"w": p["w"], "h": p["h"], "orient": p["orient"]}
+                if "w" in p
+                else {}
+            ),
+        }
+        for p in pages
+    ]
+
+
+def unique_stable_pages(pages: list[dict]) -> dict[str, dict]:
+    counts = Counter(p.get("key") for p in pages)
+    return {p["key"]: p for p in pages if p.get("stable") and p.get("key") and counts[p["key"]] == 1}
+
+
+def section_changes(previous: list[dict], pages: list[dict], sections: list[list], locale: str | None) -> list[str]:
+    """比较沿用手工页码范围前后的清单。只用稳定键判断是否换页。"""
+    if not previous:
+        return []
+    old = {p["n"]: p for p in previous if "n" in p}
+    current = {p["n"]: p for p in pages}
+    old_keys = unique_stable_pages(previous)
+    current_keys = unique_stable_pages(pages)
+    changes = []
+    if len(previous) != len(pages):
+        changes.append(diag(locale, "build.sections.pageCount", before=len(previous), after=len(pages)))
+    for name, start, end in sections:
+        boundaries = [(start, "build.sections.start")]
+        if end != start:
+            boundaries.append((end, "build.sections.end"))
+        for n, message in boundaries:
+            before, after = old.get(n), current.get(n)
+            if not (before and before.get("key") in old_keys and after and after["key"] in current_keys):
+                continue
+            if before["key"] != after["key"]:
+                changes.append(
+                    diag(
+                        locale,
+                        message,
+                        name=name,
+                        page=n,
+                        before=f"“{before.get('title', '')}” [{before['key']}]",
+                        after=f"“{after['title']}” [{after['key']}]",
+                    )
+                )
+    for page in pages:
+        stable = page["key"] in current_keys
+        before = old_keys.get(page["key"]) if stable else None
+        if before:
+            if not isinstance(before.get("section"), str) or before["section"] == page["section"]:
+                continue
+            unassigned = diag(locale, "build.sections.unassigned")
+            changes.append(
+                diag(
+                    locale,
+                    "build.sections.moved",
+                    page=page["n"],
+                    title=page["title"],
+                    before=before["section"] or unassigned,
+                    after=page["section"] or unassigned,
+                )
+            )
+        elif not page["section"]:
+            # 没有稳定键时只能按页码排除原有空缺。有稳定键时，原来的封面可能已移到别处。
+            prior = old.get(page["n"])
+            if prior is None or (stable and prior.get("key") in old_keys):
+                changes.append(diag(locale, "build.sections.uncovered", page=page["n"], title=page["title"]))
+    return changes
+
+
+def check_sections(
+    sections: list[list], page_numbers: set[int], check: dict, locale: str | None, stale: str = ""
+) -> None:
     """核对交付方声明的板块导航。页面和清单都使用同一份 sections。"""
     if not isinstance(check, dict):
         raise BuildError(diag(locale, "build.sections.invalid"))
@@ -470,6 +553,8 @@ def check_sections(sections: list[list], page_numbers: set[int], check: dict, lo
                 errors.append(
                     diag(locale, "build.sections.name", index=i + 1, expected=names[i], actual=sections[i][0])
                 )
+    if stale:
+        errors.append(stale)
     if errors:
         raise BuildError("\n".join(errors))
 
@@ -1061,6 +1146,7 @@ def build(
     render_timeout: float | None = None,
     section_check: dict | None = None,
     pptx_pdf: Path | None = None,
+    rebuild: bool = False,
 ) -> dict:
     try:
         with vault_reviews.operation(out) as root:
@@ -1084,6 +1170,7 @@ def build(
                 root,
                 section_check,
                 pptx_pdf,
+                rebuild,
             )
     except vault.VaultError as exc:
         raise BuildError(f"{exc.code}: {diag(locale, f'vault.err.{exc.code}')}") from None
@@ -1109,6 +1196,7 @@ def _build(
     root,
     section_check,
     pptx_pdf,
+    rebuild,
 ) -> dict:
     for item in (report, script, out, asset_root, reuse_movie, pptx_pdf, *(skills_from or ())):
         _reject_unc_path(item)
@@ -1129,6 +1217,9 @@ def _build(
         raise SystemExit(f"错误：{exc}") from exc
     # 命令行预读语言时卷可能尚未挂载。只在进入审阅操作锁后继承实际清单里的检查条件。
     stored_build = preview.get("build") or {}
+    reuse_sections = rebuild and sections_arg is None
+    if reuse_sections:
+        sections_arg = stored_build.get("sections")
     stored_check = stored_build.get("sectionCheck")
     if not no_sections and stored_check is not None:
         if not isinstance(stored_check, dict) or (section_check is not None and not isinstance(section_check, dict)):
@@ -1392,8 +1483,18 @@ def _build(
         sections = []
     else:
         sections = infer_sections(doc, sects)
+    page_records = manifest_pages(pages, sections)
+    stale = ""
+    if reuse_sections and sections_arg and not no_sections and not stored_build.get("noSections"):
+        changes = section_changes(preview.get("pages", []), page_records, sections, locale_choice)
+        if changes:
+            stale = diag(
+                locale_choice, "build.sections.stale", changes="\n".join(changes), ranges=fsutil.quote_cli(sections_arg)
+            )
     if not no_sections and section_check is not None:
-        check_sections(sections, {p["n"] for p in pages}, section_check, locale_choice)
+        check_sections(sections, {p["n"] for p in pages}, section_check, locale_choice, stale)
+    elif stale:
+        assets.warn(stale)
     final_title = title or rtitle or h1 or (video_default_title if video_meta is not None else report.stem)
     if not intro:
         # 讲稿没有前言时用系统默认简介：句子走词典，页面切语言时由 applyLocale 重写
@@ -1546,23 +1647,7 @@ def _build(
             "noScanSkills": no_scan_skills,
         },
         "sections": sections,
-        "pages": [
-            {
-                "n": p["n"],
-                "key": p["key"],
-                "stable": p["stable"],
-                "title": html.unescape(p["title"]),
-                "section": next((s[0] for s in sections if s[1] <= p["n"] <= s[2]), ""),
-                **(
-                    {"w": p["w"], "h": p["h"], "orient": p["orient"], "label": p["label"]}
-                    if "w" in p and "label" in p
-                    else {"w": p["w"], "h": p["h"], "orient": p["orient"]}
-                    if "w" in p
-                    else {}
-                ),
-            }
-            for p in pages
-        ],
+        "pages": page_records,
     }
     if docx_meta is not None:
         manifest["format"] = {"report": "docx", "version": docx_review.FORMAT_VERSION}
@@ -1876,7 +1961,6 @@ def main(argv: list[str] | None = None) -> int:
         a.pptx_pdf = a.pptx_pdf or src.get("pptxPdf")
         a.title = a.title or opt.get("title")
         a.name = a.name or opt.get("name")
-        a.sections = a.sections or opt.get("sections")
         a.no_sections = a.no_sections or (bool(opt.get("noSections")) and not requested_check)
         a.lenient = a.lenient or bool(opt.get("lenient"))
         a.asset_root = a.asset_root or (Path(opt["assetRoot"]) if opt.get("assetRoot") else None)
@@ -1908,6 +1992,7 @@ def main(argv: list[str] | None = None) -> int:
         render_timeout=a.render_timeout,
         section_check=section_check,
         pptx_pdf=a.pptx_pdf,
+        rebuild=bool(a.rebuild),
     )
     for w in r["warnings"]:
         print(t("cli.notes.warning", reason=w), file=sys.stderr)
