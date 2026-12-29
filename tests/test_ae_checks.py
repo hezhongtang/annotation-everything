@@ -199,17 +199,18 @@ class CheckFunctionTests(unittest.TestCase):
         shutil.copytree(self.copy, other / ae.SKILL_SRC)
         serve = other / ae.SERVE_PY
         serve.write_text(serve.read_text(encoding="utf-8").replace(old, "99.1.2"), encoding="utf-8")
-        required = other / ae.SKILL_SRC / "scripts" / "review_stop.py"
-        script = required.read_bytes()
-        required.unlink()
         with patch.object(ae, "__file__", str(other / "ae.py")):
-            error = self.run_maintenance("upgrade", expected=1)
-            for value in (old, "99.1.2", required.name, str(self.copy)):
-                self.assertIn(value, error)
-            self.assertEqual((self.copy / ae.RECORD_NAME).read_bytes(), before)
-            self.assertEqual((self.copy / "scripts" / required.name).read_bytes(), script)
-            self.assertFalse(required.exists())
-            required.write_bytes(script)
+            for name in ("review_stop.py", "notes.py", "listener.py", "report_freshness.py"):
+                required = other / ae.SKILL_SRC / "scripts" / name
+                script = required.read_bytes()
+                required.unlink()
+                error = self.run_maintenance("upgrade", expected=1)
+                for value in (old, "99.1.2", required.name, str(self.copy)):
+                    self.assertIn(value, error)
+                self.assertEqual((self.copy / ae.RECORD_NAME).read_bytes(), before)
+                self.assertEqual((self.copy / "scripts" / required.name).read_bytes(), script)
+                self.assertFalse(required.exists())
+                required.write_bytes(script)
             self.run_maintenance("upgrade")
             self.assertEqual(json.loads((self.copy / ae.RECORD_NAME).read_bytes())["version"], "99.1.2")
 

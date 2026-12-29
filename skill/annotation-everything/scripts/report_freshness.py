@@ -66,6 +66,23 @@ def source_hashes(record: dict, root: Path) -> dict:
     return hashes
 
 
+def required_item(row):
+    # 旧记录省略 required 时同样代表必需件。保留错误类型供调用处诊断。
+    return row.get("required", True)
+
+
+def unnamed_required(record):
+    rows = record.get("deliverables")
+    return [
+        {"kind": row.get("kind"), "requirePowerpoint": row.get("requirePowerpoint") is True}
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, dict)
+        and required_item(row) is True
+        and isinstance(row.get("kind"), str)
+        and not (row.get("file") or row.get("requestedFile"))
+    ]
+
+
 def required_files(record):
     """按文件保留已确认的必需清单与逐份实机要求，兼容旧记录的 required 声明。"""
     required = {}
@@ -74,7 +91,7 @@ def required_files(record):
         ("actual", record.get("deliverables")),
     ):
         for row in rows if isinstance(rows, list) else []:
-            if not isinstance(row, dict) or (key == "actual" and row.get("required") is not True):
+            if not isinstance(row, dict) or (key == "actual" and required_item(row) is not True):
                 continue
             name = row.get("file") or row.get("requestedFile")
             if isinstance(name, str) and name.strip():
@@ -82,7 +99,7 @@ def required_files(record):
     return required
 
 
-def snapshot(record, doc, pages, report_sha, script_sha, sources):
+def snapshot(record, doc, pages, report_sha, script_sha, sources, assets):
     # 页外的样式、脚本、页序变动无法只归到一个稳定键，须保留全局影响。
     frame = []
     start = 0
@@ -93,6 +110,15 @@ def snapshot(record, doc, pages, report_sha, script_sha, sources):
     frame.append(doc[start:])
     current = {
         "report": report_sha,
+        "assets": assets,
+        # 额外交付件单独核对。它们的增删不改变 HTML 的需求与方法。
+        "brief": digest(
+            [
+                {k: v for k, v in record.get("request", {}).items() if k != "deliverables"},
+                record.get("method"),
+                record.get("deviations"),
+            ]
+        ),
         "script": script_sha,
         "sources": sources,
         "pages": {page["key"]: digest(page["html"]) for page in pages},
@@ -102,6 +128,9 @@ def snapshot(record, doc, pages, report_sha, script_sha, sources):
             for i, item in enumerate(record["findings"])
         },
     }
+    unnamed = unnamed_required(record)
+    if unnamed:
+        current["unnamedRequired"] = unnamed
     required = required_files(record)
     if required:
         current["requiredFiles"] = required
@@ -112,6 +141,26 @@ def valid_snapshot(value):
     if not isinstance(value, dict):
         return False
     fields = ("report", "script", "frame", "sources", "pages", "findings")
+    if "brief" in value:
+        fields += ("brief",)
+    if "assets" in value:
+        if not isinstance(value["assets"], dict) or not all(
+            isinstance(row, dict)
+            and isinstance(row.get("sha256"), str)
+            and type(row.get("shared")) is bool
+            and isinstance(row.get("pages"), list)
+            and all(isinstance(page, str) for page in row["pages"])
+            for row in value["assets"].values()
+        ):
+            return False
+        fields += ("assets",)
+    if "unnamedRequired" in value:
+        if not isinstance(value["unnamedRequired"], list) or not all(
+            isinstance(row, dict) and isinstance(row.get("kind"), str) and type(row.get("requirePowerpoint")) is bool
+            for row in value["unnamedRequired"]
+        ):
+            return False
+        fields += ("unnamedRequired",)
     if "requiredFiles" in value:
         required = value["requiredFiles"]
         if not isinstance(required, dict) or not all(
@@ -157,8 +206,16 @@ def impact(record, current, stable, applicable, revision):
     report_changed = current["report"] != previous["report"]
     script_changed = current["script"] != previous["script"]
     uncertain = not known or (report_changed and (not stable or previous["frame"] != current["frame"] or not pages))
-    if script_changed:
+    if script_changed or previous.get("brief") != current["brief"] or "assets" not in previous:
         uncertain = True
+    assets = changed("assets") if "assets" in previous else set(current["assets"])
+    for name in assets:
+        for version in (previous, current):
+            asset = version.get("assets", {}).get(name)
+            if asset:
+                if asset["shared"] or not stable or not asset["pages"]:
+                    uncertain = True
+                pages.update(asset["pages"])
     linked = set()
     for version in (previous, current):
         for key, row in version["findings"].items():
@@ -186,6 +243,8 @@ def impact(record, current, stable, applicable, revision):
         )
         if findings or sources:
             required.update(("content.numbers-charts", "content.units-dates"))
+        if assets:
+            required.add("visual.pages")
         if report_changed:
             required.update(("visual.pages", "structure.headings", "content.numbers-charts", "content.units-dates"))
         if uncertain:
@@ -223,6 +282,7 @@ def impact(record, current, stable, applicable, revision):
         "current": current,
         "sources": sorted(related_sources),
         "changedSources": sorted(sources),
+        "changedAssets": sorted(assets),
         "findings": sorted(map(int, findings)),
         "pages": sorted(pages),
         "pending": sorted(required),

@@ -750,6 +750,7 @@ class Assets:
         self.total = 0
         self.capture = capture
         self.probe = probe
+        self.inputs: dict[str, dict] = {}
         self.has_references = False
         self.page: dict | None = None
         self.problems: list[str] = []
@@ -796,6 +797,18 @@ class Assets:
             raise vault.VaultError("unsafe-path")
         self.files.add(path)
 
+    def record_input(self, path: Path, data: bytes | None = None) -> None:
+        """只记录解析器实际接受的相对路径和使用范围。共用资源只读一次。"""
+        name = path.relative_to(self.root).as_posix()
+        if name not in self.inputs:
+            digest = hashlib.sha256(data if data is not None else path.read_bytes()).hexdigest()
+            self.inputs[name] = {"sha256": digest, "shared": False, "pages": []}
+        row = self.inputs[name]
+        if self.page is None:
+            row["shared"] = True
+        elif self.page["key"] not in row["pages"]:
+            row["pages"].append(self.page["key"])
+
     def uri(self, ref: str, base: Path) -> str | None:
         r = ref.strip()
         low = r.lower()
@@ -829,8 +842,8 @@ class Assets:
             return None
         try:
             if self.probe:
-                with path.open("rb"):
-                    return None
+                self.record_input(path)
+                return None
             data = f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()
         except OSError:
             self.skip(diag(self.locale, "build.asset.missing", ref=r[:120], base=base))
@@ -1028,7 +1041,10 @@ def report_parts(doc: str, report: Path, assets: Assets) -> tuple[str, str, list
             continue
         try:
             if f.is_file():
-                css = f.read_text(encoding="utf-8", errors="replace")
+                raw_css = f.read_bytes()
+                if assets.probe:
+                    assets.record_input(f, raw_css)
+                css = raw_css.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
                 assets.include(href, base, f)
                 css_parts.append(assets.css(css, f.parent))
                 continue

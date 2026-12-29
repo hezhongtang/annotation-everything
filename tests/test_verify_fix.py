@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.synthetic_git import init_synthetic_git
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -17,12 +19,12 @@ class SafeFixTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.git("init", "-q")
+        self.git = init_synthetic_git(self, self.root)
         for name in ("mixed.py", "own.py", "other.py"):
             self.put(name, b"x = 0\n")
         self.original = {path.name: path.read_bytes() for path in self.root.glob("*.py")}
         self.git("add", ".")
-        self.git("-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial")
+        self.git("commit", "-qm", "initial")
         tools = self.root / ".git"
         for name, body in {
             "uv": 'import json,os\nprint(json.dumps(["0.17.5",os.path.join(os.path.dirname(__file__),"ruff")]))',
@@ -39,9 +41,6 @@ if sys.argv[1] == "format":
         self.env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"])
         for key in ("CI", "GITHUB_ACTIONS"):
             self.env.pop(key, None)
-
-    def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.PIPE)
 
     def put(self, name, contents):
         path = self.root / name

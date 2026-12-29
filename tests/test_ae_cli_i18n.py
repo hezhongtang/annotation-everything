@@ -25,6 +25,7 @@ SERVE_PY = ROOT / "skill" / "annotation-everything" / "scripts" / "serve.py"
 SCRIPTS = ROOT / "skill" / "annotation-everything" / "scripts"
 sys.path.insert(0, str(ROOT))
 import ae  # noqa: E402
+from tests.synthetic_git import init_synthetic_git  # noqa: E402
 
 sys.path.insert(0, str(SCRIPTS))
 
@@ -90,6 +91,7 @@ class AeLocaleTestCase(unittest.TestCase):
     def run_ae(self, *args: str, **extra):
         return subprocess.run(
             [sys.executable, str(self.ae_script), *args],
+            cwd=self.ae_script.parent,
             env=self.env(**extra),
             capture_output=True,
             text=True,
@@ -237,6 +239,17 @@ class HelpAndErrorLanguageTests(AeLocaleTestCase):
 
 
 class DoctorMachineOutputTests(AeLocaleTestCase):
+    def setUp(self):
+        super().setUp()
+        # 仍在仓库内体检。隔离并行 repair 启用的钩子及同仓库服务，确保两种语言看到同一份状态。
+        repo = self.root / "repo"
+        repo.mkdir()
+        init_synthetic_git(self, repo)
+        self.ae_script = repo / "ae.py"
+        shutil.copyfile(AE, self.ae_script)
+        skill = Path("skill") / "annotation-everything"
+        shutil.copytree(ROOT / skill, repo / skill, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+
     def doctor_json(self, *args: str, **extra):
         p = self.run_ae("doctor", "--json", *args, **extra)
         try:
@@ -271,6 +284,8 @@ class DoctorMachineOutputTests(AeLocaleTestCase):
         self.install()
         _, zh = self.doctor_json()
         _, en = self.doctor_json("--locale", "en")
+        self.assertEqual([r["code"] for r in zh["results"]], [r["code"] for r in en["results"]])
+        self.assertEqual({r["code"]: r["status"] for r in zh["results"]}["git-hooks"], "warn")
         for a, b in zip(zh["results"], en["results"]):
             self.assertEqual(a["status"], b["status"], a["code"])
             self.assertEqual(a["category_id"], b["category_id"], a["code"])
@@ -344,12 +359,6 @@ class DoctorMachineOutputTests(AeLocaleTestCase):
         self.assertIn("[通过] python-version", p.stdout)
 
     def test_exit_codes_are_unchanged(self):
-        # 独立来源路径避免把并行 e2e 的同仓库服务识别为本测试空台账的残留服务。
-        repo = self.root / "repo"
-        repo.mkdir()
-        self.ae_script = repo / "ae.py"
-        shutil.copyfile(AE, self.ae_script)
-        shutil.copytree(ROOT / "skill", repo / "skill", ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
         self.assertEqual(self.run_ae("doctor", "--json").returncode, 1, "没安装时安装状态失败")
         self.install()
         p = self.run_ae("doctor")

@@ -289,6 +289,8 @@ python3 $S/pptx_edit.py apply 审阅目录 --batch N
 
 **逐条定位和补验。** 对照两侧原文，用页键、原始引文和上下文确认唯一位置。引文缺失或重复时保持该条开放，继续独立意见。处理说明要写获准改动和另一侧核对结果。用 `report_check.py --json` 的 `record.impact` 对照新旧版本、来源、页键和结论下标（从 0 起）。`pending` 为尚需补验的检查，`uncertain` 提醒影响面无法缩小。保留原 `verifiedInputs`。实际复验后把该检查 ID 列入 `revision.rechecked`，在对应 `checks[]` 项写 `verifiedFor`（检查当时的 `record.currentInputs.fingerprint`）、`reviewedPages`（涵盖受影响范围的页键列表）、具体 `note` 和实际结果。再跑入口，核对 `impact.rechecked` 和剩余缺口。刷新文件摘要不能代替复验。
 
+同路径替换资源也会改变版本。查看 `record.impact.changedAssets`，逐页复核受影响的独立报告和对照页。共用样式、归属不明或任务和方法变化时，按 `pending` 补验全部相关页。旧页码派生键与清单稳定键矛盾的批注保留原位置，确认归属后再改。
+
 **只在本批选了全量勾稽时**，初改、复核各自检查，收尾用 `notes.py done 审阅目录 --seq N --summary "实际范围、修订和待办" --full-check-evidence 审阅目录/proof.json`。证据 JSON 示例见[共用协议](protocol.md#full-check--全量勾稽)。`notes.py batches 审阅目录 --json` 在 `stages[].verification` 保留收尾时的版本、缺口和 `fullCheck`。无证、漏页或版本再次变化时如实停在未完成状态，允许按原阶段要求收尾。
 
 ## 5. 先改后审（两段流程）

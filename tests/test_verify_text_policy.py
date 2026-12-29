@@ -2,12 +2,12 @@
 
 import hashlib
 import json
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 import verify_text
+from tests.synthetic_git import init_synthetic_git
 
 
 class TextPolicyTests(unittest.TestCase):
@@ -15,20 +15,21 @@ class TextPolicyTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.git("init", "-q")
+        self.git = init_synthetic_git(self, self.root)
         self.source = self.root / "doc.md"
         self.source.write_bytes(b"old")
         self.git("add", "doc.md")
-        self.git("-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial")
+        self.git("commit", "-qm", "initial")
         self.baseline = self.root / "baseline.json"
         self.baseline.write_bytes(json.dumps(self.scan()).encode())
         self.digest = hashlib.sha256(self.baseline.read_bytes()).hexdigest()
 
-    def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.PIPE)
-
     def scan(self):
         return verify_text.scan(self.root, specialists=False)
+
+    def test_known_v1_fingerprint_stays_compatible_with_inventory(self):
+        issue = next(i for i in self.scan()["issues"] if i["rule"] == "text.final-newline")
+        self.assertEqual(issue["fingerprint"], "8512510d22346b8a1277f22d084ced8182efdcf192c05bc4e430ca8386e49a12")
 
     def test_line_move_and_same_count_replacement(self):
         from verify_text_policy import Rule, assess

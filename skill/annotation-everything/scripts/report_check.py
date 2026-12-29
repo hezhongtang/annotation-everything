@@ -32,6 +32,7 @@ import re
 import sys
 import posixpath
 import zipfile
+import zlib
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -1407,12 +1408,60 @@ def check_record_alignment(record: dict | None, c: Checks) -> dict | None:
     return align_info
 
 
+def png_structure(data: bytes) -> bool:
+    """验证 PNG 块边界、尺寸与校验和，不展开像素或代替实际看图。"""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    pos, pixels = 8, False
+    while pos + 12 <= len(data):
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        kind = data[pos + 4 : pos + 8]
+        end = pos + size + 8
+        if end + 4 > len(data) or zlib.crc32(data[pos + 4 : end]) != int.from_bytes(data[end : end + 4], "big"):
+            return False
+        if pos == 8:
+            if kind != b"IHDR" or size != 13 or not all(any(data[i : i + 4]) for i in (16, 20)):
+                return False
+        elif kind == b"IDAT" and size:
+            pixels = True
+        elif kind == b"IEND":
+            return pixels and size == 0 and end + 4 == len(data)
+        pos = end + 4
+    return False
+
+
+def render_images(item, render, count):
+    """核对 pptx_render 输出的文件名、目录和完整页序，返回对应的页图清单。"""
+    pages = render.get("pages")
+    directory = _text(render.get("outDir"))
+    if (
+        render.get("schema") != "ae-pptx-render/1"
+        or render.get("status") != "ok"
+        or render.get("file") != Path(item["file"]).name
+        or not directory
+        or not isinstance(pages, list)
+        or len(pages) != count
+    ):
+        return {}
+    images = {}
+    for n, row in enumerate(pages, 1):
+        if not isinstance(row, dict) or type(row.get("page")) is not int or row["page"] != n:
+            return {}
+        name = _text(row.get("image"))
+        if not re.fullmatch(rf"page-0*{n}\.png", name):
+            return {}
+        images[n] = ((Path(directory) / name).as_posix(), row.get("sha256"))
+    return images
+
+
 def pptx_visual(item, check, root, count, digest):
     """逐页核对渲染来源、图片与看图声明，保留缺证类别。"""
     render = item.get("render")
     render = render if isinstance(render, dict) else {}
     rendered = render.get("status", "ok") == "ok" and _text(render.get("tool"))
     stale = digest != render.get("pptxSha256")
+    images = render_images(item, render, count)
+    used = set()
     pages = check.get("pages")
     statuses = dict.fromkeys(range(1, count + 1), "missing" if rendered else "unavailable")
     seen = set()
@@ -1429,8 +1478,15 @@ def pptx_visual(item, check, root, count, digest):
             continue
         image = report_freshness.local_file(root, row.get("image"))
         try:
-            matches = image and sha256_bytes(image.read_bytes()) == row.get("sha256")
-        except OSError:
+            matches = False
+            if image and images.get(n) == (image.relative_to(root.resolve()).as_posix(), row.get("sha256")):
+                stat = image.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                if identity not in used:
+                    used.add(identity)
+                    data = image.read_bytes()
+                    matches = sha256_bytes(data) == row.get("sha256") and png_structure(data)
+        except (OSError, ValueError, RuntimeError):
             matches = False
         if stale or not matches:
             statuses[n] = "stale" if stale else "image"
@@ -1498,6 +1554,27 @@ def cross_format(findings, mappings, html, slides):
     return errors
 
 
+def missing_placeholders(previous, items):
+    """新命名的必需件或保留的占位各抵一件，旧必需件与重复路径不能再抵扣。"""
+    pending = sorted(previous.get("unnamedRequired", []), key=lambda row: row["requirePowerpoint"], reverse=True)
+    used = set(previous.get("requiredFiles", {}))
+    for row in items:
+        if not isinstance(row, dict) or report_freshness.required_item(row) is not True:
+            continue
+        name = _text(row.get("file") or row.get("requestedFile"))
+        if name:
+            if name in used:
+                continue
+            used.add(name)
+        for slot in pending:
+            if slot["kind"] == row.get("kind") and (
+                not slot["requirePowerpoint"] or row.get("requirePowerpoint") is True
+            ):
+                pending.remove(slot)
+                break
+    return pending
+
+
 def check_record_deliverables(record: dict, base_dir: Path, c: Checks, pages: list[dict]) -> list[dict]:
     """独立核对请求与产物。诚实未完成保留补验入口，矛盾的通过声明报程序失败。"""
     import pptx_check
@@ -1507,7 +1584,8 @@ def check_record_deliverables(record: dict, base_dir: Path, c: Checks, pages: li
     required_files = report_freshness.required_files(record)
     for name, desktop in record.get("verifiedInputs", {}).get("requiredFiles", {}).items():
         required_files[name] = desktop or required_files.get(name, False)
-    if items == [] and requested == [] and not required_files:
+    previous = record.get("verifiedInputs", {})
+    if items == [] and requested == [] and not required_files and not previous.get("unnamedRequired"):
         return []
     html = {p["key"]: build_viewer.strip_tags(build_viewer.MASKED.sub(" ", p["html"])) for p in pages}
     problems = []
@@ -1559,11 +1637,13 @@ def check_record_deliverables(record: dict, base_dir: Path, c: Checks, pages: li
             seen_names.add(row["file"])
     manifest_ok = not problems
     names = {_text(x.get("file") or x.get("requestedFile")) for x in items if isinstance(x, dict)}
-    for name in sorted(required_files.keys() - names):
-        fail("required", name)
+    missing = [(name, "pptx") for name in sorted(required_files.keys() - names)]
+    missing.extend((None, row["kind"]) for row in missing_placeholders(previous, items))
+    for name, kind in missing:
+        fail("required", name or kind)
         infos.append(
             {
-                "kind": "pptx",
+                "kind": kind,
                 "file": name,
                 "required": True,
                 "deliverable": False,
@@ -1581,7 +1661,7 @@ def check_record_deliverables(record: dict, base_dir: Path, c: Checks, pages: li
             continue
         file_name = _text(item.get("file"))
         name = file_name or _text(item.get("requestedFile"))
-        required = item.get("required", True)
+        required = report_freshness.required_item(item)
         desktop = item.get("requirePowerpoint", False)
         if type(required) is not bool or type(desktop) is not bool or (item.get("file") is not None and not file_name):
             fail("bad", label)
@@ -2037,7 +2117,18 @@ def summarize(
         reasons.append(t(checks.locale, "check.reason.revisionPending", items=items))
     # 额外交付缺口（issue #180）：用户明确要求的 PPTX 未完成时保留整项请求缺口，
     # 不影响 HTML 自己的可交付判定，也不把已通过的 HTML 检查记成失败。
-    if impact and (not fresh or source_stale or impact["status"] != "current"):
+    # 跨格式清单要求每条结论均有映射，双方一致也不能抵消结论本身的错误或缺证。
+    shared_failed = (
+        cap is not None
+        or any(
+            checks.items[key]["status"] == "fail" for key in ("record.claims", "record.calculations", "record.sources")
+        )
+        or any(
+            checklist.get(key, {}).get("status") == "fail"
+            for key in ("content.claims", "content.units-dates", "content.numbers-charts", "structure.claim-support")
+        )
+    )
+    if impact and (shared_failed or not fresh or source_stale or impact["status"] != "current"):
         for item in deliverables or []:
             if item["deliverable"]:
                 item.update(deliverable=False, state="blocked", resume=t(checks.locale, "check.deck.rebuild"))
@@ -2215,9 +2306,11 @@ def check_report(
     if invalid_script:
         c.set("script.pages", "fail", code="script.parse", detail=invalid_script)
     check_report_navigation(pages, c, report_doc)
+    asset_inputs = {}
     if pages:
         assets = build_viewer.Assets(report_path.resolve().parent, locale=loc, probe=True)
         build_viewer.report_parts(report_doc, report_path, assets)
+        asset_inputs = assets.inputs
         if assets.problems:
             c.set("report.assets", "fail", code="report.asset-unavailable", detail=" ".join(assets.problems))
         elif assets.has_references:
@@ -2243,7 +2336,7 @@ def check_report(
         check_record_method(record, c)
         hashes = report_freshness.source_hashes(record, report_path.parent)
         source_stale = check_record_sources(record, hashes, claims_info, c)
-        current = report_freshness.snapshot(record, report_doc, pages, report_sha, script_sha, hashes)
+        current = report_freshness.snapshot(record, report_doc, pages, report_sha, script_sha, hashes, asset_inputs)
         applicable = set(KNOWN_RECORD_CHECKS)
         if script_text is None and not script_declared_but_missing(record, False):
             applicable.difference_update(SCRIPT_SCOPED_CHECKS)
@@ -2287,7 +2380,7 @@ def check_report(
     )
     if not record:
         result["record"]["currentInputs"] = report_freshness.snapshot(
-            {"findings": []}, report_doc, pages, report_sha, script_sha, {}
+            {"findings": []}, report_doc, pages, report_sha, script_sha, {}, asset_inputs
         )
     result["schema"] = RESULT_SCHEMA
     result["inputs"] = {

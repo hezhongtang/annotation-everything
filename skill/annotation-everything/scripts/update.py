@@ -500,6 +500,8 @@ def install_release(copy: Path, record: dict, release: Path, tag: str, commit: s
     try:
         stage = temp / SKILL
         copy_tracked_skill(release, stage)
+        if content_manifest.missing_required(stage):
+            raise UpdateError("cli.update.badRelease")
         os.chmod(stage, stat.S_IMODE(copy.stat().st_mode))
         updated = {
             **record,

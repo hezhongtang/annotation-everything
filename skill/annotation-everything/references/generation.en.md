@@ -236,6 +236,8 @@ python3 $S/report_check.py report.html --script script.md --record report-record
 
 **Tie each check to its inputs.** Run the command above with `--json` and keep `record.currentInputs` beside the material. For initial generation or authorized overall verification, store the inputs actually reviewed under top-level `verifiedInputs` in the record. Give each performed `checks[]` entry its scope, evidence and result, plus the `currentInputs.fingerprint` at inspection time as `verifiedFor`. Compare fingerprints before and after checking. Repeat affected checks if inputs changed. Rerun the entry. Never attest to an unperformed check.
 
+`record.currentInputs.assets` records relative paths, hashes and page usage for local stylesheets, images, fonts and media, including references inside stylesheets. `brief` covers the request, method and disclosed deviations. Older snapshots lacking this evidence remain reviewable. Recheck them before delivery.
+
 Point `links` at the actual files passed. Register ordinary source files inside the report directory using paths relative to it. A missing input or an older record lacking version evidence allows review while leaving delivery unverified. Preserve `verifiedInputs` and unaffected evidence during edits. Follow the [revision workflow](workflow.en.md).
 
 - `report.assets` checks media, fonts and styles within the report directory. Restore missing or out-of-root assets locally or remove unused references, then inspect the rendered pages. If a script is requested or declared by path or digest and omitted, `script.pages` shows `not_run`. Rerun with `--script`. Resolve invalid `findings[i].pages[j]` references against the listed page keys before marking the draft complete.

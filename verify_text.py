@@ -71,6 +71,11 @@ PRIVATE_NAMES = {
     "events.jsonl",
 }
 NON_TEXT = ("binary", "unknown", "excluded")
+SPECIALISTS = {
+    "verify_text_web": {"html", "css", "javascript", "tsx", "markdown", "svg", "xml"},
+    "verify_text_config": {"json", "jsonl", "yaml", "toml", "shell", "git"},
+}
+BYTE_INVENTORY = "fixtures/verify-text-bytes.json"
 
 
 def classify(path: str) -> tuple[str, str, str]:
@@ -146,6 +151,11 @@ def _hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def issue_fingerprint_v1(row):
+    identity = [row[k] for k in ("path", "kind", "purpose", "rule", "fragment", "version", "context")]
+    return _hash(json.dumps(identity).encode())
+
+
 def _fragments(kind, text):
     if kind == "html":
         for m in re.finditer(r"<(script|style)\b[^>]*>", text, re.I):
@@ -172,7 +182,8 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
     files = {}
     commit = git("rev-parse", "HEAD").strip()
     ignored = set(git("ls-files", "-ci", "-z", "--exclude-per-directory=.gitignore").split("\0"))
-    for path in sorted(set(git("ls-files", "-z").split("\0")) - {""}):
+    tracked = set(git("ls-files", "-z").split("\0")) - {""}
+    for path in sorted(tracked):
         start = time.perf_counter()
         kind, purpose, protection = classify(path)
         if path in ignored:
@@ -192,7 +203,6 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
             files[path] = raw.decode("utf-8")
             row["sha256"] = _hash(raw)
             row["fragments"] = list(_fragments(kind, files[path]))
-            coverage[kind]["executed"] += 1
         except (OSError, UnicodeError):
             row["reason"] = "无法读取常规 UTF-8 文件，检查链接、编码和版本"
         coverage[kind]["seconds"] += time.perf_counter() - start
@@ -211,28 +221,46 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
 
     def report(path, rule, message, line=1, severity="error", version=VERSION, fragment=""):
         row = by_path[path]
-        lines = files[path].split("\n")
+        lines = files.get(path, "").split("\n")
         context = _hash(lines[max(0, min(len(lines), line) - 1)].encode())
-        identity = [path, row["kind"], row["purpose"], rule, fragment, version, context]
-        issues.append(
-            {
-                "path": path,
-                "kind": row["kind"],
-                "purpose": row["purpose"],
-                "rule": rule,
-                "tool": tool,
-                "message": message,
-                "line": line,
-                "severity": severity,
-                "version": version,
-                "context": context,
-                "fragment": fragment,
-                "fingerprint": _hash(json.dumps(identity).encode()),
-                "elapsed_seconds": round(time.perf_counter() - started_scan, 6),
-            }
-        )
+        issue = {
+            "path": path,
+            "kind": row["kind"],
+            "purpose": row["purpose"],
+            "rule": rule,
+            "tool": tool,
+            "message": message,
+            "line": line,
+            "severity": severity,
+            "version": version,
+            "context": context,
+            "fragment": fragment,
+            "elapsed_seconds": round(time.perf_counter() - started_scan, 6),
+        }
+        issue["fingerprint"] = issue_fingerprint_v1(issue)
+        issues.append(issue)
 
-    reference = json.loads((Path(__file__).parent / "fixtures/verify-text-bytes.json").read_text(encoding="utf-8"))
+    tool_root = Path(__file__).resolve().parent
+    if tool_root == root:
+        if BYTE_INVENTORY not in files:
+            raise ValueError("受保护字节清单不可用")
+        reference = json.loads(files[BYTE_INVENTORY])
+        if not isinstance(reference, dict):
+            raise ValueError("受保护字节清单格式错误")
+        for name in sorted(reference.keys() - files.keys()):
+            kind, purpose, protection = classify(name)
+            if name in ignored or kind in NON_TEXT:
+                report(
+                    BYTE_INVENTORY, "protected.excluded", "受保护条目已隔离，请核查清单与忽略规则", severity="blocked"
+                )
+            elif name not in tracked:
+                by_path[name] = dict(kind=kind, purpose=purpose, protection=protection)
+                report(name, "protected.missing", "受保护文件不在跟踪清单，核对删除或改名", severity="blocked")
+            else:
+                report(name, "protected.unreadable", "受保护文件无法读取，恢复原件并核对编码", severity="blocked")
+    else:
+        # 独立片段只按固定开发清单校验已有项，不要求合成仓库包含整个项目。
+        reference = json.loads((tool_root / BYTE_INVENTORY).read_text(encoding="utf-8"))
     for path, text in files.items():
         kind = by_path[path]["kind"]
         start = time.perf_counter()
@@ -263,6 +291,7 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
         for issue in _basic(kind, text):
             report(path, **issue)
         coverage[kind]["seconds"] += time.perf_counter() - start
+        coverage[kind]["executed"] += 1
 
     steps = []
     if python:
@@ -276,23 +305,27 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
             tools[tool] = RUFF_VERSION
             steps = _ruff(root, python, report, RUFF_VERSION)
         coverage["python"]["seconds"] += time.perf_counter() - start
-    for name in ("verify_text_web", "verify_text_config") if specialists else ():
+    for name in SPECIALISTS if specialists else ():
         if only_tools is not None and name not in only_tools:
             continue
         # 只接入开发工具自己的显式注册模块，绝不在待检目录中发现或执行插件。
         tool = name
-        source = Path(__file__).resolve().parent / (name + ".py")
-        if source.parent == root and source.name not in files:
-            continue
-        if not source.is_file() or source.is_symlink():
-            continue
+        source = tool_root / (name + ".py")
         try:
+            if (tool_root == root and source.name not in files) or source.is_symlink() or not source.is_file():
+                raise ImportError
             module = importlib.import_module(name)
             applicable = set(module.KINDS)
             tools[name] = module.VERSION
         except Exception:
-            steps.append({"tool": name, "files": 0, "blocked": len(files)})
-            for path in files:
+            scope = [
+                path
+                for path in files
+                if by_path[path]["kind"] in SPECIALISTS[name]
+                or (name == "verify_text_web" and path == SKILL + "scripts/serve.py")
+            ]
+            steps.append({"tool": name, "files": 0, "blocked": len(scope), "status": "blocked"})
+            for path in scope:
                 report(path, name, "专项模块加载失败，核对开发工具版本后重跑", severity="blocked")
             continue
         started = time.perf_counter()
@@ -334,9 +367,10 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
         counts.update({s: levels[s] for s in ("error", "warning", "format", "exception")})
         members = [r for r in rows if r["kind"] == kind]
         counts["protected"] = sum(bool(r["protection"]) for r in members)
-        counts["blocked"] = sum("reason" in r for r in members) + len(
-            {it["path"] for it in subset if it["severity"] == "blocked"}
-        )
+        blocked = {it["path"] for it in subset if it["severity"] == "blocked"}
+        counts["basic_executed"] = counts["executed"]
+        counts["executed"] -= len(blocked.intersection(files))
+        counts["blocked"] = len(blocked | {r["path"] for r in members if "reason" in r})
         counts["seconds"] = round(counts["seconds"], 6)
     return {
         "schema": SCHEMA,
@@ -350,7 +384,8 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
         "issues": issues,
         "complete": bool(files)
         and not coverage["unknown"]["total"]
-        and not any(c["blocked"] for c in coverage.values()),
+        and not any(c["blocked"] for c in coverage.values())
+        and not any(step.get("status") in ("blocked", "timeout") for step in steps),
     }
 
 
@@ -506,7 +541,7 @@ def main():
     coverage = result["coverage"]
     for kind, c in coverage.items():
         print(
-            f"{kind:12} 基础执行 {c['executed']}/{c['total']}，错误 {c['error']}，提示 {c['warning']}，"
+            f"{kind:12} 基础执行 {c['basic_executed']}，完成 {c['executed']}/{c['total']}，错误 {c['error']}，提示 {c['warning']}，"
             f"格式 {c['format']}，保护 {c['protected']}，例外 {c['exception']}，受阻 {c['blocked']}，{c['seconds']:.3f} 秒"
         )
     for it in result["issues"]:

@@ -2,13 +2,13 @@
 
 import json
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import verify_text
+from tests.synthetic_git import init_synthetic_git
 
 
 class TextTrialTests(unittest.TestCase):
@@ -16,26 +16,18 @@ class TextTrialTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.git("init", "-q")
-        self.git(
-            "-c",
-            "user.name=Synthetic",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "base",
-            "--allow-empty",
-        )
-
-    def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.PIPE)
+        self.git = init_synthetic_git(self, self.root)
+        self.git("commit", "-qm", "base", "--allow-empty")
 
     def put(self, path, data):
         dest = self.root / path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data.encode() if isinstance(data, str) else data)
         self.git("add", "-f", "--", path)
+
+    def test_synthetic_repository_commands_do_not_inherit_signing_configuration(self):
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="commit.gpgsign", GIT_CONFIG_VALUE_0="true"):
+            self.assertEqual(self.git("config", "--default", "false", "--get", "commit.gpgsign").strip(), b"false")
 
     def test_tracked_owners_once_with_private_and_generated_inputs_redacted(self):
         self.put("tools/git-hooks/pre-push", "#!/bin/sh\nexit 1\n")

@@ -92,6 +92,8 @@
            "invocation": "python3 $S/pptx_build.py --deck deck.json --out deck.pptx",
            "deckSpec": "deck.json", "deckSpecSha256": "<deck 规格 sha256>"},
  "render": {"tool": "LibreOffice soffice", "version": "26.2", "notes": "pdftoppm 26.07",
+            "schema": "ae-pptx-render/1", "file": "deck.pptx", "status": "ok", "outDir": "pages",
+            "pages": [{"page": 1, "image": "page-01.png", "sha256": "<页图 sha256>"}],
             "pptxSha256": "<渲染清单中的源文件 sha256>"},
  "checks": {
    "file": {"id": "pptx.file", "status": "pass", "note": "pptx_check 全部通过", "issues": []},
@@ -104,6 +106,10 @@
  "powerpoint": {"status": "not_run", "note": "本机无 PowerPoint，待 PR review 实测"},
  "openIssues": [], "note": ""}
 ```
+
+上例只展示第一页。将本轮 `pptx_render.py --json` 清单中的 `schema`、`file`、`status`、`pptxSha256`、`outDir` 和完整 `pages` 写入 `render`，补上工具信息。嵌套目录用相对报告目录的完整路径填写 `outDir`。页号、PNG 路径和摘要须与逐页看图记录一致。各页文件可同内容，不能复用同一个文件。程序核对 PNG 结构与摘要，仍须逐页查看画面。旧清单缺证时先重新渲染并检查。
+
+旧记录省略 `required` 的件按必需件处理。未命名的占位也按类型、数量与实机要求保留在 `verifiedInputs.unnamedRequired` 中，逐件补齐或经用户确认后重新核验。共用结论缺依据或复算错误时，相同错误出现在两份文件中仍阻止两件交付。仅 HTML 显示失败不影响独立达标的 PPTX。
 
 - `required`：用户明确要求的额外交付写 `true`。必需而未完成时，摘要保留整项请求缺口，但不改变 HTML 自己的可交付判定；「HTML 已可交付、PPTX 未完成」可以同时成立。
 - `build`：HTML 用内置范式、PPTX 用另一种制作工具时分别记清，不能一个笼统的方法名覆盖两种产物。缺 `tool` 或 `invocation`，核验入口判失败——只出现技能名称或一段自述不算调用证据。

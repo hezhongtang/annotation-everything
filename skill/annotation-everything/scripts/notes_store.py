@@ -5153,10 +5153,8 @@ def remap_pages(
                 if (
                     n.get("orphan")
                     or old_key in ambiguous
-                    or (
-                        (derived and not old_key and page not in unchanged_unkeyed)
-                        or (not derived and saved != old_key)
-                    )
+                    or (saved and old_key and saved != old_key)
+                    or (not old_key and (not derived or page not in unchanged_unkeyed))
                 ):
                     if not n.get("orphan"):
                         n["orphan"] = True

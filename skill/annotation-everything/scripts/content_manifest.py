@@ -11,6 +11,25 @@ import stat
 # 自动更新与手动升级共用的最低运行条件。
 REQUIRED_FILES = (
     "scripts/serve.py",
+    "scripts/notes.py",
+    "scripts/notes_store.py",
+    "scripts/analysis_store.py",
+    "scripts/build_viewer.py",
+    "scripts/report_check.py",
+    "scripts/report_freshness.py",
+    "scripts/docx_review.py",
+    "scripts/export_format.py",
+    "scripts/pptx_reader.py",
+    "scripts/pptx_report.py",
+    "scripts/pptx_check.py",
+    "scripts/match.py",
+    "scripts/listener.py",
+    "scripts/wakeup.py",
+    "scripts/vault.py",
+    "scripts/vault_reviews.py",
+    "scripts/video_review.py",
+    "scripts/video_engines.py",
+    "scripts/video_source.py",
     "SKILL.md",
     "scripts/update.py",
     "scripts/content_manifest.py",
@@ -26,7 +45,7 @@ REQUIRED_FILES = (
 
 
 def missing_required(root: Path) -> list[str]:
-    return [name for name in REQUIRED_FILES if not (root / name).is_file()]
+    return [name for name in REQUIRED_FILES if not (root / name).is_file() or (root / name).is_symlink()]
 
 
 def snapshot(root: Path) -> dict:

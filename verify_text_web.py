@@ -14,10 +14,10 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
 
-from verify_text import classify
+from verify_text import SPECIALISTS, classify
 
 VERSION = "1"
-KINDS = {"html", "css", "javascript", "tsx", "markdown", "svg", "xml"}
+KINDS = SPECIALISTS["verify_text_web"]
 PANE = "skill/annotation-everything/word-taskpane/"
 VIEW = "skill/annotation-everything/scripts/viewer_template.html"
 
@@ -231,9 +231,10 @@ def prepare(files, resources, root, steps):
             results[path].append(
                 issue("web.format", "核对开头标记后的多余空格，不改写嵌入内容或受保护文件", severity="format")
             )
-        if path.endswith(".md"):
-            docs[path] = markdown(text, results[path], classify(path)[1])
-        if path.endswith(".svg"):
+        category, purpose, _ = classify(path)
+        if category == "markdown":
+            docs[path] = markdown(text, results[path], purpose)
+        if category == "svg":
             results[path].extend(svg(path, text, resources))
         if path == PANE + "index.html":
             if text.count("<!-- AE-PANE-FRAGMENTS -->") != 1 or any(
@@ -243,11 +244,11 @@ def prepare(files, resources, root, steps):
                 results[path].append(issue("word.fragments", "恢复窗格入口中的片段标记和四个脚本来源"))
         if path == PANE + "manifest.xml":
             results[path].extend(manifest(text, resources))
-        if path.endswith(".html"):
+        if category == "html":
             page = Page(path, text, resources, results[path])
             fragments.extend((path, *data) for data in page.scripts)
-        elif path.endswith((".js", ".cjs", ".css", ".tsx")):
-            kind = path.rsplit(".", 1)[-1]
+        elif category in ("javascript", "css", "tsx"):
+            kind = path.rsplit(".", 1)[-1].lower()
             if kind == "cjs":
                 kind = "test" if path.startswith("tests/") else "commonjs"
             if kind == "js":

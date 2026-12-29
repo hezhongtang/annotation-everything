@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -371,14 +372,70 @@ class TextTrialEntryTests(VerifyEntryTestCase):
         self.assertTrue(json.loads(plan.stdout)["no_reuse"])
 
     def prepare_trial(self):
-        for rel in ("verify_text.py", "verify_text_policy.py", "fixtures/verify-text-bytes.json"):
+        for rel in ("verify_text.py", "verify_text_policy.py"):
             self.repo.write(rel, (ROOT / rel).read_text(encoding="utf-8"))
+        self.repo.write("skill/annotation-everything/NOTICE", "sample\n")
+        self.repo.write(
+            "fixtures/verify-text-bytes.json",
+            json.dumps({"skill/annotation-everything/NOTICE": hashlib.sha256(b"sample\n").hexdigest()}) + "\n",
+        )
+        for name, kind in [("web", "markdown"), ("config", "json")]:
+            self.repo.write(
+                f"verify_text_{name}.py",
+                f"""
+VERSION="example-1"
+KINDS={{{kind!r}}}
+def check(path,text,files,root):
+    return []
+""",
+            )
+        self.repo.git("add", "verify_text_web.py", "verify_text_config.py", "fixtures", "skill")
         self.repo.write("bin/.gitignore", "*\n")  # 合成工具不属于待检源码
         self.repo.write(
             "bin/ruff",
             RUFF_STUB.replace("sys.exit(64)", 'if "--output-format=json" in args: print("[]")'),
             executable=True,
         )
+
+    def trial(self, expected):
+        proc = self.repo.run_verify("run", "text-trial", "--phase", "development")
+        self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+        folder = self.repo.artifact_dir / "runs" / self.repo.latest_run_id()
+        result = json.loads((folder / "text-trial.json").read_bytes())
+        self.assertEqual(result["complete"], expected == 0)
+        return result
+
+    def test_trial_needs_the_modules_it_registers(self):
+        self.prepare_trial()
+        self.repo.write("page.html", "<p>example</p>\n")
+        self.repo.git("add", "page.html")
+        path = "verify_text_web.py"
+        self.repo.git("rm", "--cached", "-f", path)
+        failed = self.trial(1)
+        self.assertTrue(any(i["path"] == "page.html" and i["severity"] == "blocked" for i in failed["issues"]))
+        self.assertEqual(next(s for s in failed["steps"] if s["tool"] == "verify_text_web")["files"], 0)
+        self.repo.git("add", path)
+        self.trial(0)
+
+    def test_trial_protected_inventory_detects_removed_unreadable_and_excluded_files(self):
+        self.prepare_trial()
+        name = "skill/annotation-everything/NOTICE"
+        self.repo.git("rm", "--cached", "-f", name)
+        removed = self.trial(1)
+        self.assertIn("protected.missing", {row["rule"] for row in removed["issues"]})
+        self.repo.git("add", name)
+        (self.repo.path / name).write_bytes(b"\xff")
+        unreadable = self.trial(1)
+        self.assertIn("protected.unreadable", {row["rule"] for row in unreadable["issues"]})
+        self.repo.write(".gitignore", name + "\n")
+        self.repo.write(name, "private_content")
+        excluded = self.trial(1)
+        self.assertIn("protected.excluded", {row["rule"] for row in excluded["issues"]})
+        self.assertNotIn("private_content", json.dumps(excluded))
+        self.assertNotIn(name, json.dumps(excluded))
+        self.repo.write(".gitignore", ".verify/\n*.log\n")
+        self.repo.write(name, "sample\n")
+        self.trial(0)
 
     def test_mixed_trial_reruns_even_when_lint_can_reuse(self):
         self.prepare_trial()
@@ -2685,6 +2742,48 @@ class ReportTests(VerifyEntryTestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return read_record(self.repo.artifact_dir, self.repo.latest_run_id())
 
+    @unittest.skipIf(os.name == "nt", "正式作业运行在 Linux Bash")
+    def test_ci_job_rejects_passed_groups_with_invalid_inputs(self):
+        import textwrap
+
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8").split("  lint:\n")[0]
+        gate = next(step for step in ci.split("      - name: ") if "--gate ci " in step)
+        shell = textwrap.dedent(gate.split("run: |\n", 1)[1]).replace("${{ matrix.python-version }}", "3.12")
+        record = self.prepare("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        path = self.repo.artifact_dir / "runs" / record["run_id"] / "record.json"
+        self.assertTrue(all(row["outcome"] == "passed" for row in record["groups"]))
+        env = dict(self.repo.git_env, GITHUB_STEP_SUMMARY=str(Path(self.temp.name) / "summary"))
+        env.pop("AE_VERIFY_DIR", None)
+        for valid in (True, False):
+            record["result"]["usable_as_evidence"] = valid
+            record["input"]["covers_final_input"] = valid
+            path.write_text(json.dumps(record), encoding="utf-8")
+            step = subprocess.run(["bash", "-e", "-c", shell], env=env, cwd=self.repo.path, capture_output=True)
+            self.assertEqual(step.returncode, int(not valid), step.stderr)
+        self.assertNotIn("continue-on-error: true", gate)
+        self.assertNotIn("--efficiency", gate)
+
+    def test_report_rejects_other_groups_logs_and_malformed_nested_fields(self):
+        record = self.prepare("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        path = self.repo.artifact_dir / "runs" / record["run_id"] / "record.json"
+        for key in ("logs", "input", "result", "commit", "context"):
+            with self.subTest(key=key):
+                broken = json.loads(json.dumps(record))
+                if key == "logs":
+                    logs = broken["evidence"]["logs"]
+                    logs[0] = dict(logs[1], group="unit")
+                else:
+                    broken[key] = ["invalid"]
+                path.write_text(json.dumps(broken), encoding="utf-8")
+                report = self.repo.run_verify("report", "--latest", "--json", "--gate", "ci")
+                self.assertNotIn("Traceback", report.stderr)
+                self.assertEqual(report.returncode, 1)
+                degraded = json.loads(report.stdout)
+                self.assertFalse(degraded["result"]["usable_as_evidence"])
+                self.assertIn("unit.log" if key == "logs" else key, " ".join(degraded["report_validation"]["problems"]))
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(self.repo.run_verify("report", "--latest", "--gate", "ci").returncode, 0)
+
     def test_report_reads_the_record_without_running_tests(self):
         self.unit(UNIT_MARKER)
         self.repo.commit_all("合成标记")
@@ -4458,6 +4557,19 @@ class EvidenceReuseTests(VerifyEntryTestCase):
         self.assertIn("引用已有验证", p.stdout)
 
     # -- 输入与环境变化 -------------------------------------------------------
+
+    def test_reference_to_record_with_malformed_input_is_invalid(self):
+        self.assertEqual(self.verify("run", "serve-check", "--phase", "development").returncode, 0)
+        source = self.repo.artifact_dir / "runs" / self.repo.latest_run_id() / "record.json"
+        self.assertEqual(self.verify("run", "serve-check", "--phase", "review").returncode, 0)
+        self.assertEqual(self.record()["groups"][0]["outcome"], "reused")
+        record = json.loads(source.read_bytes())
+        record["input"] = [1]
+        source.write_text(json.dumps(record), encoding="utf-8")
+        result = self.verify("report", "--latest", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("input", " ".join(json.loads(result.stdout)["report_validation"]["problems"]))
 
     def test_single_byte_change_forces_rerun(self):
         self.verify("run", "--group", "serve-check", "--phase", "development")

@@ -2628,7 +2628,10 @@ def validate_reuse_chain(record: dict, root: Path, problems: list, visiting: Opt
     for group in record.get("groups") or []:
         if group.get("outcome") != REUSED:
             continue
-        reference = group.get("reuse") or {}
+        reference = group.get("reuse")
+        if not isinstance(reference, dict):
+            chain_problems.append("组 %s 的 reuse 不是对象" % group.get("name"))
+            continue
         run_id = reference.get("source_run_id")
         if not isinstance(run_id, str) or not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
             chain_problems.append("组 %s 标记为引用已有验证，但没有来源 run ID" % group.get("name"))
@@ -3312,6 +3315,23 @@ def unit_evidence_matches(record: dict, group: dict, run_dir: Path) -> bool:
 def validate_local_evidence(record: dict, run_dir: Path) -> list:
     """报告、G 复用与 H 投影共用必要字段、实际组日志和有效时长校验。"""
     problems = []
+    # 只修整本次读取的副本，保留磁盘上的坏证据。早期版本没有的字段不补造。
+    for key in ("input", "commit", "result", "context", "environment", "timing"):
+        if key not in record and record.get("wrapper_version") in (1, 2):
+            continue
+        if not isinstance(record.get(key), dict):
+            problems.append("%s 缺失或不是对象" % key)
+            record[key] = {}
+    for key, children in (
+        ("input", ("baseline", "at_start", "at_end")),
+        ("environment", ("os", "python", "ci", "isolation")),
+        ("context", ("selection",)),
+    ):
+        parent = record.get(key, {})
+        for field in children:
+            if field in parent and parent[field] is not None and not isinstance(parent[field], dict):
+                problems.append("%s.%s 不是对象" % (key, field))
+                parent[field] = {}
     if record.get("wrapper_version") not in (1, 2) and (record.get("result") or {}).get("usable_as_evidence"):
         info = record.get("input") or {}
         fingerprint = info.get("fingerprint")
@@ -3341,6 +3361,7 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
             problems.append("缺少 evidence.%s 数组" % key)
     logs = evidence.get("logs") if isinstance(evidence.get("logs"), list) else []
     located_groups = set()
+    log_paths = set()
     lint_log = None
     serve_counts = None
     for log in logs:
@@ -3351,14 +3372,18 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
         if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
             problems.append("日志路径不是根内文件名")
             continue
-        if not isinstance(group, str) or group in located_groups:
+        if not isinstance(group, str) or not group or group in located_groups:
             problems.append("日志分组缺失或重复")
-        else:
-            located_groups.add(group)
+            continue
+        if name != group + ".log" or name in log_paths:
+            problems.append("日志路径重复或与分组不符，应为 %s.log" % group)
+            continue
         target = run_dir / name
-        if log.get("missing") or not target.is_file():
+        if log.get("missing") or target.is_symlink() or not target.is_file():
             problems.append("缺少日志 %s" % name)
             continue
+        located_groups.add(group)
+        log_paths.add(name)
         checksum = log.get("sha256")
         size = log.get("bytes")
         try:
@@ -3748,7 +3773,7 @@ def render_report(record: dict, problems: Optional[list] = None, root: Optional[
             lines.append("  %-11s %-11s 产品测试不适用；没有执行" % (group.get("name"), group.get("outcome")))
             continue
         if group.get("outcome") == REUSED:
-            reference = group.get("reuse") or {}
+            reference = group.get("reuse") if isinstance(group.get("reuse"), dict) else {}
             lines.append(
                 "  %-11s %-11s 引用已有验证 ← run %s（%s 结束，%.1f 小时前）"
                 % (

@@ -92,6 +92,8 @@ Before generation, record confirmed required extras under `request.deliverables`
            "invocation": "python3 $S/pptx_build.py --deck deck.json --out deck.pptx",
            "deckSpec": "deck.json", "deckSpecSha256": "<deck spec sha256>"},
  "render": {"tool": "LibreOffice soffice", "version": "26.2", "notes": "pdftoppm 26.07",
+            "schema": "ae-pptx-render/1", "file": "deck.pptx", "status": "ok", "outDir": "pages",
+            "pages": [{"page": 1, "image": "page-01.png", "sha256": "<page sha256>"}],
             "pptxSha256": "<source file sha256 from the render manifest>"},
  "checks": {
    "file": {"id": "pptx.file", "status": "pass", "note": "pptx_check all passed", "issues": []},
@@ -104,6 +106,10 @@ Before generation, record confirmed required extras under `request.deliverables`
  "powerpoint": {"status": "not_run", "note": "No PowerPoint locally; pending PR review"},
  "openIssues": [], "note": ""}
 ```
+
+The example shows only page one. Copy the current `pptx_render.py --json` manifest fields `schema`, `file`, `status`, `pptxSha256`, `outDir` and all `pages` into `render`. Add tool details. For nested output, enter the full directory relative to the report in `outDir`. Match each inspected page to its page number, PNG path and hash. Identical pixels on separate pages are allowed. Each page needs a distinct file. Verify each image visually in addition to the structural and hash checks. Render and inspect again if an older manifest lacks evidence.
+
+Legacy entries default to required. The snapshot retains unnamed entries by type, count and desktop requirements in `verifiedInputs.unnamedRequired`. Supply each file or confirm the changed request with the user and verify it again. Unsupported findings and incorrect calculations block both files when they share those findings. An HTML display problem alone leaves an independently verified deck eligible.
 
 - `required`: `true` when the user explicitly requested this deliverable. A required-but-unfinished PPTX keeps the whole-request gap in the summary without changing the HTML verdict; "HTML deliverable, PPTX unfinished" can both hold.
 - `build`: when HTML used the built-in paradigm and PPTX another tool, record both separately — one umbrella method name never covers two artifacts. Missing `tool` or `invocation` fails the check; a skill name or a self-description is not invocation evidence.

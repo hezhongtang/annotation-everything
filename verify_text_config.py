@@ -13,9 +13,9 @@ from decimal import Decimal
 from functools import partial
 from pathlib import Path, PurePosixPath
 
-from verify_text import _issue, classify
+from verify_text import SPECIALISTS, _issue, classify
 
-KINDS = {"json", "jsonl", "yaml", "toml", "shell", "git"}
+KINDS = SPECIALISTS["verify_text_config"]
 VERSION = "1"
 
 # 先以键对验证语法，再扫描字符串和对象边界。区别同名的子键、转义键和字符串内的常量。

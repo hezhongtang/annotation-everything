@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -26,6 +27,56 @@ class VerificationFlow(unittest.TestCase):
         code, result, _, _ = run_check(self.paths, locale="zh-CN", argv_extra=["--json"])
         self.assertEqual(code, expected)
         return result
+
+    def test_asset_changes_invalidate_page_or_shared_visual_evidence(self):
+        report = REPORT.replace("</head>", '<link rel="stylesheet" href="theme.css"></head>').replace(
+            "两件事。", '两件事。<img src="chart.svg">'
+        )
+        self.paths["report"].write_bytes(report.encode())
+        self.record["links"]["sha256"]["report"] = sha(report)
+        files = {"theme.css": ".kpi{background:url(bg.svg)}", "bg.svg": "<svg/>", "chart.svg": "<svg/>"}
+        for name, data in files.items():
+            (self.root / name).write_bytes(data.encode())
+        snapshot = self.verify_initial()
+        for name in files:
+            with self.subTest(asset=name):
+                (self.root / name).write_bytes((files[name] + " ").encode())
+                result = self.check()
+                self.assertFalse(result["verdict"]["deliverable"])
+                impact = result["record"]["impact"]
+                self.assertNotEqual(impact["current"]["fingerprint"], snapshot["fingerprint"])
+                self.assertIn("visual.pages", impact["pending"])
+                self.assertCountEqual(impact["pages"], ["next"] if name == "chart.svg" else ["sum", "rev", "next"])
+                (self.root / name).write_bytes(files[name].encode())
+        self.assertTrue(self.check()["verdict"]["deliverable"])
+
+    def test_pre_asset_snapshot_allows_review_but_requires_visual_recheck(self):
+        previous = self.verify_initial()
+        for key in ("brief", "assets", "fingerprint"):
+            previous.pop(key)
+        encoded = json.dumps(previous, sort_keys=True, separators=(",", ":")).encode()
+        previous["fingerprint"] = hashlib.sha256(encoded).hexdigest()
+        for row in self.record["checks"]:
+            row["verifiedFor"] = previous["fingerprint"]
+        result = self.check()
+        self.assertFalse(result["verdict"]["deliverable"])
+        self.assertIn("visual.pages", result["record"]["impact"]["pending"])
+        self.assertFalse(self.build()["verification"]["deliverable"])
+
+    def test_changed_brief_or_method_needs_new_checks(self):
+        self.verify_initial()
+        for field, key, value in [
+            ("request", "coreQuestions", ["如何降本"]),
+            ("method", "version", "0.9.1"),
+        ]:
+            original = self.record[field][key]
+            self.record[field][key] = value
+            result = self.check()
+            self.assertFalse(result["verdict"]["requestComplete"])
+            self.assertIn("content.requirements", result["record"]["impact"]["pending"])
+            self.assertIn("structure.flow", result["record"]["impact"]["pending"])
+            self.record[field][key] = original
+        self.assertTrue(self.check()["verdict"]["requestComplete"])
 
     def test_only_verified_inputs_support_delivery(self):
         legacy = self.check()
@@ -210,9 +261,14 @@ class VerificationFlow(unittest.TestCase):
     def test_full_check_tied_to_scope_stage_and_checked_version(self):
         import notes_store as store
 
+        theme = self.root / "theme.css"
+        theme.write_bytes(b".kpi {font-size: 48px}")
+        report = REPORT.replace("</head>", '<link rel="stylesheet" href="theme.css"></head>')
+        self.paths["report"].write_bytes(report.encode())
+        self.record["links"]["sha256"]["report"] = sha(report)
         inputs = self.verify_initial()
         review_id = self.build()["reviewId"]
-        for status in ("complete", "partial", "stale"):
+        for status in ("complete", "partial", "asset", "stale"):
             store.handoff_submit(self.review, "核对口径", full_check=True)
             batch = store.handoff_claim(self.review)
             evidence = {
@@ -227,7 +283,11 @@ class VerificationFlow(unittest.TestCase):
             }
             if status == "partial":
                 evidence["scriptPages"].pop()
-            if status == "stale":
+            if status == "asset":
+                theme.write_bytes(b".kpi {font-size: 80px}")
+                status = "stale"
+            elif status == "stale":
+                theme.write_bytes(b".kpi {font-size: 48px}")
                 self.paths["script"].write_bytes((SCRIPT + "更正").encode())
             done = store.handoff_done(
                 self.review, seq=batch["seq"], summary="实际检查范围见记录", full_check_evidence=evidence

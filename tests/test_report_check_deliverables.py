@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -140,7 +141,9 @@ def deck_spec(claim_text: str = "三季度收入同比增长 12%") -> dict:
     }
 
 
-FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + (4).to_bytes(4, "big") + (4).to_bytes(4, "big") + b"rest"
+FAKE_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
 
 
 class DeliverablesCheckTests(unittest.TestCase):
@@ -191,6 +194,11 @@ class DeliverablesCheckTests(unittest.TestCase):
                 "deckSpecSha256": sha("{}"),
             },
             "render": {
+                "schema": "ae-pptx-render/1",
+                "status": "ok",
+                "file": "deck.pptx",
+                "outDir": "pages",
+                "pages": [{"page": n, "image": f"page-{n:02d}.png", "sha256": sha(FAKE_PNG)} for n in (1, 2)],
                 "tool": "LibreOffice soffice",
                 "version": "26.07",
                 "pptxSha256": self.deck_sha,
@@ -198,7 +206,12 @@ class DeliverablesCheckTests(unittest.TestCase):
             },
             "checks": {
                 "file": {"id": "pptx.file", "status": "pass", "note": "pptx_check 全部通过", "issues": []},
-                "visual": {"id": "pptx.visual", "status": "pass", "note": "逐页看图完成", "pages": self.images},
+                "visual": {
+                    "id": "pptx.visual",
+                    "status": "pass",
+                    "note": "逐页看图完成",
+                    "pages": [dict(row) for row in self.images],
+                },
                 "consistency": {
                     "id": "pptx.consistency",
                     "status": "pass",
@@ -430,6 +443,68 @@ class DeliverablesCheckTests(unittest.TestCase):
                     {"page": n, "checked": True, "issues": [], "views": synthetic_views()} for n in (1, 2)
                 ]
         return record
+
+    def test_visual_requires_real_images_bound_to_each_rendered_page(self):
+        for error in ("text", "duplicate", "swap", "no_manifest", "wrong_source", "different_directory"):
+            with self.subTest(error=error):
+                item = self.deliverable()
+                pages = item["checks"]["visual"]["pages"]
+                if error == "text":
+                    (self.root / pages[0]["image"]).write_bytes(b"fake")
+                    pages[0]["sha256"] = item["render"]["pages"][0]["sha256"] = sha(b"fake")
+                elif error == "duplicate":
+                    pages[1]["image"] = pages[0]["image"]
+                    item["render"]["pages"][1]["image"] = item["render"]["pages"][0]["image"]
+                elif error == "swap":
+                    pages[0]["image"], pages[1]["image"] = pages[1]["image"], pages[0]["image"]
+                elif error == "different_directory":
+                    (self.root / "other/pages").mkdir(parents=True)
+                    pages[0]["image"] = "other/pages/page-01.png"
+                    (self.root / pages[0]["image"]).write_bytes(FAKE_PNG)
+                elif error == "no_manifest":
+                    del item["render"]["pages"]
+                else:
+                    item["render"]["file"] = "other.pptx"
+                result = self.run_check(dict(self.ready_html(), deliverables=[item]))
+                self._pages([1, 2])
+                self.assertTrue(result["verdict"]["deliverable"])
+                self.assertFalse(self.item(result)["deliverable"])
+                self.assertIn("record.deliverable-visual", self._codes(result))
+        self.assertTrue(
+            self.run_check(dict(self.ready_html(), deliverables=[self.deliverable()]))["verdict"]["requestComplete"]
+        )
+
+    def test_mapped_content_failures_block_deck_but_html_display_is_independent(self):
+        for gap in ("unsupported", "calculation", "visual"):
+            with self.subTest(gap=gap):
+                record = dict(self.ready_html(), deliverables=[self.deliverable()])
+                if gap == "unsupported":
+                    record["findings"][0]["support"] = "unsupported"
+                elif gap == "calculation":
+                    record["findings"][0]["calculation"]["inputs"]["b"] = 113
+                else:
+                    record["checks"][-1]["status"] = "fail"
+                result = self.run_check(record)
+                self.assertFalse(result["verdict"]["deliverable"])
+                self.assertEqual(self.item(result)["deliverable"], gap == "visual")
+
+    def test_legacy_default_and_unnamed_required_decks_cannot_disappear(self):
+        named = self.deliverable()
+        del named["required"]
+        missing = {"kind": "pptx", "file": None, "status": "not_run", "note": "待生成", "resume": "制作"}
+        for initial in ([named], [missing], [missing, missing]):
+            with self.subTest(initial=initial):
+                record = dict(self.ready_html(), deliverables=initial)
+                record["verifiedInputs"] = self.run_check(record)["record"]["currentInputs"]
+                for row in record["checks"]:
+                    row["verifiedFor"] = record["verifiedInputs"]["fingerprint"]
+                for replacement in ([], [self.deliverable(required=False)]):
+                    result = self.run_check(dict(record, deliverables=replacement))
+                    self.assertFalse(result["verdict"]["requestComplete"])
+                    self.assertTrue(result["verdict"]["deliverable"])
+                    self.assertIn("record.deliverable-required", self._codes(result))
+                filled = self.run_check(dict(record, deliverables=[self.deliverable()]))
+                self.assertEqual(filled["verdict"]["requestComplete"], len(initial) == 1)
 
     def test_request_keeps_required_deck_until_verified(self):
         record = self.ready_html()

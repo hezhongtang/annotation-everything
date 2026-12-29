@@ -47,16 +47,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       # 失败时也能看到提交、环境、通过 / 失败 / 跳过与日志定位
-      - name: 验证摘要
+      - name: 核验产品检查证据
         if: always()
-        continue-on-error: true
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           printf '源提交 %s，检出提交 %s\n\n' "$SOURCE_SHA" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
           echo "构件：verify-python${{ matrix.python-version }}（.verify/ 全部内容，含 record.json 与各组原始日志）"
-          python3 verify.py report --latest --gate ci | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 verify.py report --efficiency | tee -a "$GITHUB_STEP_SUMMARY"
+          status=0
+          python3 verify.py report --latest --gate ci >> "$GITHUB_STEP_SUMMARY" || status=$?
+          exit "$status"
+      - name: 效率摘要
+        if: always()
+        continue-on-error: true
+        run: python3 verify.py report --efficiency >> "$GITHUB_STEP_SUMMARY"
 
   lint:
     # 固定名称（无 matrix）：便于规则集按需绑定单一 status check context。

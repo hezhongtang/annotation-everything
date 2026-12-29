@@ -236,6 +236,8 @@ python3 $S/report_check.py 报告.html --script 讲稿.md --record report-record
 
 **核验依据对应哪个版本。** 在材料目录执行上面的命令并加 `--json`，保留结果中的 `record.currentInputs`。首次生成或获准整体核验时，登记此次实际核对的输入为核验记录的顶层 `verifiedInputs`。每个已执行的 `checks[]` 项写明范围、依据、结果，并把检查时的 `currentInputs.fingerprint` 写入该项的 `verifiedFor`。核对前后指纹须一致，期间变化的项重查。最后再跑入口。未执行项不得填写通过证据。
 
+`record.currentInputs.assets` 记录报告实际引用的本地样式表、图片、字体和媒体的相对路径、内容摘要与使用页，包含样式表内的资源引用。`brief` 记录需求、实际方法与偏离项的摘要。旧快照缺少这些依据仍可审阅，交付前补验。
+
 `links` 要指向实际传入的文件。来源应是报告目录内的普通文件，相对该目录填写路径。来源无法核对、旧记录缺少版本依据时，仍可审阅，不能据此确认交付。改稿保留原 `verifiedInputs` 和未受影响的证据，按[改稿规程](workflow.zh-CN.md)补查。
 
 - `report.assets` 按报告所在目录核对媒体、字体和样式。引用缺失或越界时，先恢复资源或移除无用引用，再复核画面。程序仅核对能否打包。讲稿已由需求、路径或摘要声明却漏传时，`script.pages` 记为 `not_run`，补传 `--script` 后再核验。无效页引用会列出 `findings[i].pages[j]` 和目标键，确认并修正后才能报初稿完成。

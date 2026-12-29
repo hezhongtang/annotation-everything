@@ -10,7 +10,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from verify_text import KINDS, NON_TEXT, SCHEMA
+from verify_text import KINDS, NON_TEXT, SCHEMA, issue_fingerprint_v1
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,10 @@ def _counts(report: dict, rule: Rule) -> Counter:
     if set(kinds) != set(KINDS.values()) | {"git", "golden", "license", *NON_TEXT} or kinds["unknown"]["total"]:
         raise ValueError
     scope = [rule.kind] if rule.kind else set(kinds) - set(NON_TEXT)
-    if not sum(kinds[k]["total"] for k in scope) or any(kinds[k]["total"] != kinds[k]["executed"] for k in scope):
+    field = "basic_executed" if rule.tool == "text" else "executed"
+    if not sum(kinds[k]["total"] for k in scope) or any(
+        kinds[k]["total"] != kinds[k].get(field, kinds[k]["executed"]) for k in scope
+    ):
         raise ValueError
     if rule.tool != "text":
         steps = [s for s in report["steps"] if s["tool"] == rule.tool]
@@ -74,12 +77,11 @@ def _counts(report: dict, rule: Rule) -> Counter:
     for row in report["issues"]:
         if row["rule"] != rule.name or (rule.kind and rule.kind != row["kind"]):
             continue
-        identity = [row[k] for k in ("path", "kind", "purpose", "rule", "fragment", "version", "context")]
         if (
             row["version"] != rule.version
             or row.get("tool", rule.tool) != rule.tool
             or row["severity"] not in ("error", "format", "warning", "exception")
-            or row["fingerprint"] != hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            or row["fingerprint"] != issue_fingerprint_v1(row)
         ):
             raise ValueError
         if row["severity"] in ("error", "format"):

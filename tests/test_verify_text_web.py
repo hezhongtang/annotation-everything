@@ -17,7 +17,6 @@ VIEW = "skill/annotation-everything/scripts/viewer_template.html"
 
 class WebTrialTests(unittest.TestCase):
     setUp = test_verify_text.TextTrialTests.setUp
-    git = test_verify_text.TextTrialTests.git
     put = test_verify_text.TextTrialTests.put
 
     def issues(self):
@@ -52,6 +51,7 @@ class WebTrialTests(unittest.TestCase):
                 result = verify_text.scan(self.root)
         self.assertFalse(result["complete"])
         self.assertEqual(result["coverage"]["javascript"]["blocked"], 1)
+        self.assertEqual(result["coverage"]["javascript"]["executed"], 0)
         self.assertNotIn("PRIVATE_MARKER", json.dumps(result))
 
     @unittest.skipUnless(
@@ -64,6 +64,7 @@ class WebTrialTests(unittest.TestCase):
             "<style>\n.a{color: no-such-color;display:block;display:block}\n.b{colr:red}\n</style>\n<script>\nconst p=__PAGES__;\nconst x=;\n</script>\n",
         )
         self.put("bad.cjs", 'document.title = "no";\nrequire("./absent");\n')
+        self.put("broken.JS", "const x=;\n")
         self.put("bad.js", "process.exit(42);\nconst orphan=0;\n")
         self.put("src/a.tsx", 'import { X } from "./missing";\nexport const x = <X/>;\n')
         self.put("src/b.tsx", "export const y = <div></p>;\n")
@@ -83,6 +84,7 @@ class WebTrialTests(unittest.TestCase):
         result = verify_text.scan(self.root)
         issues = result["issues"]
         self.assertTrue(result["complete"], issues)
+        self.assertIn(("broken.JS", "js.syntax"), {(i["path"], i["rule"]) for i in issues})
         self.assertFalse([i for i in issues if i["path"] in inputs], issues)
         for rule, line in [
             ("css.value", 2),
@@ -180,7 +182,7 @@ else:
     def test_bilingual_versions_and_remote_evidence(self):
         serve = "skill/annotation-everything/scripts/serve.py"
         self.put(serve, 'VERSION = "1.0.0"\n')
-        self.git("-c", "user.name=Synthetic", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "version")
+        self.git("commit", "-qm", "version")
         self.put(serve, 'VERSION = "1.0.1"\n')
         for locale, readme, label in [("zh", "README.zh-CN.md", "版本"), ("en", "README.md", "Version")]:
             self.put(

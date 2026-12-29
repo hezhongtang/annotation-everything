@@ -967,8 +967,8 @@ def cmd_upgrade(args) -> int:
 
     old_version = (record.get("version") if isinstance(record, dict) else None) or T("doctor.copyVersion.unknown")
     new_version = read_version(repo)
-    missing = manifest_mod.missing_required(src)
-    if missing or not new_version:
+
+    def incomplete(missing):
         print(
             T(
                 "cli.ae.upgrade.incomplete",
@@ -980,6 +980,10 @@ def cmd_upgrade(args) -> int:
             file=sys.stderr,
         )
         return 1
+
+    missing = manifest_mod.missing_required(src)
+    if missing or not new_version:
+        return incomplete(missing)
     fsutil_mod = skill_module("fsutil")
     ledger_mod = skill_ledger_module()
     lock_path = dst.parent / ".annotation-everything-update.lock"
@@ -1020,6 +1024,9 @@ def cmd_upgrade(args) -> int:
             copy_skill(src, stage)
             existing_links = merged_links(record, dst, [])
             write_record(stage, repo, existing_links)
+            missing = manifest_mod.missing_required(stage)
+            if missing:
+                return incomplete(missing)
             try:
                 os.replace(dst, backup)
                 moved_old = True

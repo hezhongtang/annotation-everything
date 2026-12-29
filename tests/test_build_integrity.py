@@ -143,6 +143,24 @@ class BuildIntegrityTests(unittest.TestCase):
         notes_store.update(self.out, note["id"], {"page": 2, "key": "beta", "orphan": False})
         self.assertFalse(self.build(rebuild=True)["remap"]["orphans"])
 
+    def test_saved_positional_key_conflicting_with_stable_old_page_requires_confirmation(self):
+        self.build()
+        _, derived = notes_store.add(self.out, {"page": 1, "key": "p1", "text": "Uncertain"})
+        notes_store.add(self.out, {"page": 1, "key": "alpha", "text": "Reliable"})
+        swapped = REPORT.replace('data-key="alpha"', 'data-key="beta"', 1).replace(
+            'data-page="2" data-key="beta"', 'data-page="2" data-key="alpha"'
+        )
+        self.report.write_text(swapped, encoding="utf-8")
+        for _ in range(2):
+            result = self.build(rebuild=True)
+            self.assertEqual([row["id"] for row in result["remap"]["orphans"]], [derived["id"]])
+            self.assertIn(derived["id"], " ".join(result["warnings"]))
+            uncertain, safe = notes_store.load(self.out)["notes"]
+            self.assertTrue(uncertain["orphan"])
+            self.assertEqual((uncertain["page"], uncertain["key"]), (1, "p1"))
+            self.assertFalse(safe.get("orphan"))
+            self.assertEqual((safe["page"], safe["key"]), (2, "alpha"))
+
     def test_broken_template_does_not_publish_and_identical_rebuild_keeps_bytes(self):
         self.build()
         before = self.pair()

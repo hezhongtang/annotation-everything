@@ -70,7 +70,7 @@ class TargetCliTests(unittest.TestCase):
 
     def run_ae(self, *args):
         return subprocess.run(
-            [sys.executable, str(AE), *args], env=self.env, capture_output=True, text=True, timeout=120
+            [sys.executable, str(AE), *args], cwd=self.home, env=self.env, capture_output=True, text=True, timeout=120
         )
 
     @property
@@ -146,6 +146,8 @@ class TargetCliTests(unittest.TestCase):
     def test_repair_resyncs_copy_at_target(self):
         self.install_at_target()
         (self.target_copy / "手工改动.txt").write_text("多余文件", encoding="utf-8")
+        _, before = self.doctor_json("--target", str(self.target))
+        self.assertNotIn("git-hooks", {r["code"] for r in before["results"]})
         p = self.run_ae("repair", "--target", str(self.target))
         self.assertIn(p.returncode, (0, 1), p.stdout + p.stderr)
         self.assertEqual(snapshot(self.target_copy), snapshot(SKILL_SRC), "repair 应重新同步自定义位置的副本")

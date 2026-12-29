@@ -93,7 +93,12 @@ class AeLinkCliTests(unittest.TestCase):
 
     def run_ae(self, *args, cwd=None):
         return subprocess.run(
-            [sys.executable, str(AE), *args], cwd=cwd, env=self.env, capture_output=True, text=True, timeout=60
+            [sys.executable, str(AE), *args],
+            cwd=cwd or self.home,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
 
     @property
@@ -334,6 +339,7 @@ class AeLinkCliTests(unittest.TestCase):
         self.assertEqual(self.run_ae("install", "--link", f"cursor={custom}").returncode, 0)
         os.unlink(self.custom_link())  # 链接被删：doctor 应报失败，repair 应按记录重建
         p = self.run_ae("doctor", "--json")
+        self.assertNotIn("git-hooks", {r["code"] for r in json.loads(p.stdout)["results"]})
         result = self.doctor_result("skill-links")
         self.assertEqual(result["level"], "失败")
         self.assertIn("cursor=", result["fix_command"], "修复命令应能复现自定义链接")
@@ -528,18 +534,17 @@ class AeLinkCliTests(unittest.TestCase):
         link.symlink_to(old_target, target_is_directory=True)
         target_before = os.readlink(link)
         record_before = (self.copy_dir / RECORD_NAME).read_bytes()
-        real_write = ae.write_record
+        real_replace = ae.os.replace
 
-        def corrupt_stage(dst, repo, links=None):
-            result = real_write(dst, repo, links)
-            if ".ae-upgrade-stage-" in str(dst):
-                (dst / "SKILL.md").unlink()
-            return result
+        def corrupt_after_swap(src, dst):
+            real_replace(src, dst)
+            if ".ae-upgrade-stage-" in str(src) and Path(src).name == "annotation-everything":
+                (Path(dst) / "SKILL.md").unlink()
 
         with (
             mock.patch.dict(os.environ, self.env),
             mock.patch.object(ae, "list_processes", return_value=[]),
-            mock.patch.object(ae, "write_record", side_effect=corrupt_stage),
+            mock.patch.object(ae.os, "replace", side_effect=corrupt_after_swap),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):

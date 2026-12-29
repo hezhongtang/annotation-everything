@@ -1,6 +1,5 @@
 """#270 只测只读试行的公开结果，合成资料、钩子和脚本均不执行。"""
 
-import os
 import subprocess
 import sys
 import tempfile
@@ -9,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import verify_text
+from tests.synthetic_git import init_synthetic_git
 
 
 class ConfigTrialTests(unittest.TestCase):
@@ -16,29 +16,8 @@ class ConfigTrialTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.git("init", "-q", "--template=")
-        self.git(
-            "-c",
-            "user.name=Synthetic",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "base",
-            "--allow-empty",
-        )
-
-    def git(self, *args):
-        return (
-            subprocess.check_output(
-                ["git", "-c", "core.hooksPath=" + os.devnull, *args],
-                cwd=self.root,
-                stderr=subprocess.PIPE,
-                env={"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
-            )
-            .decode()
-            .strip()
-        )
+        self.git = init_synthetic_git(self, self.root)
+        self.git("commit", "-qm", "base", "--allow-empty")
 
     def put(self, path, source):
         target = self.root / path
@@ -236,7 +215,7 @@ class ConfigTrialTests(unittest.TestCase):
         project = Path(__file__).resolve().parents[1]
         ignore = (project / ".gitignore").read_text()
         attrs = (project / ".gitattributes").read_text()
-        sha = self.git("rev-parse", "HEAD")
+        sha = self.git("rev-parse", "HEAD").decode().strip()
         self.put(".gitignore", ignore)
         self.put(".gitattributes", attrs)
         self.put(".git-blame-ignore-revs", "# synthetic\n" + sha + "\n")
