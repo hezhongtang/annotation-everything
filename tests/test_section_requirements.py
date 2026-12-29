@@ -56,6 +56,9 @@ class SectionRequirementsTests(unittest.TestCase):
         self.assertEqual(embedded, manifest["sections"])
         return manifest
 
+    def built_files(self):
+        return {f: (self.out / f).read_bytes() for f in ("index.html", "review.json")}
+
     def test_reused_ranges_warn_about_newly_uncovered_pages_without_changing_ranges(self):
         self.write_report(keys=["a1", "b1", "b2"])
         before = self.build("--sections", "甲:1,乙:2-3")
@@ -70,7 +73,7 @@ class SectionRequirementsTests(unittest.TestCase):
 
     def test_every_section_check_rejects_stale_ranges_before_writing(self):
         before = self.build("--sections", "First:1,Second:2-3")
-        old = {f: (self.out / f).read_bytes() for f in ("index.html", "review.json")}
+        old = self.built_files()
         self.write_report(pages=4)
         for args in (
             ("--require-sections",),
@@ -82,8 +85,7 @@ class SectionRequirementsTests(unittest.TestCase):
                 self.assertIn("Section ranges may be out of date", detail)
                 self.assertIn("Page 4 “Item item4”", detail)
                 self.assertRegex(detail, r"""--sections ['"]?First:1,Second:2-3['"]?""")
-                for f, content in old.items():
-                    self.assertEqual((self.out / f).read_bytes(), content)
+                self.assertEqual(self.built_files(), old)
         fixed = self.build("--sections", "First:1,Second:2-4", "--require-sections", rebuild=True)
         self.assertNotIn("过期", self.stderr)
         self.assertEqual(fixed["reviewId"], before["reviewId"])
@@ -116,6 +118,16 @@ class SectionRequirementsTests(unittest.TestCase):
         self.assertNotIn("起始页", self.stderr)
         self.assertNotIn("结束页", self.stderr)
 
+    def test_moves_between_sections_with_the_same_name_show_the_ranges(self):
+        self.write_report(keys=["a1", "a2", "a3", "b1", "b2", "b3"])
+        self.build("--sections", "正文:1-3,正文:4-6", "--require-sections")
+        old = self.built_files()
+        self.write_report(keys=["a1", "b2", "a3", "b1", "a2", "b3"])
+        detail = self.build(rebuild=True, fails=True)
+        self.assertRegex(detail, "第 2 页“Item b2”.*正文.*4–6.*正文.*1–3")
+        self.assertRegex(detail, "第 5 页“Item a2”.*正文.*1–3.*正文.*4–6")
+        self.assertEqual(self.built_files(), old)
+
     def test_unstable_keys_only_check_page_count_and_new_gaps(self):
         self.write_report(keys=["p1", "p2", "p3"])
         self.build("--sections", "A:1,B:2")
@@ -146,6 +158,16 @@ class SectionRequirementsTests(unittest.TestCase):
         self.assertIn("第 1 页“Item new”", self.stderr)
         self.assertNotIn("Item cover", self.stderr)
 
+    def test_unkeyed_new_cover_is_reported_when_the_old_cover_has_moved(self):
+        self.write_report(keys=["cover", "body"])
+        self.build("--sections", "正文:2")
+        self.write_report(keys=["new", "body", "cover"])
+        html = self.report.read_text(encoding="utf-8").replace(' data-key="new"', "")
+        self.report.write_text(html, encoding="utf-8")
+        self.build(rebuild=True)
+        self.assertIn("第 1 页“Item new”", self.stderr)
+        self.assertNotIn("Item cover", self.stderr)
+
     def test_disabling_navigation_does_not_treat_every_page_as_moved_when_reenabled(self):
         self.build("--sections", "甲:1,乙:2-3", "--require-sections")
         self.write_report(pages=4)
@@ -156,6 +178,23 @@ class SectionRequirementsTests(unittest.TestCase):
         enabled = self.build("--require-sections", rebuild=True)
         self.assertEqual(enabled["sections"], [["甲", 1, 1], ["乙", 2, 3]])
         self.assertNotIn("板块范围", self.stderr)
+
+    def test_explicit_ranges_take_precedence_over_saved_disabled_navigation(self):
+        self.build("--no-sections")
+        self.write_report(pages=4)
+        rebuilt = self.build("--sections", "正文:2-4", rebuild=True)
+        self.assertEqual(rebuilt["sections"], [["正文", 2, 4]])
+        self.assertNotIn("板块范围", self.stderr)
+
+    def test_rechecking_saved_ranges_after_disabling_still_detects_new_pages(self):
+        self.build("--sections", "甲:1,乙:2-3")
+        self.build("--no-sections", rebuild=True)
+        old = self.built_files()
+        self.write_report(pages=4)
+        detail = self.build("--require-sections", rebuild=True, fails=True)
+        self.assertIn("第 4 页“Item item4”", detail)
+        self.assertNotIn("归属", detail)
+        self.assertEqual(self.built_files(), old)
 
     def test_legacy_manifests_skip_comparisons_without_the_required_fields(self):
         self.write_report(keys=["a1", "a2", "a3", "b1", "b2", "b3"])
@@ -202,13 +241,12 @@ class SectionRequirementsTests(unittest.TestCase):
             args.extend(["--expect-section", name])
         before = self.build(*args)
         self.assertEqual(before["build"]["sectionCheck"], {"names": ["经营", "交付", "排期"], "count": 3})
-        old = {f: (self.out / f).read_bytes() for f in ("index.html", "review.json")}
+        old = self.built_files()
         self.write_report("甲", "乙")
         detail = self.build("--lenient", rebuild=True, fails=True)
         for value in ("3 个板块", "2 个", "经营", "交付", "排期", "甲", "乙"):
             self.assertIn(value, detail)
-        for f, content in old.items():
-            self.assertEqual((self.out / f).read_bytes(), content)
+        self.assertEqual(self.built_files(), old)
         fixed = self.build("--sections", "经营:1,交付:2,排期:3", rebuild=True)
         self.assertEqual(fixed["reviewId"], before["reviewId"])
         self.assertEqual(fixed["sections"], before["sections"])

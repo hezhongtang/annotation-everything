@@ -441,6 +441,11 @@ def parse_sections_arg(arg: str, *, locale: str | None = None) -> list[list]:
     return out
 
 
+def section_at(n: int, sections: list[list]) -> list | None:
+    """导航范围可能重叠，清单和重建检查都取第一个匹配项。"""
+    return next((s for s in sections if s[1] <= n <= s[2]), None)
+
+
 def manifest_pages(pages: list[dict], sections: list[list]) -> list[dict]:
     return [
         {
@@ -448,7 +453,7 @@ def manifest_pages(pages: list[dict], sections: list[list]) -> list[dict]:
             "key": p["key"],
             "stable": p["stable"],
             "title": html.unescape(p["title"]),
-            "section": next((s[0] for s in sections if s[1] <= p["n"] <= s[2]), ""),
+            "section": section[0] if (section := section_at(p["n"], sections)) else "",
             **(
                 {"w": p["w"], "h": p["h"], "orient": p["orient"], "label": p["label"]}
                 if "w" in p and "label" in p
@@ -466,8 +471,42 @@ def unique_stable_pages(pages: list[dict]) -> dict[str, dict]:
     return {p["key"]: p for p in pages if p.get("stable") and p.get("key") and counts[p["key"]] == 1}
 
 
-def section_changes(previous: list[dict], pages: list[dict], sections: list[list], locale: str | None) -> list[str]:
+def section_move(before: dict, page: dict, sections: list[list], locale: str | None) -> str | None:
+    """复用的范围按页码固定，可据此区分同名板块，也能还原上次暂时关闭的导航。"""
+    if not isinstance(before.get("section"), str) or not isinstance(before.get("n"), int):
+        return None
+    if before["n"] == page["n"]:
+        return None
+    source = section_at(before["n"], sections)
+    target = section_at(page["n"], sections)
+    if source == target:
+        return None
+    if source and target and source[0] == target[0]:
+        return diag(
+            locale,
+            "build.sections.movedRange",
+            page=page["n"],
+            title=page["title"],
+            name=source[0],
+            oldStart=source[1],
+            oldEnd=source[2],
+            newStart=target[1],
+            newEnd=target[2],
+        )
+    unassigned = diag(locale, "build.sections.unassigned")
+    return diag(
+        locale,
+        "build.sections.moved",
+        page=page["n"],
+        title=page["title"],
+        before=source[0] if source else unassigned,
+        after=target[0] if target else unassigned,
+    )
+
+
+def section_changes(manifest: dict, pages: list[dict], sections: list[list], locale: str | None) -> list[str]:
     """比较沿用手工页码范围前后的清单。只用稳定键判断是否换页。"""
+    previous = manifest.get("pages")
     if not previous:
         return []
     old = {p["n"]: p for p in previous if "n" in p}
@@ -492,37 +531,32 @@ def section_changes(previous: list[dict], pages: list[dict], sections: list[list
                         message,
                         name=name,
                         page=n,
-                        before=f"“{before.get('title', '')}” [{before['key']}]",
-                        after=f"“{after['title']}” [{after['key']}]",
+                        beforeTitle=before.get("title", ""),
+                        beforeKey=before["key"],
+                        afterTitle=after["title"],
+                        afterKey=after["key"],
                     )
                 )
     for page in pages:
         stable = page["key"] in current_keys
         before = old_keys.get(page["key"]) if stable else None
         if before:
-            if not isinstance(before.get("section"), str) or before["section"] == page["section"]:
-                continue
-            unassigned = diag(locale, "build.sections.unassigned")
-            changes.append(
-                diag(
-                    locale,
-                    "build.sections.moved",
-                    page=page["n"],
-                    title=page["title"],
-                    before=before["section"] or unassigned,
-                    after=page["section"] or unassigned,
-                )
-            )
+            moved = section_move(before, page, sections, locale)
+            if moved is not None:
+                changes.append(moved)
         elif not page["section"]:
-            # 没有稳定键时只能按页码排除原有空缺。有稳定键时，原来的封面可能已移到别处。
+            # 同页码原本就留空时，只有能认出新页，或能在别处找回原页，才算新增空缺。
             prior = old.get(page["n"])
-            if prior is None or (stable and prior.get("key") in old_keys):
-                changes.append(diag(locale, "build.sections.uncovered", page=page["n"], title=page["title"]))
+            if prior:
+                key = prior.get("key")
+                if key not in old_keys or (not stable and key not in current_keys):
+                    continue
+            changes.append(diag(locale, "build.sections.uncovered", page=page["n"], title=page["title"]))
     return changes
 
 
 def check_sections(
-    sections: list[list], page_numbers: set[int], check: dict, locale: str | None, stale: str = ""
+    sections: list[list], page_numbers: set[int], check: dict, locale: str | None, stale: str | None = None
 ) -> None:
     """核对交付方声明的板块导航。页面和清单都使用同一份 sections。"""
     if not isinstance(check, dict):
@@ -553,7 +587,7 @@ def check_sections(
                 errors.append(
                     diag(locale, "build.sections.name", index=i + 1, expected=names[i], actual=sections[i][0])
                 )
-    if stale:
+    if stale is not None:
         errors.append(stale)
     if errors:
         raise BuildError("\n".join(errors))
@@ -1215,11 +1249,12 @@ def _build(
         )
     except i18n.LocaleError as exc:
         raise SystemExit(f"错误：{exc}") from exc
-    # 命令行预读语言时卷可能尚未挂载。只在进入审阅操作锁后继承实际清单里的检查条件。
+    # 命令行预读语言时卷可能尚未挂载。进入审阅操作锁后再继承清单中的范围和检查条件。
     stored_build = preview.get("build") or {}
     reuse_sections = rebuild and sections_arg is None
     if reuse_sections:
         sections_arg = stored_build.get("sections")
+        no_sections = no_sections or (bool(stored_build.get("noSections")) and section_check is None)
     stored_check = stored_build.get("sectionCheck")
     if not no_sections and stored_check is not None:
         if not isinstance(stored_check, dict) or (section_check is not None and not isinstance(section_check, dict)):
@@ -1484,16 +1519,16 @@ def _build(
     else:
         sections = infer_sections(doc, sects)
     page_records = manifest_pages(pages, sections)
-    stale = ""
-    if reuse_sections and sections_arg and not no_sections and not stored_build.get("noSections"):
-        changes = section_changes(preview.get("pages", []), page_records, sections, locale_choice)
+    stale = None
+    if reuse_sections and sections_arg and not no_sections:
+        changes = section_changes(preview, page_records, sections, locale_choice)
         if changes:
             stale = diag(
                 locale_choice, "build.sections.stale", changes="\n".join(changes), ranges=fsutil.quote_cli(sections_arg)
             )
     if not no_sections and section_check is not None:
         check_sections(sections, {p["n"] for p in pages}, section_check, locale_choice, stale)
-    elif stale:
+    elif stale is not None:
         assets.warn(stale)
     final_title = title or rtitle or h1 or (video_default_title if video_meta is not None else report.stem)
     if not intro:
@@ -1961,7 +1996,6 @@ def main(argv: list[str] | None = None) -> int:
         a.pptx_pdf = a.pptx_pdf or src.get("pptxPdf")
         a.title = a.title or opt.get("title")
         a.name = a.name or opt.get("name")
-        a.no_sections = a.no_sections or (bool(opt.get("noSections")) and not requested_check)
         a.lenient = a.lenient or bool(opt.get("lenient"))
         a.asset_root = a.asset_root or (Path(opt["assetRoot"]) if opt.get("assetRoot") else None)
         explicit_sources = a.skills_from is not None
