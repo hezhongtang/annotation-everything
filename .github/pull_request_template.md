@@ -36,6 +36,7 @@ Closes #
 - 待验证范围 / 已知阻塞：
 - [ ] 全量代码审查（非小改动包含独立审查）
 - [ ] PR 门禁：`python3 verify.py run --group all --phase pr --pr <编号>`（符合内置文档允许列表的纯文档 PR 记录产品测试 `not_applicable`、由 CI 兜底；其余 PR 实际执行完整单元 + 服务安全自检 + 完整浏览器，不能引用快速检查替代）
+- 正式 CI 运行 ID / 尝试号、PR 源 SHA 与实际检出 SHA、`protect-main` 生效项 <!-- 按 docs/verify/github-checks.md 回读。缺失、失败、取消或仅旧提交通过均待补验，试行单列。 -->
 - [ ] 最新提交的产品 CI `单元测试与服务安全自检（Python 3.12）` 通过
 - [ ] 同一提交的独立 CI `Lint 静态检查` 两步通过，附 `verify-lint` 摘要
 - [ ] 审查问题已在原分支修复并重新验证，`review` 补测单列

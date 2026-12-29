@@ -5,6 +5,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("release_tool", ROOT / "tools" / "release.py")
@@ -98,8 +99,21 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(host.calls, [], "CI 未成功时不能有任何写操作")
         self.assertEqual(len(host.ci_queries), 1)
         query = host.ci_queries[0]
-        for part in (f"head_sha={SHA}", "event=push", "status=success"):
+        for part in (f"head_sha={SHA}", "branch=main", "event=push", "status=success"):
             self.assertIn(part, query)
+
+    def test_only_the_main_push_counts_even_if_the_same_sha_passed_elsewhere(self):
+        class OtherBranch(FakeHost):
+            def __call__(self, args):
+                if args[:2] == ["gh", "api"] and "actions/workflows/ci.yml/runs" in args[2]:
+                    query = parse_qs(urlsplit(args[2]).query)
+                    self.ci_success = int("branch" not in query or "feature" in query["branch"])
+                return super().__call__(args)
+
+        host = OtherBranch()
+        with self.assertRaisesRegex(release.ReleaseError, "main"):
+            release.execute(host, REPO, SHA)
+        self.assertEqual(host.calls, [])
 
     def test_dry_run_also_reports_unverified_ci(self):
         host = FakeHost(releases=["v0.12.0"], ci_success=0)
@@ -155,6 +169,24 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("github.event.workflow_run.conclusion == 'success'", self.text)
         self.assertIn("github.event.workflow_run.event == 'push'", self.text)
         self.assertIn("github.event.workflow_run.head_branch == 'main'", self.text)
+
+    def test_official_jobs_check_their_own_evidence_and_do_not_depend_on_the_trial(self):
+        workflows = ROOT / ".github" / "workflows"
+        ci = (workflows / "ci.yml").read_text(encoding="utf-8")
+        trial = (workflows / "text-trial.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  pull_request:\n  push:\n    branches: [main]\n", ci)
+        self.assertNotIn("paths", ci.split("permissions:", 1)[0])
+        self.assertIn("github.event_name == 'pull_request' && github.ref || github.run_id", ci)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", ci)
+        self.assertNotIn("text-trial", ci + self.text)
+        self.assertIn("group: text-trial-", trial)
+        self.assertIn("name: 受控文本只读试行", trial)
+        product, lint = ci.split("  lint:\n")
+        self.assertIn('python-version: ["3.12"]', product)
+        self.assertIn("name: 单元测试与服务安全自检（Python ${{ matrix.python-version }}）", product)
+        self.assertIn("name: Lint 静态检查\n", lint)
+        self.assertIn("python3 verify.py report --latest --gate ci ", product)
+        self.assertIn("python3 verify.py report --latest --gate ci-lint ", lint)
 
     def test_checks_out_default_branch_with_history(self):
         self.assertIn("ref: ${{ github.event.repository.default_branch }}", self.text)
