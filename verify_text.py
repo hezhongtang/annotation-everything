@@ -286,16 +286,26 @@ def scan(root: Path, *, specialists=True) -> dict:
                 report(path, name, "专项模块加载失败，核对开发工具版本后重跑", severity="blocked")
             continue
         started = time.perf_counter()
+        # 批处理只解析已读入的文本，另传允许引用的跟踪资源名，二进制内容仍不读。
+        try:
+            check = module.check
+            if hasattr(module, "prepare"):
+                resources = set(files) | {p for p, r in by_path.items() if r["kind"] == "binary"}
+                check = module.prepare(files, resources, root, steps) or check
+        except Exception:
+            check = None
         checked = 0
         failed = 0
         for path, text in files.items():
             kind = by_path[path]["kind"]
-            if kind not in applicable:
+            if kind not in applicable and path not in getattr(module, "EXTRA_PATHS", ()):
                 continue
             mark = time.perf_counter()
             try:
+                if check is None:
+                    raise RuntimeError("专项准备失败")
                 blocked = False
-                for issue in module.check(path, text, files, root):
+                for issue in check(path, text, files, root):
                     report(path, version=module.VERSION, **issue)
                     blocked = blocked or issue.get("severity") == "blocked"
                 checked += int(not blocked)
@@ -367,7 +377,10 @@ def _ruff(root, python, report, version):
 
     ruff, setup = resolve_ruff(os.environ, timeout=30)
     steps = [{"tool": "ruff", "step": "setup", **setup}]
-    for name, args in (("check", ["check", "--output-format=json"]), ("format", ["format", "--check"])):
+    for name, args in (
+        ("check", ["check", "--output-format=json"]),
+        ("format", ["format", "--check", "--output-format=json"]),
+    ):
         started = time.perf_counter()
         code = None
         state = "executed"
@@ -380,10 +393,14 @@ def _ruff(root, python, report, version):
             code = proc.returncode
             if code not in (0, 1):
                 raise ValueError
-            if name == "check":
-                found = json.loads(proc.stdout)
-                for issue in found:
-                    path = Path(issue["filename"]).relative_to(root).as_posix()
+            found = json.loads(proc.stdout)
+            if not isinstance(found, list) or bool(code) != bool(found):
+                raise ValueError
+            for issue in found:
+                path = Path(issue["filename"]).relative_to(root).as_posix()
+                if path not in python:
+                    raise ValueError
+                if name == "check":
                     report(
                         path,
                         "ruff." + issue["code"],
@@ -391,12 +408,8 @@ def _ruff(root, python, report, version):
                         issue["location"]["row"],
                         version=version,
                     )
-            else:
-                found = re.findall(r"(?m)^Would reformat: (.+)$", proc.stdout)
-                for path in found:
-                    report(path, "ruff.format", "复查 Ruff 排版差异", severity="format", version=version)
-            if code and not found:
-                raise ValueError
+                else:
+                    report(path, "ruff.format", "复查 Ruff 排版差异", issue["location"]["row"], "format", version)
         except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as exc:
             state = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "blocked"
             for path in python:

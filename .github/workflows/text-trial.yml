@@ -21,6 +21,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        continue-on-error: true
+        with:
+          node-version: "22.16.0"
+      - name: 准备 Web 试行锁版工具（失败仍由试行入口记录缺证）
+        continue-on-error: true
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix tools/text-web
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -28,6 +35,10 @@ jobs:
       - name: 独立试行，不参与正式 CI 或发布
         id: trial
         continue-on-error: true
+        env:
+          AE_TEXT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          AE_TEXT_MILESTONE: ${{ github.event.pull_request.milestone.title }}
+          AE_TEXT_PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 verify.py run --group text-trial --phase ci --no-reuse
       - name: 展示实际执行情况
         if: always()

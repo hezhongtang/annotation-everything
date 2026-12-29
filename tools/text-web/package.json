@@ -1,0 +1,11 @@
+{
+  "name": "ae-text-web",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "@babel/parser": "7.29.14",
+    "@babel/traverse": "7.29.14",
+    "css-tree": "3.2.1",
+    "globals": "17.4.0"
+  }
+}
