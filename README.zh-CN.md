@@ -350,7 +350,7 @@ Markdown 的第一行是格式标记（`<!-- annotation-everything export v1 lan
 
 页面将「服务已连接」和「接收方已绑定」分开展示，常显 harness、会话短标识与等待、处理、接手未确认或接收不可用。停止等待保留绑定，不自动切换接收方；显式交接前先完成处理中批次。领取本身不是接手回执。首次配置和切换会话见[接收方绑定与交接](skill/annotation-everything/references/receiver-binding.zh-CN.md)。
 
-服务模式可以实际提交，由已启动的等待机制或钩子接收；是否自动唤醒 Agent 取决于宿主支持。Codex 桌面可由 Agent 运行 `wakeup.py bind 审阅目录` 保存当前聊天绑定；此后正常启动或重启 `serve.py` 都会恢复事件接入。页面区分“已投递”和“聊天已确认接手”，用户无需修改 Codex 配置。适配边界与空闲验收见[Agent 机制](skill/annotation-everything/references/agent-mechanisms.zh-CN.md#codex-桌面审阅级事件接入)。直接打开 `index.html` 时，只提供浏览器批注、复制和导出，需导入后交给 Agent。JSON 保留完整批注结构与审阅身份；Markdown 不保留 id、页面键、时间戳或处理批次，并有旧文法的文本限制，详见[格式说明](skill/annotation-everything/references/formats.md)。[交付验收记录](docs/locale-delivery.zh-CN.md)列出三种语言组合的完整流程、兼容矩阵、验证环境与限制。
+服务模式可以实际提交，由已启动的等待机制或钩子接收；是否自动唤醒 Agent 取决于宿主支持。Codex 桌面可由 Agent 运行 `wakeup.py bind 审阅目录` 保存当前聊天绑定；此后正常启动或重启 `serve.py` 都会恢复事件接入。页面区分“已投递”和“聊天已确认接手”，用户无需修改 Codex 配置。适配边界与空闲验收见[Agent 机制](skill/annotation-everything/references/agent-mechanisms.zh-CN.md#事件接入流程仅在已验证平台可用)。直接打开 `index.html` 时，只提供浏览器批注、复制和导出，需导入后交给 Agent。JSON 保留完整批注结构与审阅身份；Markdown 不保留 id、页面键、时间戳或处理批次，并有旧文法的文本限制，详见[格式说明](skill/annotation-everything/references/formats.md)。[交付验收记录](docs/locale-delivery.zh-CN.md)列出三种语言组合的完整流程、兼容矩阵、验证环境与限制。
 
 [Codex 空闲唤醒验收](docs/codex-delivery.zh-CN.md)记录隔离合成网页的两次真实空闲提交、普通重启恢复及适配限制。[接手回执验收](docs/session-receipt-acceptance.zh-CN.md)记录自动化覆盖的状态和尚未在真实宿主上验证的唤醒。
 
