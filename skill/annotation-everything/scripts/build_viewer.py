@@ -31,13 +31,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import html
 import json
 import mimetypes
 import os
 import re
 import secrets
+import shutil
 import sys
+import tempfile
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -908,18 +911,22 @@ class _ReviewCommit:
     提交点之前失败或被 Ctrl+C 打断时整体恢复。批注文件（notes.json）不在这里：恢复只退回对照页、
     清单和导出缓存，不会覆盖期间新写的批注。"""
 
-    def __init__(self) -> None:
-        self._before: dict[Path, tuple[bytes | None, int | None]] = {}
+    def __init__(self, folder: Path) -> None:
+        self._folder = folder
+        self._before: dict[Path, tuple[Path, os.stat_result] | None] = {}
         self.committed = False
 
     def _remember(self, path: Path) -> None:
         if path in self._before:
             return
         if not path.exists():
-            self._before[path] = (None, None)
+            self._before[path] = None
             return
-        # 读不出来就在这里抛出。此前的文件已经登记，恢复时照样按登记的内容处理
-        self._before[path] = (path.read_bytes(), path.stat().st_mode & 0o777)
+        # 先在同一文件系统保留旧版。即使写清单时空间耗尽，恢复也只需改名。
+        backup = self._folder / path.name
+        original = path.lstat()
+        shutil.copy(path, backup, follow_symlinks=False)
+        self._before[path] = (backup, original)
 
     def write_text(self, path: Path, text: str) -> None:
         self._remember(path)
@@ -937,40 +944,38 @@ class _ReviewCommit:
     def mark(self) -> None:
         self.committed = True
 
-    @property
-    def touched(self) -> bool:
-        return bool(self._before)
-
     def restore(self) -> list[str]:
         """把动过的文件恢复成构建前的内容与权限，返回没能恢复的文件名。恢复期间不响应 Ctrl+C。"""
         failed = []
         with fsutil.deferred_interrupts():
-            for path, (data, mode) in self._before.items():
+            for path, previous in self._before.items():
                 try:
-                    if data is None:
+                    if previous is None:
                         path.unlink(missing_ok=True)
                     else:
-                        fsutil.atomic_write_bytes(path, data, prefix="." + path.name + "-")
-                        if mode is not None:
-                            os.chmod(path, mode)
+                        backup, original = previous
+                        # 写入均用原子替换。原始文件还在，说明失败发生在替换前，不要误报恢复失败。
+                        if not path.exists() or not os.path.samestat(original, path.lstat()):
+                            os.replace(backup, path)
                 except OSError:
                     failed.append(path.name)
         return failed
 
 
-def _restore_review(out: Path, commit: _ReviewCommit, locale: str | None) -> None:
-    """提交点之前失败或中断：把动过的文件恢复成构建前的样子，并如实报告没能恢复的文件。"""
-    import ledger
-
-    if commit.committed or not commit.touched:
-        return
-    try:
-        with ledger.metadata_lock(out, exclusive=True):  # 与其他写清单的进程串行
-            failed = commit.restore()
-    except OSError:
-        failed = commit.restore()  # 拿不到锁也要尽量恢复，失败的文件照样列出
-    if failed:
-        print(diag(locale, "build.commit.restoreFailed", count=len(failed), paths=", ".join(failed)), file=sys.stderr)
+@contextlib.contextmanager
+def _publication(out: Path, locale: str | None):
+    """持有元数据锁时发布和回滚，避免覆盖释放锁后其他构建写入的版本。"""
+    with tempfile.TemporaryDirectory(dir=out, prefix=".publish-") as folder:
+        commit = _ReviewCommit(Path(folder))
+        try:
+            yield commit
+        except BaseException:
+            if not commit.committed:
+                failed = commit.restore()
+                if failed:
+                    message = diag(locale, "build.commit.restoreFailed", count=len(failed), paths=", ".join(failed))
+                    print(message, file=sys.stderr)
+            raise
 
 
 def read_skills(review_dir: Path) -> list[dict]:
@@ -1908,10 +1913,9 @@ def _build(
     )
     require_same_review()
     # 提交阶段：导出缓存、对照页和清单一起写入，批注页码重映射是最后一步，也是提交点。
-    # 提交点之前失败或被 Ctrl+C 打断，_restore_review 把动过的文件恢复成构建前的样子。
-    commit = _ReviewCommit()
-    try:
-        with ledger.metadata_lock(out, exclusive=True):
+    # 与 vault_move._quiet 的顺序一致，先取批注锁再取元数据锁。视频不重映射批注。
+    with notes_store.locked(out) if video_meta is None else contextlib.nullcontext():
+        with ledger.metadata_lock(out, exclusive=True), _publication(out, locale_choice) as commit:
             require_same_review()
             current = ledger.read_manifest(out)
             check_review_type(current)
@@ -1944,21 +1948,19 @@ def _build(
             commit.write_text(out / "review.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
             if video_meta:
                 commit.remove(out / ".video-first-build.json")
-        if (out / "notes.json").exists() and video_meta is None:
-            remap = notes_store.remap_pages(
-                out,
-                old_keys,
-                {pg["key"]: pg["n"] for pg in pages if pg["stable"]},
-                {pg["n"]: html.unescape(pg["title"]) for pg in pages},
-                dup,
-                docx=docx_ctx,
-                pptx=pptx_ctx,
-                on_written=commit.mark,
-            )
-        commit.committed = True  # 提交点：此后失败保留新页面与重映射后的批注页码，两者一致
-    except BaseException:
-        _restore_review(out, commit, locale_choice)
-        raise
+            if (out / "notes.json").exists() and video_meta is None:
+                remap = notes_store.remap_pages(
+                    out,
+                    old_keys,
+                    {pg["key"]: pg["n"] for pg in pages if pg["stable"]},
+                    {pg["n"]: html.unescape(pg["title"]) for pg in pages},
+                    dup,
+                    docx=docx_ctx,
+                    pptx=pptx_ctx,
+                    on_written=commit.mark,
+                    already_locked=True,
+                )
+            commit.committed = True  # 提交点：此后失败保留新页面与重映射后的批注页码，两者一致
     for mv in remap["moved"]:
         assets.warn(
             diag(locale_choice, "build.note.moved", id=mv["id"], pageKey=mv["key"], old=mv["from"], new=mv["to"])

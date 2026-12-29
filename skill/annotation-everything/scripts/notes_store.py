@@ -5116,6 +5116,7 @@ def remap_pages(
     pptx: dict[str, Any] | None = None,
     *,
     on_written: Callable[[], None] | None = None,
+    already_locked: bool = False,
 ) -> dict[str, Any]:
     """生成对照页时调用：old_keys 是上一版 review.json 的「页码 → 键」，new_pages 是新版的「键 → 页码」。
 
@@ -5136,7 +5137,8 @@ def remap_pages(
     result: dict[str, Any] = {"moved": [], "orphans": [], "keyed": 0, "docx": [], "pptx": []}
     if not (review_dir / NOTES_FILE).exists():
         return result
-    with locked(review_dir):
+    # 构建提交阶段已在元数据锁之前取得批注锁，避免重复加锁。
+    with contextlib.nullcontext() if already_locked else locked(review_dir):
         doc = load(review_dir)
         changed = False
         for n in doc["notes"]:

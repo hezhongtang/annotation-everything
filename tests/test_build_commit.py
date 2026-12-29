@@ -11,7 +11,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import io
+import json
 import os
 import signal
 import sys
@@ -98,6 +101,85 @@ class DeferredInterruptTests(unittest.TestCase):
                 with fsutil.deferred_interrupts():
                     os.kill(os.getpid(), signal.SIGINT)
                     time.sleep(0.05)
+
+
+class PublicationTests(unittest.TestCase):
+    """发布失败时不能依赖剩余磁盘空间，也不能覆盖已取得锁的新一轮发布。"""
+
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.out = Path(root.name) / "review"
+        self.report = Path(root.name) / "source.html"
+        self.index = self.out / "index.html"
+        self.manifest = self.out / "review.json"
+        page = '<section class="page" data-page="1" data-key="alpha"><h2>One</h2></section>'
+        self.report.write_text(page, encoding="utf-8")
+        self.build()
+        self.before = self.pair()
+        self.report.write_text(page.replace("One", "Updated"), encoding="utf-8")
+
+    def build(self):
+        return build_viewer.build(self.report, None, self.out, no_scan_skills=True, locale="en")
+
+    def pair(self):
+        return self.index.read_bytes(), self.manifest.read_bytes()
+
+    def test_no_free_space_left_while_replacing_manifest(self):
+        mkstemp = tempfile.mkstemp
+        full = False
+
+        def simulate_full(*args, **kwargs):
+            nonlocal full
+            if kwargs.get("prefix") == ".review.json-":
+                full = True
+            if full:
+                raise OSError(errno.ENOSPC, "synthetic disk full")
+            return mkstemp(*args, **kwargs)
+
+        with mock.patch("tempfile.mkstemp", side_effect=simulate_full), self.assertRaises(OSError):
+            self.build()
+        self.assertTrue(full)
+        self.assertEqual(self.pair(), self.before)
+        self.assertEqual(list(self.out.glob(".publish-*")), [])
+
+    def test_newer_publisher_after_unlock_is_not_rolled_back(self):
+        lock = ledger.metadata_lock
+        write = build_viewer.write_private
+        failed = False
+        changed = False
+
+        def interrupt_writer(path, data):
+            nonlocal failed
+            if path == self.manifest:
+                failed = True
+                raise OSError("simulated failure publishing review.json")
+            write(path, data)
+
+        @contextlib.contextmanager
+        def interleave(out, **kwargs):
+            nonlocal changed
+            try:
+                with lock(out, **kwargs):
+                    yield
+            finally:
+                if failed and not changed:
+                    with lock(out, **kwargs):
+                        changed = True
+                        self.index.write_bytes(b"Another newer committed publication")
+                        meta = json.loads(self.before[1])
+                        meta["title"] = "newer"
+                        self.manifest.write_text(json.dumps(meta))
+
+        with (
+            mock.patch.object(ledger, "metadata_lock", interleave),
+            mock.patch.object(build_viewer, "write_private", side_effect=interrupt_writer),
+            self.assertRaises(OSError),
+        ):
+            self.build()
+        self.assertTrue(changed)
+        self.assertEqual(self.index.read_bytes(), b"Another newer committed publication")
+        self.assertEqual(json.loads(self.manifest.read_bytes())["title"], "newer")
 
 
 class CommitTests(BuildHelpers, FakePowerpoint):
@@ -224,35 +306,35 @@ class CommitTests(BuildHelpers, FakePowerpoint):
         self.assertEqual(self.cli("--report", str(self.deck), "--out", str(out))[0], 0)
         before = self.saved(out)
         self.change_deck()
-        real = fsutil.atomic_write_bytes
+        real = os.replace
         pokes = []
 
-        def poked(path, data, *, prefix):
-            if not pokes:
+        def poked(src, path):
+            if not pokes and Path(src).parent.name.startswith(".publish-"):
                 pokes.append(path.name)
                 os.kill(os.getpid(), signal.SIGINT)  # 恢复第一个文件的时候又按了一次 Ctrl+C
                 time.sleep(0.05)
-            return real(path, data, prefix=prefix)
+            return real(src, path)
 
-        with self.interrupt_at("review.json"), mock.patch.object(fsutil, "atomic_write_bytes", side_effect=poked):
+        with self.interrupt_at("review.json"), mock.patch.object(os, "replace", side_effect=poked):
             with self.assertRaises(KeyboardInterrupt):
                 self.rebuild(out)
-        self.assertEqual(pokes, ["index.html"], "LibreOffice 来源的提交阶段只写文本：第一次二进制写入就是恢复本身")
+        self.assertEqual(pokes, ["index.html"], "恢复的第一个备份就是原来的对照页")
         self.assertEqual(self.saved(out), before, "恢复过程走完，三个文件都回到构建前")
 
     def test_restore_failure_lists_the_file_and_still_restores_the_others(self):
         self.controlled()
         out = self.powerpoint_review()
         before = self.saved(out)
-        real = fsutil.atomic_write_bytes
+        real = os.replace
 
-        def failing(path, data, *, prefix):
-            if path.name == CACHE_NAME:  # 这次构建的提交阶段只删不写：唯一的一次二进制写入就是恢复缓存
+        def failing(src, path):
+            if Path(path).name == CACHE_NAME:  # 这次构建只删缓存，替换该路径就是恢复缓存
                 raise OSError("disk full")
-            return real(path, data, prefix=prefix)
+            return real(src, path)
 
         err = io.StringIO()
-        with self.interrupt_at("review.json"), mock.patch.object(fsutil, "atomic_write_bytes", side_effect=failing):
+        with self.interrupt_at("review.json"), mock.patch.object(os, "replace", side_effect=failing):
             with redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
                 build_viewer.main(
                     ["--no-scan-skills", "--locale", "zh-CN", "--rebuild", str(out), "--pptx-renderer", "libreoffice"]
