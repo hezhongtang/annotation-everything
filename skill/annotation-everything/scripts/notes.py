@@ -67,6 +67,7 @@ from build_viewer import (
 )
 import difflib  # noqa: E402
 import match  # noqa: E402
+import report_freshness  # noqa: E402
 
 
 def _inherited_update_lock(value: str | None) -> bool:
@@ -547,6 +548,12 @@ def batches_text(
                     resolved=e.get("resolved", 0),
                 )
             out.append(line)
+            if e.get("verification"):
+                import report_check
+
+                detail = report_check.verification_text(e["verification"], lang)
+                if detail:
+                    out.append(detail)
             if e.get("summary") and e["summary"] != h.get("summary"):
                 out.append(t("cli.batch.stageSummary", stage=name, summary=e["summary"]))
         if h.get("reviewMessage"):
@@ -1217,6 +1224,12 @@ def to_markdown(
                 for name, _ in skills
             )
             line += "\n  " + t("cli.skills.agentSkills", list=shown)
+        if n.get("status") == "open":
+            quote = (ed or {}).get("from") or n.get("quote")
+            side = n.get("quoteFrom") or n.get("target")
+            page_text = texts.get(side, {}).get(n["page"])
+            if quote and page_text is not None and match.unique_span(page_text, quote) is None:
+                line += "\n  " + t("cli.show.quoteUncertain")
         for extra in pair_lines(n, texts, lang):
             line += "\n" + extra
         out.append(line)
@@ -1442,6 +1455,7 @@ def _main_locked(argv: list[str] | None = None) -> int:
     sg.add_argument("--by", default=default_agent(), help=t("cli.notes.help.resolve.by"))
     dn = sub.add_parser("done", help=t("cli.notes.help.command.done"))
     dn.add_argument("dir", type=str, help=t("cli.notes.help.reviewDir"))
+    dn.add_argument("--full-check-evidence", type=Path, help=t("cli.notes.help.done.evidence"))
     dn.add_argument("--summary", default="", help=t("cli.notes.help.done.summary"))
     dn.add_argument("--seq", type=int, help=t("cli.notes.help.done.seq"))
     dn.add_argument("--by", default=default_agent())
@@ -2197,6 +2211,9 @@ def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -
                 by=a.by,
                 mode="draft" if a.draft else "final" if a.final else None,
                 accept_rest=a.accept_rest,
+                full_check_evidence=report_freshness.load_json(a.full_check_evidence.read_bytes())
+                if a.full_check_evidence
+                else None,
                 authorize=authorize,
             )
         except store.NotFound:
@@ -2211,6 +2228,12 @@ def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -
         if ledger.report_format(manifest)[0] == "video":
             print(t("cli.hand.videoDone", seq=item["seq"]))
             return 0
+        if item.get("stages") and item["stages"][-1].get("verification"):
+            import report_check
+
+            detail = report_check.verification_text(item["stages"][-1]["verification"], lang)
+            if detail:
+                print(detail)
         if item["status"] in ("drafted", "review"):
             snapshot(d, item, "draft")
             print(

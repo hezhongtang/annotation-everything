@@ -1978,6 +1978,17 @@ def _build(
         unchanged_unkeyed = {
             int(n) for n, digest in hashes.items() if isinstance(prior, dict) and prior.get(n) == digest
         }
+    verification = None
+    if docx_meta is None and pptx_meta is None and video_meta is None:
+        import report_check
+
+        expected = stored_build.get("reportRecord") is True
+        record = rr.parent / "report-record.json"
+        if record.exists() or record.is_symlink() or expected:
+            manifest["build"]["reportRecord"] = True
+            verification = report_check.safe_verification(rr, rs, locale_choice)
+            if not verification["deliverable"]:
+                assets.warn(report_check.verification_text(verification, ui_locale(locale_choice)))
     require_same_review()
     with ledger.metadata_lock(out, exclusive=True):
         require_same_review()
@@ -2083,6 +2094,7 @@ def _build(
         "title": final_title,
         "name": review_name,
         "warnings": assets.warnings,
+        "verification": verification,
         "reviewId": rid,
         "remap": remap,
         "locale": locale_choice,

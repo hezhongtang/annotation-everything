@@ -22,6 +22,7 @@ SCRIPTS = ROOT / "skill" / "annotation-everything" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 
+from tests.report_inputs import bind_verified_inputs  # noqa: E402
 import report_check as rc  # noqa: E402
 import pptx_build as pb  # noqa: E402
 
@@ -220,6 +221,13 @@ class DeliverablesCheckTests(unittest.TestCase):
         (self.root / "report-record.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
         if deck and not self.deck_path.exists():
             self._deck()
+        bind_verified_inputs(
+            {
+                "report": self.root / "report.html",
+                "script": self.root / "script.md",
+                "record": self.root / "report-record.json",
+            }
+        )
         return self.root / "report-record.json"
 
     def run_check(self, record: dict) -> dict:

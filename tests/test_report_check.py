@@ -36,6 +36,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 os.environ.pop("AE_LOCALE", None)  # 语言由各用例显式给定
 
+from tests.report_inputs import bind_verified_inputs  # noqa: E402
 import report_check as rc  # noqa: E402
 
 RECORD_SCHEMA = "ae-report-record/1"
@@ -225,6 +226,7 @@ def write_case(
     elif record is not None:
         paths["record"] = d / "report-record.json"
         paths["record"].write_bytes((json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        bind_verified_inputs(paths)
     return paths
 
 
@@ -908,7 +910,7 @@ class SourceAssociationTests(unittest.TestCase):
         paths = write_case(d, record=compliant_record(), material=False)
         code, payload, text, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
         self.assertEqual(code, 0)
-        self.assertEqual(check_by_id(payload, "record.sources")["status"], "pass")
+        self.assertEqual(check_by_id(payload, "record.sources")["status"], "not_run")
         self.assertTrue(any("materials/q3-notes.md" in w for w in payload["warnings"]), payload["warnings"])
         self.assertIn("无法核对", text)
 
