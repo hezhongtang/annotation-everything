@@ -8,6 +8,20 @@
 
 入口放在仓库根目录，和 `ae.py` 并列，而不是并进 `ae.py`：`ae.py` 是发给用户的产品管理命令，输出走中英双语、围绕技能副本和本机台账；验证入口面向仓库检出，技能副本还没装也能验证，输出只要中文。两者生命周期不同，理由见 [docs/adr/0002-unified-verification-entry.md](../adr/0002-unified-verification-entry.md)。
 
+## 质量门禁子任务的实施标准
+
+[#265 的子任务](https://github.com/hezhongtang/annotation-everything/issues/265)按各自负责的矩阵行和验收场景执行。维持项可复用覆盖当前范围的有效证据，新增或修改的规则按下表说明。只用合成数据，临时故障放在隔离副本，恢复后复查输入和副作用。
+
+| 在 PR 中交代什么 | 要留下的证据 | #266 的示例 |
+| --- | --- | --- |
+| 缺陷、根因和阻断范围 | 规则编号、真实来源或标明合成的复现、应允许和禁止的动作、选择检查位置的原因 | D14 / C01。uv 和 Ruff 都能退出 2，必须由执行器识别哪个进程启动了 |
+| 反例能命中 | 先记录改前行为。改后经公开入口观察退出码、诊断和受影响的动作。试行规则核对命中，保持原有阻断范围 | 漏掉格式步骤并声称成功，子进程退出 0，运行和回读都拒绝采信 |
+| 正例和合法边界可用 | 正常、允许例外、修复或还原后均复测。写入类任务还要回读，核对未授权目标和再次执行的差异 | 还原后两步均通过。只有静态违规时，格式步骤仍执行并单独报告 |
+| 缺证时的处理 | 按适用情形模拟受阻、漏步、过期或版本变化。写清可继续的动作、待验范围和补验人 | 缓存恢复失败可交接，但缺少同一待合并版本的检查结果不能验收 |
+| 同版本交接 | 附提交或指纹、命令、实际范围、结果、耗时、日志、误报或例外。标明实机、人工审查与未测项 | 审查者读取原始记录并核对最新提交上各项门禁 |
+
+优先在根因所在的接口、数据边界或已有测试中防止复发。变更断言、阈值或例外范围时单列理由和影响，交独立审查。保留开发快检与用户发起 PR review 的分工，试行工具和分批顺序仍按实际收益选择。
+
 ## 两阶段工作流
 
 执行时机以 [AGENTS.md「开发与 PR review」](../../AGENTS.md#开发与-pr-review) 为准：issue 实现阶段做快速相关单元测试与已配置的 Lint、格式检查，完成后开 PR；用户手动调用 agents 后做全量审查与验证，全部通过后才能合并。
@@ -16,6 +30,34 @@
 - Lint 与格式化已接入锁定版本的 Ruff（`ruff==0.17.5`，配置见 `pyproject.toml`，兼容目标 `py39`、行宽 120、规则 `E4`/`E7`/`E9`/`F`）。日常先用 `python3 verify.py plan --group lint --phase development` 查看「本次将执行」。仅列出 `lint` 时，运行 `python3 verify.py run --group lint --phase development`，执行全仓只读检查并记录结果。若效率守卫加入 `unit`、`serve-check` 和 `browser`，把产品测试和待执行的 lint 一并移交 PR review。计划与验证记录中的复现命令为 `python3 verify.py _lint-runner`，依次执行 `ruff check .` 和 `ruff format --check .`，两步都会执行，任一项失败时返回 `1`。日常写入式格式化和 `--fix` 限于本次改动文件（`uv tool run --from ruff==0.17.5 ruff format <改动文件...>`、`uv tool run --from ruff==0.17.5 ruff check --fix <改动文件...>`）。`git diff --check` 单列为空白检查。运行时只用 Python 标准库，类型检查仍未配置。纯协作文档、README 和 PR 模板改动检查文本与 diff，单元测试记录「不适用」；skill 指引、fixture 与执行配置不按文件后缀豁免。
 - 已知快速检查失败先修复；超时、锁等待或环境阻塞如实记录，不能写成通过。开 PR 时列明待验证项，开发 Agent 随后结束交接。
 - PR review 的门禁使用 `--group all --phase pr`：符合内置文档允许列表的纯文档 PR 记录产品测试 `not_applicable`、由 CI 兜底；其余 PR 实际执行完整单元、服务安全自检和完整浏览器。豁免边界见下文「阶段口径」及 [selection-strategy.md](selection-strategy.md)。CLI 的 `review` 阶段只用于补测或报告交接；已有快速检查证据不替代门禁要求的实际执行。CI 保留自动触发，由审查 Agent 跟进失败修复。
+
+### Lint 如何判定通过
+
+`AE-LINT-EXEC-01` 要求同一输入下 `ruff check .` 和 `ruff format --check .` 都实际启动并退出 0。检查范围仍是全仓。先看 `plan` 的「本次将执行」，若效率守卫扩项，保留完整计划、原因和待验清单，交用户发起的 PR review 执行。单步命中先修本次问题，再复查两步。
+
+1. 用 `python3 verify.py report --run <ID>` 核对提交、输入指纹和证据资格。在 `.verify/runs/<ID>/lint.log` 按步骤找到原诊断。CI 使用同一报告，原件在 `verify-lint` 构件中。
+2. 工具准备失败时，只有确认 uv 在启动 Ruff 之前遇到缓存权限错误，才使用临时目录、相同权限和锁定版本重试一次。重试的工具准备限时 15 秒。记录两次结果。持续受阻或证据未知时，可在 PR 写清原始失败、恢复结果、待验范围和补验人，验收项保持未勾选。
+3. 用 `python3 verify.py report --efficiency` 只读核对分步执行、违规、异常、受阻和未知数。缺失目录单列缺口。历史统计不能为当前版本补证。
+
+#### 三种合成交接示例
+
+以下 ID、提交和耗时仅作示意。每行的开发计划只含 `lint`。单元均指点名用例及词典契约，空白指 `git diff --check`。每次交接分列计划耗时、工具准备、锁等待与两步耗时。相关单元首反馈目标为 60 秒。
+
+| 待验版本与证据 | 静态 / 格式 | 空白 / 相关单元 | 审查者的结论 |
+| --- | --- | --- | --- |
+| A，run L1。计划 0.1 秒，准备 0.1 + 0.2 秒，锁等待 0 秒 | uv 缓存受限，临时缓存重试仍失败。两步未启动 | 通过 / U1 通过，12 秒 | 环境受阻。开 PR 后交审查者补跑两步，尚未验收 |
+| B，只有 A 的 L2 日志和通过摘要。B 的计划 0.1 秒，尚未执行 | A 两步均通过，B 两步待验 | B 通过 / U2 通过，13 秒 | 旧提交不能证明 B 通过，等待 B 的证据 |
+| B，run L3。计划 0.1 秒，准备 0.2 秒，锁等待 0 秒 | B 两步通过，分别 0.1 秒和 0.2 秒 | B 通过 / U2 通过，13 秒 | B 的快检已补齐。还需分别核实全量审查、适用的 `pr` 门禁和 B 上的产品 CI 与 Lint CI |
+
+下面是三次合成交接的证据摘录。日志按 `.verify/runs/<ID>/lint.log` 定位，摘要用 `python3 verify.py report --run <ID>` 回读。未启动的步骤没有退出码。
+
+| 计划与目标 | 日志摘录 | 摘要与证据适用范围 |
+| --- | --- | --- |
+| A · `lint` | L1 工具准备 `cache_denied` → `uv_error`，两步 `blocked` | L1 退出 1，启动 0/2，A 待验 |
+| B · `lint` | 仅 A 的 L2 有 `check=0`、`format=0` | L2 对 A 退出 0，B 尚无记录，B 待验 |
+| B · `lint` | B 的 L3 有 `check=0`、`format=0` | L3 退出 0，启动 2/2，指纹覆盖 B，可用于 B 的快检交接 |
+
+开发 Agent 开 PR 后结束交接。用户发起 PR review 后，由审查者在原分支回修，按最新提交核对上述证据。`review` 仅用于补测。
 
 ## 快速开始
 
@@ -37,7 +79,7 @@ python3 verify.py report --latest           # 读最近一次记录，不启动�
 | `unit-related` | 相关单元，显式指定，并自动附带全局词典契约 | `python3 -m unittest <选择器> tests/test_i18n_catalog_contract.py` | 按用例 | 用例 | 命中敏感模块时 `host-state` |
 | `browser` | 完整浏览器 | `uv run --no-project --with playwright python tests/e2e_browser.py` | 按日志摘要 | 场景 | `host-state` |
 | `serve-check` | 服务安全自检 | `python3 skill/annotation-everything/scripts/serve.py check` | 按日志摘要 | 整组 | 无（进程内自检） |
-| `lint` | 代码风格与格式（`ruff check .` + `ruff format --check .`，锁定 `ruff==0.17.5`） | `python3 verify.py _lint-runner` | 按日志摘要 | 整组 | 无 |
+| `lint` | 代码风格与格式（`ruff check .` + `ruff format --check .`，锁定 `ruff==0.17.5`） | `python3 verify.py _lint-runner` | 按 Ruff 实际启动步数 | 整组及分步 | 无 |
 | `all` | 完整验收 | `unit` → `serve-check` → `browser` 依次执行 | 分别计数 | 分别计时 | 各成员组自持 |
 
 `unit-related` 自动附带的契约：无参数的全词典一致性检查只执行一次，权威位置在 `tests/test_i18n_catalog_contract.py`（issue #51）。完整单元组经 discover 执行它；相关局部组由入口自动带上，独立运行相关模块也不丢全局保护。调用方已显式指定契约模块（含类 / 方法级选择器）时不重复附带；契约模块被删时局部组加载失败报 `error`，不会静默失去保护。各功能模块自己专有的 key、占位符、复数与接线断言仍在各自模块里。

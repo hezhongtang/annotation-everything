@@ -657,7 +657,7 @@ git config --local --replace-all blame.ignoreRevsFile .git-blame-ignore-revs '^[
 
 Lint 与格式检查使用 `pyproject.toml` 锁定的 Ruff `0.17.5`。先运行 `python3 verify.py plan --group lint --phase development`。如果「本次将执行」只列出 `lint`，运行 `python3 verify.py run --group lint --phase development` 执行全仓只读检查并记录结果。如果效率守卫加入了产品测试，将本次扩大的检查移交 PR review。
 
-计划和验证记录中的复现命令为 `python3 verify.py _lint-runner`。它依次执行 `ruff check .` 和 `ruff format --check .`，任一项失败时返回 `1`。写入式格式化和自动修复限于本次改动文件，分别使用 `uv tool run --from ruff==0.17.5 ruff format <文件...>` 和 `uv tool run --from ruff==0.17.5 ruff check --fix <文件...>`。`git diff --check` 单列为空白检查。运行时只使用 Python 标准库，类型检查仍未配置。快速检查范围、纯文档改动、慢项移交及证据要求见 [AGENTS.md](AGENTS.md#开发与-pr-review) 与[验证接入说明](docs/verify/onboarding.md)。
+计划和验证记录中的复现命令为 `python3 verify.py _lint-runner`。它依次执行 `ruff check .` 和 `ruff format --check .`，任一项失败时返回 `1`。用 `python3 verify.py report --run <ID>` 核对两步的启动状态、退出码和耗时。uv 缓存权限受限时可用临时缓存自动重试一次，持续受阻的步骤保持待验。写入式格式化和自动修复限于本次改动文件，分别使用 `uv tool run --from ruff==0.17.5 ruff format <文件...>` 和 `uv tool run --from ruff==0.17.5 ruff check --fix <文件...>`。`git diff --check` 单列为空白检查。运行时只使用 Python 标准库，类型检查仍未配置。快速检查范围、纯文档改动、慢项移交及证据要求见 [AGENTS.md](AGENTS.md#开发与-pr-review) 与[验证接入说明](docs/verify/onboarding.md)。
 
 ```bash
 python3 verify.py plan                                            # 统一验证入口：解释将执行哪些组与命令

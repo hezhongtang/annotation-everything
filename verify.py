@@ -13,6 +13,7 @@
   browser      完整浏览器     uv run --no-project --with playwright python tests/e2e_browser.py
   serve-check  服务安全自检   python3 skill/annotation-everything/scripts/serve.py check
   lint         代码风格与格式  python3 verify.py _lint-runner
+               由 uv 解析一次锁定环境，直接启动两步，等价命令如下
                1. uv tool run --from ruff==0.17.5 ruff check .
                2. uv tool run --from ruff==0.17.5 ruff format --check .
   all          完整验收       unit + serve-check + browser
@@ -53,7 +54,7 @@ SCHEMA = "ae-verify-run/1"
 CASES_SCHEMA = "ae-verify-cases/1"
 PLAN_SCHEMA = "ae-verify-plan/1"
 SHADOW_SCHEMA = "ae-verify-shadow/1"
-WRAPPER_VERSION = 2
+WRAPPER_VERSION = 3
 ARTIFACT_DIRNAME = ".verify"
 TEST_START_DIR = "tests"
 KILL_GRACE_SECONDS = 5.0
@@ -617,8 +618,7 @@ def build_groups(selectors: Optional[list] = None) -> dict:
             name="lint",
             title="代码风格与格式",
             purpose="Ruff 静态检查与格式校验（只读，不改工作树）：ruff check + ruff format --check"
-            "（版本锁定 ruff==%s，与 pyproject.toml 一致）；步骤输出实时转发，整组按「N/M 通过」摘要计数"
-            % RUFF_VERSION,
+            "（版本锁定 ruff==%s，与 pyproject.toml 一致）；步骤输出实时转发，按实际启动的步骤计数" % RUFF_VERSION,
             equivalent="python3 verify.py _lint-runner",
             argv=[sys.executable, str(VERIFY_PY), "_lint-runner"],
             counter="log",
@@ -1086,41 +1086,171 @@ def run_parallel_units(cases, args, run_suite) -> int:
     return 1 if failed or errors else 0
 
 
-def cmd_lint_runner(argv: list) -> int:
-    """内部子命令：按固定顺序执行 ruff check 与 ruff format --check，实时转发输出并打「N/M 通过」摘要行。
+LINT_STEPS = (("check", ["check", "."]), ("format", ["format", "--check", "."]))
+LINT_MARKER = "AE-LINT: "
+# uv 只解析锁定的工具环境。直接启动该环境里的 Ruff，才能区分启动器和检查器的同名退出码。
+RUFF_PROBE = (
+    "import json, os, sysconfig; from importlib.metadata import version; "
+    "print(json.dumps([version('ruff'), os.path.join(sysconfig.get_path('scripts'), "
+    "'ruff.exe' if os.name == 'nt' else 'ruff')]))"
+)
 
-    每步的子进程直接继承本入口的 stdout / stderr，输出实时进入组日志；
-    某步失败时继续执行后续步骤以完整呈现所有问题，并打印出错步骤提示；
-    结束时按通过步骤数打「N/M 通过」摘要行（parse_log_counts 的记录契约），
-    全部通过才退出 0。
-    """
+
+def resolve_ruff(env: dict, timeout: Optional[int] = None) -> tuple:
+    argv = ["uv", "tool", "run", "--from", "ruff==" + RUFF_VERSION, "python", "-I", "-c", RUFF_PROBE]
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            _resolve_command_argv(argv, env), cwd=str(REPO), env=env, capture_output=True, timeout=timeout
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = type(exc).__name__
+        if isinstance(exc, FileNotFoundError):
+            reason = "uv_missing"
+        elif isinstance(exc, subprocess.TimeoutExpired):
+            reason = "setup_timeout"
+        return None, {
+            "exit_status": None,
+            "reason": reason,
+            "seconds": round(time.monotonic() - started, 6),
+        }
+    attempt = {"exit_status": proc.returncode, "seconds": round(time.monotonic() - started, 6)}
+    if proc.returncode:
+        from verify_report import redact_paths
+
+        diagnostic = proc.stderr.decode("utf-8", "replace").rstrip()
+        print(redact_paths(diagnostic), file=sys.stderr, flush=True)
+        denied = "Failed to initialize cache at" in diagnostic and re.search(
+            r"(?:Operation not permitted|Permission denied|Access is denied\.?) \(os error (?:1|5|13)\)", diagnostic
+        )
+        attempt["reason"] = "cache_denied" if denied else "uv_error"
+        return None, attempt
+    try:
+        version, path = json.loads(proc.stdout)
+        if (
+            version == RUFF_VERSION
+            and isinstance(path, str)
+            and "\0" not in path
+            and os.path.isabs(path)
+            and os.path.basename(path) in ("ruff", "ruff.exe", "ruff.cmd")
+        ):
+            return path, attempt
+    except (ValueError, TypeError):
+        pass
+    return None, dict(attempt, reason="invalid_environment")
+
+
+def cmd_lint_runner(argv: list) -> int:
+    """解析一次工具环境，独立执行两步。结构化结果与实时诊断共用校验过的日志。"""
     if argv:
         print("入口自身失败：_lint-runner 不接受参数：%s" % " ".join(argv), file=sys.stderr)
         return EXIT_WRAPPER
-    steps = [
-        (
-            "ruff check",
-            ["uv", "tool", "run", "--from", "ruff==" + RUFF_VERSION, "ruff", "check", "."],
-        ),
-        (
-            "ruff format --check",
-            ["uv", "tool", "run", "--from", "ruff==" + RUFF_VERSION, "ruff", "format", "--check", "."],
-        ),
-    ]
-    passed = 0
-    for index, (label, step_argv) in enumerate(steps, start=1):
-        print("=== lint 步骤 %d/%d：%s ===" % (index, len(steps), label), flush=True)
-        try:
-            code = subprocess.run(_resolve_command_argv(step_argv, os.environ), cwd=str(REPO)).returncode
-        except OSError as exc:
-            print("lint 步骤 %s 启动失败：%s" % (label, exc), file=sys.stderr, flush=True)
-            code = EXIT_FAILED
-        if code == EXIT_OK:
-            passed += 1
-        else:
-            print("lint 步骤 %d/%d 失败：%s（退出码 %s）" % (index, len(steps), label, code), flush=True)
-    print("\n%d/%d 通过" % (passed, len(steps)), flush=True)
-    return EXIT_OK if passed == len(steps) else EXIT_FAILED
+    with contextlib.ExitStack() as stack:
+        ruff, attempt = resolve_ruff(os.environ)
+        setup = [attempt]
+        if attempt.get("reason") == "cache_denied":
+            print("uv 缓存权限受限，使用临时缓存重试一次", flush=True)
+            started = time.monotonic()
+            try:
+                root = stack.enter_context(tempfile.TemporaryDirectory(prefix="ae-ruff-"))
+                ruff, retry = resolve_ruff(
+                    dict(
+                        os.environ,
+                        UV_CACHE_DIR=os.path.join(root, "cache"),
+                        UV_TOOL_DIR=os.path.join(root, "tools"),
+                        UV_HTTP_RETRIES="0",
+                    ),
+                    timeout=15,
+                )
+            except OSError as exc:
+                retry = {
+                    "reason": type(exc).__name__,
+                    "exit_status": None,
+                    "seconds": round(time.monotonic() - started, 6),
+                }
+            setup.append(retry)
+        return run_lint_steps(ruff, setup)
+
+
+def lint_status(code: Optional[int]) -> str:
+    return {None: "blocked", 0: PASSED, 1: FAILED}.get(code, ERROR)
+
+
+def run_lint_steps(ruff: Optional[str], setup: list) -> int:
+    steps = []
+    for index, (name, args) in enumerate(LINT_STEPS, start=1):
+        label = "ruff " + " ".join(args[:-1])
+        section = "=== lint 步骤 %d/2：%s ===" % (index, label)
+        print(section, flush=True)
+        started = time.monotonic()
+        code = None
+        reason = setup[-1].get("reason")
+        if ruff:
+            try:
+                code = subprocess.run([ruff, *args], cwd=str(REPO)).returncode
+            except OSError as exc:
+                reason = type(exc).__name__
+        step = {
+            "name": name,
+            "status": lint_status(code),
+            "started": code is not None,
+            "diagnostic": {"log": "lint.log", "section": section},
+            "exit_status": code,
+            "seconds": round(time.monotonic() - started, 6),
+        }
+        steps.append(step)
+        if code is None:
+            step["reason"] = reason
+            print("Ruff 未启动（%s），%s 待验" % (reason, label), flush=True)
+        elif code != EXIT_OK:
+            print("lint 步骤 %d/2 失败：%s（退出码 %s）" % (index, label, code), flush=True)
+    passed = sum(step["status"] == PASSED for step in steps)
+    started_count = sum(step["exit_status"] is not None for step in steps)
+    if started_count == 2:
+        print("\n%d/2 通过" % passed, flush=True)
+    else:
+        print("Ruff 实际启动 %d/2，检查未完成" % started_count, flush=True)
+    print(LINT_MARKER + json.dumps({"lint_setup": setup, "lint_steps": steps}), flush=True)
+    return EXIT_OK if passed == 2 else EXIT_FAILED
+
+
+def lint_evidence(text: str) -> Optional[dict]:
+    """只接受执行器最后交回的完整两步，不能从 0/2 猜测工具是否执行。"""
+    diagnostics, _, last = text.rstrip().rpartition("\n")
+    if not last.startswith(LINT_MARKER):
+        return None
+    try:
+        evidence = json.loads(last[len(LINT_MARKER) :])
+        steps, setup = evidence["lint_steps"], evidence["lint_setup"]
+        if not isinstance(steps, list) or [s["name"] for s in steps] != [name for name, _ in LINT_STEPS]:
+            return None
+        if not isinstance(setup, list) or len(setup) not in (1, 2):
+            return None
+        for item in setup + steps:
+            code = item["exit_status"]
+            if (code is not None and type(code) is not int) or not valid_duration(item["seconds"]):
+                return None
+        if len(setup) == 2 and (setup[0].get("reason") != "cache_denied" or not setup[0]["exit_status"]):
+            return None
+        if setup[-1]["exit_status"] != 0 or setup[-1].get("reason"):
+            if any(step["exit_status"] is not None for step in steps):
+                return None
+        for step in steps:
+            launched = step["exit_status"] is not None
+            if step["status"] != lint_status(step["exit_status"]) or step.get("started", launched) is not launched:
+                return None
+            if "diagnostic" in step:
+                link = step["diagnostic"]
+                if link["log"] != "lint.log" or not link["section"] or link["section"] not in diagnostics:
+                    return None
+        counts = {
+            "total": sum(s["exit_status"] is not None for s in steps),
+            "passed": sum(s["status"] == PASSED for s in steps),
+            "failed": sum(s["status"] == FAILED for s in steps),
+        }
+        return {"lint_setup": setup, "lint_steps": steps, "counts": counts}
+    except (KeyError, ValueError, TypeError):
+        return None
 
 
 def parse_log_counts(text: str) -> Optional[dict]:
@@ -1562,7 +1692,8 @@ def _execute_group_body(group: Group, ctx: RunContext, lock_fds: tuple = ()) -> 
     with contextlib.ExitStack() as cleanup_guard:
         result = {}
         started_wall = time.monotonic()
-        missing = [name for name in group.requires if shutil.which(name) is None]
+        # lint 的依赖由执行器准备。即使 uv 缺失，也要保留两步受阻的证据。
+        missing = [name for name in group.requires if group.name != "lint" and shutil.which(name) is None]
         if missing:
             return {
                 "name": group.name,
@@ -1700,6 +1831,18 @@ def _execute_group_body(group: Group, ctx: RunContext, lock_fds: tuple = ()) -> 
                         load_error = payload.get("load_error") or payload.get("runner_error")
                         interrupted = payload.get("interrupted") is True
                         execution = payload.get("parallel")
+        elif group.name == "lint":
+            details = lint_evidence(log_text)
+            if details is None:
+                evidence_missing = "AE-LINT-EXEC-01 缺少 Ruff 两步执行证据，请补跑 lint"
+            else:
+                result.update(details)
+                steps = details["lint_steps"]
+                counts = details["counts"]
+                if counts["total"] < 2:
+                    evidence_missing = "Ruff 未启动的步骤待验，请检查工具环境后补跑 lint"
+                elif any(s["status"] == ERROR for s in steps):
+                    evidence_missing = "Ruff 运行异常，请查看 lint.log"
         else:
             counts = parse_log_counts(log_text)
             if counts is None:
@@ -1840,6 +1983,8 @@ def summarize(record: dict) -> str:
                 counts.get("errors", 0),
                 counts.get("skipped", 0),
             )
+        elif group.get("name") == "lint" and group.get("lint_steps"):
+            detail = "启动 %s/2，检查通过 %s" % (counts.get("total"), counts.get("passed"))
         elif group.get("counter") == "log":
             detail = "检查 %s / %s" % (counts.get("passed", 0), counts.get("total", 0))
         else:
@@ -1906,6 +2051,7 @@ def doc_pr_exempt_groups(phase: Optional[str], selection: Optional[dict]) -> tup
 
 
 def cmd_plan(args) -> int:
+    started = time.monotonic()
     # 与 run 一致：「plan unit-related tests/test_x.py」这类写法，第一个位置参数是
     # 组名时当组名用，不把组名混进选择器与等价 / 实际命令
     if args.group is None and args.selectors and args.selectors[0] in build_groups():
@@ -1923,9 +2069,11 @@ def cmd_plan(args) -> int:
         )
         if (selection.get("policy_guard") or {}).get("active"):
             selected = expand_guarded_groups(selected, groups)
+    plan_seconds = round(time.monotonic() - started, 6)
     if args.as_json:
         payload = {
             "schema": PLAN_SCHEMA,
+            "plan_seconds": plan_seconds,
             "wrapper_version": WRAPPER_VERSION,
             "default_group": "unit",
             "requested": args.group or ["unit"],
@@ -1978,6 +2126,10 @@ def cmd_plan(args) -> int:
         print(verify_selection.DOC_PR_REASON)
     if applicable:
         print("本次将执行：%s" % "、".join(applicable))
+    print("计划耗时 %s 秒" % plan_seconds)
+    guard = (selection or {}).get("policy_guard") or {}
+    if phase == "development" and guard.get("active") and "lint" in selected:
+        print("效率守卫扩项（%s）。请将上述全部组交给用户发起的 PR review 补验。" % guard["reason"])
     print()
     for group in groups.values():
         print("%s %-12s %s" % ("*" if group.name in selected else " ", group.name, group.title))
@@ -2742,6 +2894,9 @@ def cmd_run(args) -> int:
                     timing=item["timing"],
                     lock=item.get("lock") or group.get("lock"),
                 )
+                if "lint_steps" in item:
+                    group["lint_steps"] = item["lint_steps"]
+                    group["lint_setup"] = item["lint_setup"]
                 if item.get("execution") is not None:
                     group["execution"] = item["execution"]
                 if item.get("reuse") is not None:
@@ -3081,6 +3236,7 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
             problems.append("缺少 evidence.%s 数组" % key)
     logs = evidence.get("logs") if isinstance(evidence.get("logs"), list) else []
     located_groups = set()
+    lint_log = None
     for log in logs:
         if not isinstance(log, dict):
             problems.append("日志证据条目不是对象")
@@ -3106,6 +3262,8 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
                 problems.append("日志 %s 缺少有效校验和" % name)
             elif digest_file(target) != checksum.lower():
                 problems.append("日志 %s 校验和不一致" % name)
+            elif group == "lint" and name == "lint.log":
+                lint_log = lint_evidence(target.read_text(encoding="utf-8", errors="replace"))
         except OSError as exc:
             problems.append("日志读取失败：%s" % type(exc).__name__)
     timing = record.get("timing")
@@ -3148,6 +3306,13 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
             problems.append("实际分组 child_seconds 缺失或不是有限非负时长")
         if not isinstance(group.get("name"), str) or group["name"] not in located_groups:
             problems.append("实际分组缺少本地日志证据")
+        if group.get("name") == "lint" and record.get("wrapper_version") not in (1, 2):
+            if not lint_log or any(group.get(key) != value for key, value in lint_log.items()):
+                problems.append("AE-LINT-EXEC-01 缺少 Ruff 两步证据或与日志不一致")
+            elif group.get("outcome") == PASSED and (
+                group.get("exit_status") != 0 or lint_log["counts"]["passed"] != 2
+            ):
+                problems.append("AE-LINT-EXEC-01 Ruff 两步未全部通过")
         for key, value in group_timing.items():
             if value is not None and not valid_duration(value):
                 problems.append("分组 %s 不是有限非负时长" % key)
@@ -3267,14 +3432,27 @@ def _show(root: Path) -> str:
         return str(root)
 
 
+def lint_report_line(label: str, status: str, item: dict) -> str:
+    code = item["exit_status"]
+    return "     %s · %s · 退出码 %s · %s 秒" % (label, status, "—" if code is None else code, item["seconds"])
+
+
 def render_report(record: dict, problems: Optional[list] = None, root: Optional[Path] = None) -> str:
     problems = list(problems or [])
     result = record.get("result") or {}
+    verdict = VERDICT_LABELS.get(result.get("outcome"), result.get("outcome"))
+    if any(g.get("name") == "lint" for g in record.get("groups") or [] if isinstance(g, dict)):
+        if problems and result.get("outcome") == PASSED:
+            verdict = "原记录通过，本次证据校验失败"
+        elif result.get("outcome") == ERROR:
+            verdict = "检查未完成，查看各步骤原因"
+        elif result.get("outcome") == FAILED:
+            verdict = "检查失败"
     lines = [
         "验证记录 %s · run %s" % (record.get("schema"), record.get("run_id")),
         "结论：%s（%s，退出码 %s）%s"
         % (
-            VERDICT_LABELS.get(result.get("outcome"), result.get("outcome")),
+            verdict,
             result.get("outcome"),
             result.get("exit_status"),
             "；可作为通过证据" if result.get("usable_as_evidence") else "；不能作为通过证据",
@@ -3378,6 +3556,8 @@ def render_report(record: dict, problems: Optional[list] = None, root: Optional[
                     counts.get("fixture_errors", 0),
                     counts.get("fixture_skips", 0),
                 )
+        elif group.get("name") == "lint" and group.get("lint_steps"):
+            detail = "启动 %s/2，检查通过 %s" % (counts.get("total"), counts.get("passed"))
         elif group.get("counter") == "log":
             detail = "检查 %s / %s" % (counts.get("passed", 0), counts.get("total", 0))
         else:
@@ -3392,6 +3572,18 @@ def render_report(record: dict, problems: Optional[list] = None, root: Optional[
                 group.get("granularity"),
             )
         )
+        if group.get("name") == "lint":
+            if problems or not group.get("lint_steps") or record.get("wrapper_version") in (1, 2):
+                lines.append("     Ruff 分步结果未知，不能据此证明两步通过")
+            else:
+                for i, attempt in enumerate(group["lint_setup"], 1):
+                    lines.append(lint_report_line("工具准备 %d" % i, attempt.get("reason", "就绪"), attempt))
+                for step in group["lint_steps"]:
+                    status = step["status"]
+                    if status == "blocked":
+                        status += " · 未启动（%s）" % step.get("reason")
+                    lines.append(lint_report_line("Ruff " + step["name"], status, step))
+                lines.append("     AE-LINT-EXEC-01 · 诊断见 lint.log 的对应步骤")
         lock = group.get("lock") or {}
         if lock.get("resources"):
             lines.append(
