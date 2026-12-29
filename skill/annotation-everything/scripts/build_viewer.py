@@ -1097,6 +1097,33 @@ def pptx_parts(
     return r["title"], r["css"], sects, r["meta"]
 
 
+def _check_export_cache(cache: Path, previous: dict, exporting: bool, sources: tuple, locale: str | None) -> bool:
+    """只处理由这份审阅登记的导出缓存。返回改用其他画面来源时可否删除旧缓存。"""
+    pptx = previous.get("pptx")
+    prior = pptx.get("renderer") if isinstance(pptx, dict) else None
+    owned = (
+        previous.get("app") == APP
+        and isinstance(prior, dict)
+        and prior.get("source") == "powerpoint"
+        and bool(prior.get("pdfFingerprint"))
+        and bool(prior.get("pairedPptxFingerprint"))
+    )
+    if not exporting and not owned:
+        return False
+    if cache.is_symlink():
+        raise BuildError(diag(locale, "build.pptx.cacheConflict", path=cache))
+    if not cache.exists():
+        return False
+    if not owned or not cache.is_file():
+        raise BuildError(diag(locale, "build.pptx.cacheConflict", path=cache))
+    # 用户可以改用目录中这份 PDF 作外部原件；一旦选中，它就不再是可删的缓存。
+    if any(source is not None and source.is_file() and cache.samefile(source) for source in sources):
+        if not exporting:
+            return False
+        raise BuildError(diag(locale, "build.pptx.cacheConflict", path=cache))
+    return not exporting
+
+
 def _pptx_error(exc: pptx_report.PptxReportError, locale: str | None, report: Path) -> str:
     """pptx_report.PptxReportError → 诊断文案。导出失败之外 PowerPoint 里还留着没关掉的副本时，
     另行说明它的名字和目录。"""
@@ -1392,6 +1419,9 @@ def _build(
             raise vault.VaultError("private-powerpoint")
     if pptx_pdf is not None and root is None and vault.contains_path(pptx_pdf):
         raise vault.VaultError("unsafe-path")
+    cached_export = out / pptx_report.POWERPOINT_CACHE
+    exporting = pptx_renderer == "powerpoint"
+    _check_export_cache(cached_export, preview, exporting, (report, script, pptx_pdf), locale_choice)
     has_engine_opts = video_composition is not None or reuse_movie is not None or no_reuse or render_timeout is not None
     if root is not None:
         if report.is_dir() or has_engine_opts:
@@ -1540,7 +1570,7 @@ def _build(
             powerpoint=(
                 None
                 if pptx_renderer != "powerpoint"
-                else {"cache": out / pptx_report.POWERPOINT_CACHE, "prior": (preview.get("pptx") or {}).get("renderer")}
+                else {"cache": cached_export, "prior": (preview.get("pptx") or {}).get("renderer")}
             ),
         )
         # 新导出的 PDF 由下面的写入阶段存进审阅目录；复用上次导出时为 None
@@ -1897,10 +1927,18 @@ def _build(
                     )
                     page_html = render_page()
                     manifest["video"] = video_meta
-            cached_export = out / pptx_report.POWERPOINT_CACHE
+            remove_cache = _check_export_cache(
+                cached_export, current, exporting, (report, script, pptx_pdf), locale_choice
+            )
+            if exporting:
+                renderer = pptx_meta["renderer"]
+                if not pptx_powerpoint.matches_file(report, renderer["pairedPptxFingerprint"]):
+                    raise BuildError(diag(locale_choice, "build.pptx.sourceChanged", detail=report.name))
+                if renderer["reused"] and not pptx_powerpoint.matches_file(cached_export, renderer["pdfFingerprint"]):
+                    raise BuildError(diag(locale_choice, "build.pptx.cacheConflict", path=cached_export))
             if new_export is not None:
                 commit.write_bytes(cached_export, new_export, prefix=".pptx-export-")
-            elif (pptx_meta or {}).get("renderer", {}).get("source") != "powerpoint":
+            elif remove_cache:
                 commit.remove(cached_export)  # 改用其他画面来源：不再保留 PowerPoint 的导出
             commit.write_text(out / "index.html", page_html)
             commit.write_text(out / "review.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")

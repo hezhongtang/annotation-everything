@@ -2883,6 +2883,7 @@
     "build.pptx.powerpointPageCount": "The PowerPoint export has a different page count than the deck ({detail}); build stopped. PowerPoint leaves hidden slides out of its PDF export: unhide them, or use another image source.",
     "build.pptx.sourceOpen": "The deck \"{detail}\" is open in PowerPoint. Save and close it, then build again.",
     "build.pptx.sourceChanged": "The deck \"{detail}\" was saved again during the export, so the images may not match the file. Stop editing and build again.",
+    "build.pptx.cacheConflict": "Cannot confirm the PowerPoint export cache at {path}. Check the existing file or symbolic link and use a separate review directory.",
     "build.pptx.powerpointLeftOpen": "The temporary copy \"{name}\" could not be closed in PowerPoint, so its folder was kept: {path}. Close that presentation in PowerPoint, then delete the folder.",
     "build.commit.restoreFailed": "The build did not finish and {count} files could not be restored to their pre-build contents: {paths}. Restore them from a backup or version control, then build again.",
     "build.commit.restoreFailed.one": "The build did not finish and {count} file could not be restored to its pre-build contents: {paths}. Restore it from a backup or version control, then build again.",

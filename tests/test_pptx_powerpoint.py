@@ -129,6 +129,31 @@ class FakePowerpoint(unittest.TestCase):
 
 
 class ExportTests(FakePowerpoint):
+    def test_refuses_a_source_already_open_under_an_alias(self):
+        alias = self.root / "alias.pptx"
+        os.link(self.deck, alias)
+        self.scene(running=True, open=[str(alias)])
+        with self.assertRaises(pptx_powerpoint.PowerpointError) as caught:
+            pptx_powerpoint.export(self.deck)
+        self.assertEqual(caught.exception.code, "sourceOpen")
+        self.assertEqual(self.calls("save as PDF"), [])
+        self.assertEqual(self.state()["open"], [str(alias)])
+
+    def test_a_directory_collision_never_cleans_up_someone_elses_work(self):
+        self.scene(running=False)
+        other = self.container / "tmp" / "ae-existing"
+        other.mkdir(parents=True)
+        marker = other / "keep"
+        marker.write_bytes(b"unrelated")
+        with mock.patch.object(pptx_powerpoint.secrets, "token_hex", return_value="existing"):
+            with self.assertRaises(pptx_powerpoint.PowerpointError) as caught:
+                pptx_powerpoint.export(self.deck)
+        self.assertEqual(caught.exception.code, "copyFailed")
+        self.assertTrue(marker.is_file())
+        self.assertEqual(marker.read_bytes(), b"unrelated")
+        self.assertEqual(self.calls("save as PDF"), [])
+        self.assertEqual(self.calls("quit"), [])
+
     def test_exports_a_temporary_copy_by_unique_name_and_removes_it(self):
         original = self.deck.read_bytes()
         self.scene(running=False)
@@ -746,6 +771,97 @@ class BuildTests(BuildHelpers, FakePowerpoint):
         self.assertEqual(code, 0, stderr)
         self.assertEqual(len(self.calls("save as PDF")), before + 1, "缓存内容与记录的指纹不符时重新导出")
         self.assertEqual((out / CACHE_NAME).read_bytes(), EXPORTED_PDF)
+
+    def test_unrelated_builds_never_delete_a_cache_named_file(self):
+        for label in ("html", "external-pdf"):
+            with self.subTest(label=label):
+                out = self.root / label
+                out.mkdir()
+                pdf = out / CACHE_NAME
+                pdf.write_bytes(EXPORTED_PDF)
+                if label == "html":
+                    inputs = ["--report", str(ROOT / "fixtures" / "sample" / "report.html")]
+                else:
+                    inputs = ["--report", str(self.deck), "--pptx-pdf", str(pdf)]
+                code, _, stderr = self.cli("--out", str(out), *inputs)
+                self.assertEqual(code, 0, stderr)
+                self.assertTrue(pdf.is_file(), "同名文件不是本次构建的缓存")
+                self.assertEqual(pdf.read_bytes(), EXPORTED_PDF)
+
+    def test_switching_to_the_cache_as_external_pdf_retains_the_source(self):
+        out = self.powerpoint_review()
+        pdf = out / CACHE_NAME
+        code, _, stderr = self.cli("--rebuild", str(out), "--pptx-pdf", str(pdf))
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(pdf.is_file())
+        self.assertEqual(pdf.read_bytes(), EXPORTED_PDF)
+        self.assertEqual(self.cli("--rebuild", str(out))[0], 0)
+        self.assertEqual(ledger.read_manifest(out)["pptx"]["renderer"]["source"], "external-pdf")
+
+    def test_export_cannot_overwrite_an_unrelated_cache_named_file(self):
+        out = self.root / "rv"
+        out.mkdir()
+        cache = out / CACHE_NAME
+        cache.write_bytes(b"unrelated")
+        code, _, stderr = self.cli("--report", str(self.deck), "--out", str(out), "--pptx-renderer", "powerpoint")
+        self.assertNotEqual(code, 0)
+        self.assertIn(CACHE_NAME, stderr)
+        self.assertEqual(cache.read_bytes(), b"unrelated")
+        self.assertEqual(self.calls("save as PDF"), [])
+        self.assertFalse((out / "review.json").exists())
+
+    @unittest.skipIf(os.name == "nt", "创建符号链接需要 Windows 开发者模式")
+    def test_cache_symlink_is_neither_followed_nor_replaced(self):
+        self.controlled()
+        out = self.powerpoint_review()
+        pdf = out / CACHE_NAME
+        outside = self.root / "outside.pdf"
+        pdf.rename(outside)
+        pdf.symlink_to(outside)
+        before = self.saved(out)
+        for args in ([], ["--pptx-renderer", "libreoffice"]):
+            with self.subTest(args=args):
+                code, _, stderr = self.cli("--rebuild", str(out), *args)
+                self.assertNotEqual(code, 0)
+                self.assertIn(CACHE_NAME, stderr)
+                self.assertTrue(pdf.is_symlink())
+                self.assertEqual(self.saved(out), before)
+                self.assertEqual(outside.read_bytes(), EXPORTED_PDF)
+        self.assertEqual(len(self.calls("save as PDF")), 1)
+
+    def test_saving_the_source_during_rasterization_refuses_the_stale_images(self):
+        out = self.powerpoint_review()
+        self.change_deck()
+        before = self.saved(out)
+        rasterize = pp._rasterize
+
+        def save_again(*args, **kwargs):
+            result = rasterize(*args, **kwargs)
+            self.change_deck("又保存了一次")
+            return result
+
+        with mock.patch.object(pp, "_rasterize", side_effect=save_again):
+            code, _, stderr = self.cli("--rebuild", str(out))
+        self.assertNotEqual(code, 0)
+        self.assertIn("保存", stderr)
+        self.assertEqual(self.saved(out), before)
+
+    def test_reused_cache_changed_during_rasterization_is_not_committed(self):
+        out = self.powerpoint_review()
+        before = self.saved(out)
+        rasterize = pp._rasterize
+
+        def swap(*args, **kwargs):
+            result = rasterize(*args, **kwargs)
+            (out / CACHE_NAME).write_bytes(b"changed outside the build")
+            return result
+
+        with mock.patch.object(pp, "_rasterize", side_effect=swap):
+            code, _, stderr = self.cli("--rebuild", str(out))
+        self.assertNotEqual(code, 0)
+        self.assertIn(CACHE_NAME, stderr)
+        self.assertEqual(self.saved(out), {**before, CACHE_NAME: b"changed outside the build"})
+        self.assertEqual(len(self.calls("save as PDF")), 1)
 
     def test_cli_names_the_copy_that_could_not_be_closed(self):
         out = self.powerpoint_review()

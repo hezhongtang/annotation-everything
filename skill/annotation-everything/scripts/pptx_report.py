@@ -45,9 +45,9 @@ class PptxReportError(ValueError):
     noPowerpoint / noContainer / copyFailed / powerpointDenied / powerpointOpenRefused / powerpointFailed /
     powerpointPageCount / timeout / sourceOpen / sourceChanged / powerpointLeftOpen，或 pptx_reader 的
     错误码原样透传。
-    left_open 是没能从 PowerPoint 关闭的临时副本目录。"""
+    left_open 是没能从 PowerPoint 关闭的临时副本名称和目录。"""
 
-    def __init__(self, code: str, detail: str = "", *, left_open: str | None = None):
+    def __init__(self, code: str, detail: str = "", *, left_open: tuple[str, str] | None = None):
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code, self.detail, self.left_open = code, detail, left_open
 
@@ -380,8 +380,9 @@ def _powerpoint_export(report: Path, cache: Path, prior: dict, fingerprint: str)
     """
     if prior.get("source") == "powerpoint" and prior.get("pairedPptxFingerprint") == fingerprint and cache.is_file():
         try:
-            data = cache.read_bytes()
-        except OSError:
+            # 预检后路径仍可被替换。核对打开的文件身份，避免跟随临时换入的链接。
+            data = fsutil.read_private_bytes(cache, max_bytes=None)
+        except (OSError, ValueError):
             data = b""
         if data and _digest(data) == prior.get("pdfFingerprint"):
             return data, True

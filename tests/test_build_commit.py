@@ -26,8 +26,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skill" / "annotation-everything" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(ROOT / "fixtures" / "pptx"))
-os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
-
 os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")  # 测试不碰用户真实的审阅台账
 
 import build_viewer  # noqa: E402
@@ -193,6 +191,32 @@ class CommitTests(BuildHelpers, FakePowerpoint):
                 self.rebuild(out)
         self.assertNotEqual(self.saved(out)["index.html"], before["index.html"])
         self.assertEqual(self.note_pages(out), {"n1": 2}, "notes.json 已落盘：不能再把页面退回去")
+
+    def test_ctrl_c_exactly_after_notes_replace_keeps_the_remapped_review(self):
+        out = self.powerpoint_review()
+        self.write_note(out, "s260", 1)
+        self.swap_slide_order()
+        before = self.saved(out)
+        replace = os.replace
+        fired = []
+
+        def interrupt(src, dst):
+            replace(src, dst)
+            if Path(dst) == out / notes_store.NOTES_FILE:
+                fired.append(True)
+                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with mock.patch.object(os, "replace", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                self.rebuild(out)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        self.assertEqual(fired, [True])
+        self.assertEqual(self.note_pages(out), {"n1": 2})
+        self.assertNotEqual(self.saved(out)["index.html"], before["index.html"])
+        self.assertEqual(ledger.read_manifest(out)["pages"][1]["key"], "s260")
+        self.assertIn('"remap"', (out / notes_store.LOG_FILE).read_text(encoding="utf-8"))
 
     def test_a_second_ctrl_c_during_restore_does_not_leave_the_review_half_restored(self):
         self.controlled()

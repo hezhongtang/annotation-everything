@@ -141,11 +141,30 @@ def _norm_path(value: str) -> str:
 
 
 def _same_path(left: str, right: str) -> bool:
-    return _norm_path(left) == _norm_path(right)
+    left, right = _norm_path(left), _norm_path(right)
+    if left == right:
+        return True
+    # 同一个文件可由 /tmp 与 /private/tmp、链接或大小写变体指向。
+    try:
+        return os.path.isabs(left) and os.path.samefile(left, right)
+    except (OSError, ValueError):
+        return False
 
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def matches_file(path: Path, fingerprint: str) -> bool:
+    """导出、渲染与发布分开执行，提交前再核对原稿和复用的缓存。"""
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError:
+        return False
+    return digest.hexdigest() == fingerprint
 
 
 def _found(var: str) -> str:
@@ -275,8 +294,12 @@ def export(pptx: Path) -> bytes:
     opened = False  # 主脚本跑过之后副本才可能打开过；权限被拒、拒绝打开或 osascript 没跑起来时没有
     opening = False  # osascript 被超时或 Ctrl+C 中断，或事件没有应答：PowerPoint 可能还在打开副本
     try:
+        work.mkdir(mode=0o700, parents=True)
+    except OSError as exc:
+        # 目录创建失败不能进入下方清理，尤其不能删除碰巧重名的已有目录。
+        raise PowerpointError("copyFailed", exc.strerror or type(exc).__name__) from None
+    try:
         try:
-            work.mkdir(mode=0o700, parents=True)
             copy.write_bytes(source)
             copy.chmod(0o600)
         except OSError as exc:
@@ -320,14 +343,14 @@ def export(pptx: Path) -> bytes:
         data = pdf.read_bytes() if pdf.is_file() else b""
         if not data.startswith(b"%PDF-"):
             raise PowerpointError("powerpointFailed", "no PDF" if not data else "not a PDF")
-        if _digest(pptx.read_bytes()) != _digest(source):
+        if not matches_file(pptx, _digest(source)):
             raise PowerpointError("sourceChanged", pptx.name)
         return data
     finally:
         # 关副本、删目录、退出 PowerPoint 期间不响应 Ctrl+C，做完再响应第二次按键
         with fsutil.deferred_interrupts():
             leftover = _cleanup(bundle, work, copy, opened, opening)
-            if not was_running:
+            if opened and not was_running:
                 _quit_if_idle(bundle)  # 成功、失败都恢复到导出前的状态：这次导出启动的 PowerPoint 没有其他文稿时退出
-        if leftover:
-            _report_leftover(leftover, work)
+            if leftover:
+                _report_leftover(leftover, work)

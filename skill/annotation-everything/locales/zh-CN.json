@@ -2647,6 +2647,7 @@
     "build.pptx.powerpointPageCount": "PowerPoint 导出的画面页数与幻灯片数不一致（{detail}），已停止构建。PowerPoint 导出 PDF 时不包含隐藏幻灯片：请取消隐藏，或改用其他画面来源。",
     "build.pptx.sourceOpen": "稿件「{detail}」正在 PowerPoint 中打开。请先保存并关闭它，再重新构建。",
     "build.pptx.sourceChanged": "导出期间稿件「{detail}」又被保存了，画面可能与当前文件不一致。请停止编辑后重新构建。",
+    "build.pptx.cacheConflict": "无法确认 PowerPoint 导出缓存 {path} 的归属或内容。请核对同名文件或符号链接，另选审阅目录。",
     "build.pptx.powerpointLeftOpen": "PowerPoint 里的临时副本「{name}」没能关闭并删除，目录已保留：{path}。请在 PowerPoint 中关闭这份文稿后删除该目录。",
     "build.commit.restoreFailed": "构建没有完成，但有 {count} 个文件没能恢复成构建前的内容：{paths}。请从备份或版本库恢复它们，再重新构建。",
     "build.pptx.listSep": "、",

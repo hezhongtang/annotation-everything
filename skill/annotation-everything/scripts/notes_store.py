@@ -1258,10 +1258,13 @@ def _commit(
     doc["rev"] = int(doc.get("rev", 0)) + 1
     doc["updatedAt"] = now_iso()
     doc["version"] = SCHEMA_VERSION
-    _atomic_write(review_dir / NOTES_FILE, _dumps(doc, indent=2) + "\n")
-    if on_written is not None:  # notes.json 已落盘：之后的失败不能再按「没写过」处理
-        on_written()
-    _append_log(review_dir, {"ts": doc["updatedAt"], "rev": doc["rev"], **log})
+    # 重映射时把 Ctrl+C 推迟到落盘、提交标记及日志完成。否则 os.replace 成功后、
+    # on_written 调用前的信号会令构建只退回页面，留下已经按新版页序移动的批注。
+    with fsutil.deferred_interrupts() if on_written is not None else contextlib.nullcontext():
+        _atomic_write(review_dir / NOTES_FILE, _dumps(doc, indent=2) + "\n")
+        if on_written is not None:
+            on_written()
+        _append_log(review_dir, {"ts": doc["updatedAt"], "rev": doc["rev"], **log})
     return doc
 
 
