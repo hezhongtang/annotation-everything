@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -609,14 +610,17 @@ def deliver(review, event, seq, *, expected_binding=_ANY_BINDING):
             return {"state": "skipped", "reason": "word-receiver-changed"}
         if not target or target.get("status") != expected:
             return {"state": "skipped", "reason": "batch-not-awaiting-receipt"}
-        previous = _deliveries(review)["items"].get(key, {})
-        if (
-            previous.get("state") in ("accepted", "received", "unconfirmed")
-            and previous.get("cancelState") != "confirmed"
-        ):
-            return previous
-        if previous.get("state") == "sending":
-            return _record(review, key, {"state": "unconfirmed", "errorCode": "interrupted-after-dispatch"})
+        history = _deliveries(review)["items"]
+        previous = history.get(key, {})
+        if not isinstance(previous, dict):
+            raise ValueError("invalid-delivery-history")
+        if key in history and previous.get("cancelState") != "confirmed":
+            if not _matches_delivery(key, previous, binding):
+                raise ValueError("invalid-delivery-history")
+            if previous.get("state") in ("accepted", "received", "unconfirmed"):
+                return _delivery_evidence(previous)
+            if previous.get("state") == "sending":
+                return _record(review, key, {"state": "unconfirmed", "errorCode": "interrupted-after-dispatch"})
         attempt = int(previous.get("deliveryAttempt", 1)) + 1 if previous else 1
         message_id = str(
             uuid.uuid5(
@@ -628,6 +632,8 @@ def deliver(review, event, seq, *, expected_binding=_ANY_BINDING):
             key,
             {
                 "bindingId": binding["bindingId"],
+                "reviewId": binding["reviewId"],
+                "threadId": binding["threadId"],
                 "seq": seq,
                 "event": event,
                 "messageId": message_id,
@@ -716,6 +722,31 @@ def _receipts(review):
     return value
 
 
+def _receipt_time(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def _matches_receipt(item, binding, seq, stage):
+    if not isinstance(item, dict) or item.get("bindingId") != binding["bindingId"]:
+        return False
+    if any(item.get(k) != v for k, v in binding_identity(binding).items()) or not _receipt_time(item.get("at")):
+        return False
+    # 旧回执只靠审阅内的绑定和阶段键定位。新回执另存三项，移错键或只剩部分字段时拒绝采信。
+    if not {"reviewId", "seq", "stage"}.intersection(item):
+        return True
+    return (
+        item.get("reviewId") == binding["reviewId"]
+        and type(item.get("seq")) is int
+        and item["seq"] == seq
+        and item.get("stage") == stage
+    )
+
+
 def session_receipt(review, binding, seq, stage):
     """The bound session's takeover receipt for one batch stage or analysis round, or None."""
     if not binding or seq is None or stage not in ("draft", "review", "analysis"):
@@ -724,9 +755,36 @@ def session_receipt(review, binding, seq, stage):
         item = _receipts(review)["items"].get(_receipt_key(seq, stage))
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if isinstance(item, dict) and item.get("bindingId") == binding.get("bindingId"):
-        return item
-    return None
+    return item if _matches_receipt(item, binding, seq, stage) else None
+
+
+def _matches_delivery(key, item, binding):
+    """The delivery key and payload must refer to the same bound chat, event and batch."""
+    if not isinstance(item, dict):
+        return False
+    event, seq = item.get("event"), item.get("seq")
+    return (
+        item.get("bindingId") == binding["bindingId"]
+        and (
+            ("reviewId" not in item and "threadId" not in item)
+            or (item.get("reviewId") == binding["reviewId"] and item.get("threadId") == binding["threadId"])
+        )
+        and item.get("state") in ("connecting", "sending", "accepted", "received", "unconfirmed", "failed")
+        and isinstance(event, str)
+        and event in DELIVERY_EVENTS
+        and type(seq) is int
+        and seq > 0
+        and key == _key(binding, event, seq)
+        and item.get("cancelState") != "confirmed"
+    )
+
+
+def _delivery_evidence(item):
+    if item.get("state") == "received" and not (
+        isinstance(item.get("messageId"), str) and item["messageId"].strip() and _receipt_time(item.get("receivedAt"))
+    ):
+        return {**item, "state": "unconfirmed", "receivedAt": None}
+    return item
 
 
 def _delivery_item(review, binding, event, seq, *, deliveries=None):
@@ -738,24 +796,9 @@ def _delivery_item(review, binding, event, seq, *, deliveries=None):
             deliveries = _deliveries(review)["items"]
         except (OSError, ValueError, KeyError, TypeError):
             return None
-    item = deliveries.get(_key(binding, event, seq))
-    if (
-        isinstance(item, dict)
-        and item.get("bindingId") == binding.get("bindingId")
-        and item.get("event") == event
-        and item.get("seq") == seq
-    ):
-        return None if item.get("cancelState") == "confirmed" else item
-    for candidate in deliveries.values():
-        if (
-            isinstance(candidate, dict)
-            and candidate.get("bindingId") == binding.get("bindingId")
-            and candidate.get("event") == event
-            and candidate.get("seq") == seq
-            and candidate.get("cancelState") != "confirmed"
-        ):
-            return candidate
-    return None
+    key = _key(binding, event, seq)
+    item = deliveries.get(key)
+    return _delivery_evidence(item) if _matches_delivery(key, item, binding) else None
 
 
 def _desktop_received(review, binding, event, seq, *, deliveries=None):
@@ -841,13 +884,18 @@ def confirm_receipt(review, harness, session, seq=None):
         stage = _item_stage(item)
         key = _receipt_key(item["seq"], stage)
         existing = history["items"].get(key)
-        already = isinstance(existing, dict) and existing.get("bindingId") == binding["bindingId"]
-        if isinstance(existing, dict) and not already:
-            raise ValueError("receipt-other-binding")
+        already = key in history["items"]
+        if already and not _matches_receipt(existing, binding, item["seq"], stage):
+            if isinstance(existing, dict) and existing.get("bindingId") != binding["bindingId"]:
+                raise ValueError("receipt-other-binding")
+            raise ValueError("invalid-session-receipt")
         if not already:
             who = binding_identity(binding)
             history["items"][key] = {
                 "bindingId": binding["bindingId"],
+                "reviewId": binding["reviewId"],
+                "seq": item["seq"],
+                "stage": stage,
                 "at": store.now_iso(),
                 "harness": who["harness"],
                 "sessionId": who["sessionId"],
@@ -869,19 +917,22 @@ def acknowledge(review, event, seq, message_id, thread):
     with store.locked(review):
         review_stop.assert_accepts_work(review)
         binding = load_binding(review)
-        if not binding or thread != binding["threadId"]:
+        if not binding or binding.get("adapter") != "codex-desktop" or thread != binding["threadId"]:
             raise ValueError("acknowledgement-thread-mismatch")
         key = _key(binding, event, seq)
         history = _deliveries(review)
         item = history["items"].get(key)
         if (
-            not item
+            not _matches_delivery(key, item, binding)
+            or not isinstance(message_id, str)
+            or not message_id.strip()
             or item.get("messageId") != message_id
-            or item.get("cancelState") == "confirmed"
             or item.get("state") not in ("sending", "accepted", "received", "unconfirmed")
         ):
             raise ValueError("acknowledgement-delivery-mismatch")
-        item.update(state="received", receivedAt=item.get("receivedAt") or store.now_iso(), errorCode=None)
+        if item["state"] != "received" or not _receipt_time(item.get("receivedAt")):
+            item["receivedAt"] = store.now_iso()
+        item.update(state="received", errorCode=None)
         _write(review / DELIVERY_FILE, history)
         return dict(item)
 
@@ -915,7 +966,11 @@ def status(review, *, binding=_ANY_BINDING, handoff=None, manifest=None, waiting
             "state": "bound",
             "receiver": receiver_status(review, binding=binding, handoff=handoff, waiting=waiting),
         }
-    items = [v for v in _deliveries(review)["items"].values() if v.get("bindingId") == binding["bindingId"]]
+    items = [
+        _delivery_evidence(item)
+        for key, item in _deliveries(review)["items"].items()
+        if _matches_delivery(key, item, binding)
+    ]
     by_event = _latest_by_event(items)
     # 汇总条目从各类型的最新里挑：seq 最大、相同时登记顺序靠后的优先（与只登记两类时的旧口径一致）
     latest = max(

@@ -69,9 +69,11 @@ def read_version(run: Runner, sha: str) -> str:
 
 def require_ci_success(run: Runner, repo: str, sha: str) -> None:
     """新版本会经自动更新下发，所以目标提交必须有成功的 main push CI。"""
-    query = f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=success&per_page=1"
+    query = (
+        f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&branch=main&event=push&status=success&per_page=1"
+    )
     if not int(run(["gh", "api", query, "--jq", ".total_count"]).strip() or 0):
-        raise ReleaseError(f"提交 {sha} 没有成功的 CI 记录，不发布新版本")
+        raise ReleaseError(f"提交 {sha} 没有成功的 main 推送 CI 记录，不发布新版本")
 
 
 def create_tag(run: Runner, tag: str, sha: str) -> None:

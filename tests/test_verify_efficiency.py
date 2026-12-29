@@ -49,7 +49,7 @@ class EfficiencyCliTests(unittest.TestCase):
         directory = self.root / "runs" / rid
         directory.mkdir(parents=True)
         log = b"synthetic verification output\n"
-        (directory / "unit.log").write_bytes(log)
+        (directory / "unit-related.log").write_bytes(log)
         group = {
             "name": "unit-related",
             "outcome": "reused" if reused else outcome,
@@ -105,7 +105,7 @@ class EfficiencyCliTests(unittest.TestCase):
                 "logs": [
                     {
                         "group": "unit-related",
-                        "path": "unit.log",
+                        "path": "unit-related.log",
                         "bytes": len(log),
                         "sha256": hashlib.sha256(log).hexdigest(),
                     }
@@ -225,7 +225,7 @@ class EfficiencyCliTests(unittest.TestCase):
             "host_isolation.py",
         ):
             shutil.copy2(ROOT / name, repo / name)
-        (scripts / "serve.py").write_text("print('1/1 通过')\n")
+        (scripts / "serve.py").write_text("print('PASS  host\\n1/1 通过')\n")
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
         subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
         subprocess.run(
@@ -311,7 +311,7 @@ class EfficiencyCliTests(unittest.TestCase):
         self.assertEqual(len(report["comparison_groups"]), 2)
         self.assertIn("flaky-failure-candidate", [c["kind"] for c in report["candidates"]])
         self.assertEqual(json.loads(first.read_text())["result"]["outcome"], "failed")
-        (first.parent / "unit.log").write_text("damaged")
+        (first.parent / "unit-related.log").write_text("damaged")
         self.record("old", start=-2 * 86400)
         broken = self.root / "runs" / "broken"
         broken.mkdir()
@@ -549,6 +549,8 @@ else:
         path = self.record("partial-browser")
         record = json.loads(path.read_text())
         record["groups"][0].update(name="browser", browser_environment={"version": "synthetic"})
+        record["evidence"]["logs"][0].update(group="browser", path="browser.log")
+        (path.parent / "unit-related.log").rename(path.parent / "browser.log")
         path.write_text(json.dumps(record))
         report = json.loads(self.cli().stdout)
         self.assertFalse(report["comparison_groups"][0]["comparable"])
@@ -678,7 +680,7 @@ else:
                 elif kind == "logs":
                     record["evidence"]["logs"] = []
                 elif kind == "log-file":
-                    (path.parent / "unit.log").unlink()
+                    (path.parent / "unit-related.log").unlink()
                 else:
                     record["groups"][0]["timing"]["child_seconds"] = value
                 path.write_text(json.dumps(record))

@@ -18,7 +18,7 @@ Read this file for both workflows. These rules apply in every language. Use the 
 - `allowSubagents: false` means the main agent must do the work personally. Delegate only when the accepted batch permits it. Give permitted workers the batch number, requirements, source paths, and applicable skills. Permission to delegate does not remove the other constraints.
 - `target: review` means stop after the initial edit at **drafted, waiting for review**. Run `done` for the initial stage, report the result, and wait for the user to request review or finalize it. Do not review or finalize that batch on your own. A later explicit review request authorizes the review stage.
 - **Reviewer-only bulk finalization / 全部定稿由审阅人决定**: the page can finalize drafts across `drafted` and `review` batches after one reviewer confirmation. It skips `claimed` and `reviewing` batches and rechecks ownership under the write lock, including claims after confirmation opens. It uses the existing `accepted` annotation trail and `accept` batch stage, with no new stored state or migration. There is no Agent or CLI entry. 初改跨批定稿须由审阅人在页面确认；处理中、复核中的批次保持不变，确认后被接收复核的批次也跳过。Agent 不代替审阅人定稿，仍按原停点等待。
-- Invoke every skill applicable to an annotation before handling it, including standing skills within their scopes. Use the agent's skill mechanism. If a skill is unavailable, explain that and continue with the available capabilities; never claim it was invoked.
+- Invoke every skill applicable to an annotation before handling it, including standing skills within their scopes. Use the agent's skill mechanism. For each applicable skill, report its scope and the action actually taken. A catalog entry proves discovery only. If a skill is unavailable, explain the gap and continue independent work. Keep any required check that depends on the missing capability pending, with a recovery step. Never claim an invocation or pass without evidence.
 - Preserve exact quotations and requested deletions or replacements. Check the corresponding page on the other side. Apply an explicit paired edit to both sides; for a suggestion, decide whether the other side needs a change and explain the decision.
 - When a decision needs the user, leave the annotation open or return it with a reason. Complete independent changes. For document reviews, record every completed annotation with `resolve` or a review verdict, then finish with `done --summary`. A batch summary alone does not count annotations as resolved.
 
@@ -41,6 +41,14 @@ If `fullCheck` is true, check the **whole** report and its speaker notes after e
 Correct a contradiction only when the material or user instructions provide evidence. If evidence is missing, definitions are ambiguous, or a correction would change a fact without support, list the location and the question for the user. State which pages and sources were checked and which could not be checked. Do not claim a complete check when material was unreadable or omitted. Include the checked scope, corrections, and unresolved questions in both `done --summary` and the user report.
 
 When other batches or sessions can edit the same sources, coordinate the edit order and preserve their changes. Before finishing, check whether the inspected sources changed again. Recheck affected pages and references. If that cannot be verified, report that the full check is incomplete.
+
+For a requested full check, keep phase evidence inside the controlled review directory, e.g. `proof.json`. Use `record.currentInputs.fingerprint` from `report_check.py --json` at inspection time. Pass the record and script when present. Use the active `reviewId`, `seq` and `stage` (`draft` or `review`). List only the page keys inspected on each side, with an empty script list when there is no script. State specific evidence under `basis` and unresolved scope under `pending`. 一次只记本阶段实际核查的页键，未查部分写入 `pending`。收尾用 `--full-check-evidence` 提交，程序按当时的材料和批次重新比对。
+
+```json
+{"reviewId":"0123456789abcdef","seq":2,"stage":"draft","fingerprint":"<checked fingerprint>",
+ "reportPages":["sum","rev"],"scriptPages":["sum"],"basis":"逐页核对收入期间、单位、计算和引文",
+ "pending":["第 2 页讲稿尚未核对"]}
+```
 
 ## Revision verification records / 改稿核验记录
 

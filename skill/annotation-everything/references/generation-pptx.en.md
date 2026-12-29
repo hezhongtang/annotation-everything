@@ -83,6 +83,8 @@ Field rules:
 
 A backward-compatible optional extension; records without the field keep the old rules and are never misread as checked or failed.
 
+Before generation, record confirmed required extras under `request.deliverables`, for example `[{"kind":"pptx","file":"deck.pptx","requirePowerpoint":true}]`. Omit for HTML alone. The checker also consults `verifiedInputs.requiredFiles` to flag removal, renaming and downgrades. For missing output, retain the intended name as `requestedFile` with cause and recovery steps. Set `requirePowerpoint: true` on both rows only when the user requires desktop testing.
+
 ```json
 {"kind": "pptx", "required": true, "file": "deck.pptx", "sha256": "<final file sha256>",
  "pages": 12,
@@ -90,6 +92,8 @@ A backward-compatible optional extension; records without the field keep the old
            "invocation": "python3 $S/pptx_build.py --deck deck.json --out deck.pptx",
            "deckSpec": "deck.json", "deckSpecSha256": "<deck spec sha256>"},
  "render": {"tool": "LibreOffice soffice", "version": "26.2", "notes": "pdftoppm 26.07",
+            "schema": "ae-pptx-render/1", "file": "deck.pptx", "status": "ok", "outDir": "pages",
+            "pages": [{"page": 1, "image": "page-01.png", "sha256": "<page sha256>"}],
             "pptxSha256": "<source file sha256 from the render manifest>"},
  "checks": {
    "file": {"id": "pptx.file", "status": "pass", "note": "pptx_check all passed", "issues": []},
@@ -98,16 +102,23 @@ A backward-compatible optional extension; records without the field keep the old
                          "checked": true, "issues": []}]},
    "consistency": {"id": "pptx.consistency", "status": "pass", "note": "numbers checked per claim",
                    "findings": [{"claim": "Revenue up 12%", "pages": [2]}]}},
+ "fonts": {"status":"pass", "note":"Compared installed fonts with the PDF embedding list"},
  "powerpoint": {"status": "not_run", "note": "No PowerPoint locally; pending PR review"},
  "openIssues": [], "note": ""}
 ```
+
+The example shows only page one. Copy the current `pptx_render.py --json` manifest fields `schema`, `file`, `status`, `pptxSha256`, `outDir` and all `pages` into `render`. Add tool details. For nested output, enter the full directory relative to the report in `outDir`. Match each inspected page to its page number, PNG path and hash. Identical pixels on separate pages are allowed. Each page needs a distinct file. Verify each image visually in addition to the structural and hash checks. Render and inspect again if an older manifest lacks evidence.
+
+Legacy entries default to required. The snapshot retains unnamed entries by type, count and desktop requirements in `verifiedInputs.unnamedRequired`. Supply each file or confirm the changed request with the user and verify it again. Unsupported findings and incorrect calculations block both files when they share those findings. An HTML display problem alone leaves an independently verified deck eligible.
 
 - `required`: `true` when the user explicitly requested this deliverable. A required-but-unfinished PPTX keeps the whole-request gap in the summary without changing the HTML verdict; "HTML deliverable, PPTX unfinished" can both hold.
 - `build`: when HTML used the built-in paradigm and PPTX another tool, record both separately — one umbrella method name never covers two artifacts. Missing `tool` or `invocation` fails the check; a skill name or a self-description is not invocation evidence.
 - `render.pptxSha256`: copy the source PPTX hash from the current render manifest. A visual `pass` requires it to match the current artifact. If rebuilding changes the file, render and inspect it again before updating the evidence; updating only the artifact's `sha256` cannot validate old screenshots.
 - `checks.visual.pages[]`: per-page evidence is bound to the checked file version — each page carries the image path and sha256. Missing pages, `checked: false`, missing images, hash mismatch, or pass with open issues all fail.
 - `checks.consistency.findings[]`: every finding maps to slide page numbers; key numbers from the claim text and the calculation's expected value must appear in the mapped slides' text or chart data.
-- `powerpoint`: `pass` (with `os`, `version`, optionally `build`) / `fail` / `not_run` / `unavailable`. Unverified files must disclose that; never claim PowerPoint testing or universal Office/WPS compatibility.
+- `powerpoint`: `pass` (with `os`, `version`, `opened: true`, `edited: true` and optionally `build`) / `fail` / `not_run` / `unavailable`. Unverified files must disclose that; never claim PowerPoint testing or universal Office/WPS compatibility.
+- In `fonts`, document installed fonts and PDF embedding checks. Use `status: "unknown"` for uncertainty. Keep the file a draft if this affects required visual confirmation. Use `blocking: false` only with independent justification in `note`. The summary still discloses the uncertainty.
+- Include `note` for file, visual and consistency checks. Verification repeats the package checks from `pptx_check.py`. Compare mapped HTML text against slide text and chart data. The checker handles explicit numbers and a limited set of units. Independently verify meaning and record `unit`, `period`, `definition` and `issues` in the mapping. Report both locations and verify the source before correcting a difference.
 - `openIssues`: non-empty while declaring pass fails the check.
 - Each PPTX is recorded independently; after theme fixes or chart repairs, update `sha256` and re-verify the affected range.
 - Records, page images, and artifacts live beside the material in its controlled location — never in the repo or the skill copy.
@@ -116,7 +127,7 @@ A backward-compatible optional extension; records without the field keep the old
 
 | Situation | PPTX result and delivery note |
 |---|---|
-| Missing build tool, build failure, or no valid artifact | Not finished; write `{"file": null, "status": "unavailable", "note": "cause", "resume": "resume condition"}`; when the user required it, the whole request cannot claim completion |
+| Missing build tool, build failure, or no valid artifact | Not finished; write `{"kind":"pptx", "required":true, "requestedFile":"deck.pptx", "file": null, "status": "unavailable", "note": "cause", "resume": "resume condition"}`; when the user required it, the whole request cannot claim completion |
 | Valid file exists but rendering, viewing, or some pages are missing | A draft may remain; register the check as `unavailable` or `not_run`; do not declare the PPTX deliverable |
 | File, visual, or consistency check failed | Record `fail` with the location; pass only after fixing and re-verifying |
 | All applicable checks pass with no blocking gaps | PPTX is deliverable; disclose the actual check scope and PowerPoint verification status |

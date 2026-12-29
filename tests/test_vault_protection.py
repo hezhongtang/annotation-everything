@@ -314,7 +314,7 @@ class VaultProtectionTests(_VaultCLITestCase):
             "pdftoppm",
             (
                 "import sys\n"
-                "if '--version' in sys.argv:\n"
+                "if '-v' in sys.argv:\n"
                 "    print('pdftoppm version 24.08.0')\n"
                 "    raise SystemExit(0)\n" + check_tmp + "prefix = Path(sys.argv[-1])\n"
                 f"png = {PNG_1PX!r}\n"

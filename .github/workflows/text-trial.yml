@@ -1,0 +1,68 @@
+name: 受控文本试行
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: text-trial-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  text-trial:
+    name: 受控文本只读试行
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        continue-on-error: true
+        with:
+          node-version: "22.16.0"
+      - name: 准备 Web 试行锁版工具（失败仍由试行入口记录缺证）
+        continue-on-error: true
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix tools/text-web
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: 准备配置与脚本试行工具
+        continue-on-error: true
+        run: |
+          python3 -m pip install --only-binary=:all: PyYAML==6.0.3 shellcheck-py==0.11.0.1
+          GOBIN="$RUNNER_TEMP/actionlint-bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$RUNNER_TEMP/actionlint-bin" >> "$GITHUB_PATH"
+      - name: 独立试行，不参与正式 CI 或发布
+        id: trial
+        continue-on-error: true
+        env:
+          AE_TEXT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          AE_TEXT_MILESTONE: ${{ github.event.pull_request.milestone.title }}
+          AE_TEXT_PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 verify.py run --group text-trial --phase ci --no-reuse
+      - name: 展示实际执行情况
+        if: always()
+        run: |
+          echo "试行步骤结果 ${{ steps.trial.outcome }}，逐项诊断见 verify-text-trial 构件。" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo
+            echo '```'
+            grep -hE '^[a-z]+ +基础执行 |^text-trial.json ' .verify/runs/*/text-trial.log || echo '试行未完成，核对执行日志后补跑'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 仅上传受控范围的脱敏清单
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-text-trial
+          path: .verify/runs/*/text-trial.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14

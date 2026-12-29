@@ -534,18 +534,17 @@ class AeLinkCliTests(unittest.TestCase):
         link.symlink_to(old_target, target_is_directory=True)
         target_before = os.readlink(link)
         record_before = (self.copy_dir / RECORD_NAME).read_bytes()
-        real_write = ae.write_record
+        real_replace = ae.os.replace
 
-        def corrupt_stage(dst, repo, links=None):
-            result = real_write(dst, repo, links)
-            if ".ae-upgrade-stage-" in str(dst):
-                (dst / "SKILL.md").unlink()
-            return result
+        def corrupt_after_swap(src, dst):
+            real_replace(src, dst)
+            if ".ae-upgrade-stage-" in str(src) and Path(src).name == "annotation-everything":
+                (Path(dst) / "SKILL.md").unlink()
 
         with (
             mock.patch.dict(os.environ, self.env),
             mock.patch.object(ae, "list_processes", return_value=[]),
-            mock.patch.object(ae, "write_record", side_effect=corrupt_stage),
+            mock.patch.object(ae.os, "replace", side_effect=corrupt_after_swap),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):

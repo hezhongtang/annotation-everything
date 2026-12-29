@@ -966,7 +966,24 @@ def cmd_upgrade(args) -> int:
             return 1
 
     old_version = (record.get("version") if isinstance(record, dict) else None) or T("doctor.copyVersion.unknown")
-    new_version = read_version(repo) or T("doctor.copyVersion.unknown")
+    new_version = read_version(repo)
+
+    def incomplete(missing):
+        print(
+            T(
+                "cli.ae.upgrade.incomplete",
+                path=dst,
+                installed=old_version,
+                version=new_version or T("doctor.copyVersion.unknown"),
+                detail=join(missing) or "scripts/serve.py VERSION",
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    missing = manifest_mod.missing_required(src)
+    if missing or not new_version:
+        return incomplete(missing)
     fsutil_mod = skill_module("fsutil")
     ledger_mod = skill_ledger_module()
     lock_path = dst.parent / ".annotation-everything-update.lock"
@@ -1007,6 +1024,9 @@ def cmd_upgrade(args) -> int:
             copy_skill(src, stage)
             existing_links = merged_links(record, dst, [])
             write_record(stage, repo, existing_links)
+            missing = manifest_mod.missing_required(stage)
+            if missing:
+                return incomplete(missing)
             try:
                 os.replace(dst, backup)
                 moved_old = True
@@ -1059,7 +1079,12 @@ def cmd_upgrade(args) -> int:
                     print(_privilege_error_message(repo, specs, target), file=sys.stderr)
                     return 2
                 write_record(dst, repo, merged_links(record, dst, created))
-            if not (dst / RECORD_NAME).is_file() or not (dst / "SKILL.md").is_file():
+            if (
+                not (dst / RECORD_NAME).is_file()
+                or manifest_mod.missing_required(dst)
+                or _digests(dst) != _digests(src)
+                or read_version(repo) != new_version
+            ):
                 try:
                     if dst.exists():
                         os.replace(dst, stage)
@@ -1204,11 +1229,30 @@ def check_copy_present(ctx: DoctorContext) -> CheckResult:
     )
 
 
+def check_copy_source(ctx: DoctorContext) -> CheckResult:
+    """更新器可能登记另一份正式版检出。其副本自洽，也不能说明已同步当前工作树。"""
+    recorded = (ctx.record or {}).get("repo")
+    source = Path(__file__).resolve().parent
+    if recorded and (Path(recorded) / SKILL_SRC / "SKILL.md").is_file():
+        if Path(recorded).resolve() == source:
+            return CheckResult("skill-copy-source", CATEGORY_INSTALL, LEVEL_PASS, T("doctor.copySource.ok"))
+        reason = T("doctor.copySource.other")
+    else:
+        reason = T("doctor.copySource.missing")
+    command = f"{_python_cli()} {_quote_cli(str(source / 'ae.py'))} doctor --json{_target_flag(ctx.target)}"
+    return CheckResult(
+        "skill-copy-source",
+        CATEGORY_INSTALL,
+        LEVEL_WARN,
+        T("doctor.copySource.pending", reason=reason, command=command),
+    )
+
+
 def check_copy_sync(ctx: DoctorContext) -> CheckResult:
     if not (ctx.skill_copy / "SKILL.md").is_file():
-        return CheckResult("skill-copy-sync", CATEGORY_INSTALL, LEVEL_PASS, T("doctor.copySync.skipCopy"))
+        return CheckResult("skill-copy-sync", CATEGORY_INSTALL, LEVEL_WARN, T("doctor.copySync.skipCopy"))
     if ctx.repo is None:
-        return CheckResult("skill-copy-sync", CATEGORY_INSTALL, LEVEL_PASS, T("doctor.copySync.skipRepo"))
+        return CheckResult("skill-copy-sync", CATEGORY_INSTALL, LEVEL_WARN, T("doctor.copySync.skipRepo"))
     src, dst = ctx.repo / SKILL_SRC, ctx.skill_copy
     if _digests(src) == _digests(dst):
         return CheckResult("skill-copy-sync", CATEGORY_INSTALL, LEVEL_PASS, T("doctor.copySync.ok"))
@@ -1223,12 +1267,12 @@ def check_copy_sync(ctx: DoctorContext) -> CheckResult:
 
 def check_copy_version(ctx: DoctorContext) -> CheckResult:
     if ctx.record is None:
-        return CheckResult("skill-copy-version", CATEGORY_INSTALL, LEVEL_PASS, T("doctor.copyVersion.skipRecord"))
+        return CheckResult("skill-copy-version", CATEGORY_INSTALL, LEVEL_WARN, T("doctor.copyVersion.skipRecord"))
     if ctx.repo is None:
-        return CheckResult("skill-copy-version", CATEGORY_INSTALL, LEVEL_PASS, T("doctor.copyVersion.skipRepo"))
+        return CheckResult("skill-copy-version", CATEGORY_INSTALL, LEVEL_WARN, T("doctor.copyVersion.skipRepo"))
     repo_version = read_version(ctx.repo)
     if repo_version is None:
-        return CheckResult("skill-copy-version", CATEGORY_INSTALL, LEVEL_PASS, T("doctor.copyVersion.skipVersion"))
+        return CheckResult("skill-copy-version", CATEGORY_INSTALL, LEVEL_WARN, T("doctor.copyVersion.skipVersion"))
     installed = ctx.record.get("version", "")
     if installed == repo_version:
         return CheckResult(
@@ -2427,6 +2471,7 @@ def check_chrome(ctx: DoctorContext) -> CheckResult:
 CHECKS = (
     check_python,
     check_copy_present,
+    check_copy_source,
     check_copy_sync,
     check_copy_version,
     check_links,

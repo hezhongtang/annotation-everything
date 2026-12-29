@@ -64,6 +64,7 @@ sys.path.insert(0, str(ROOT))
 
 import fsutil
 import host_isolation
+from tests.report_inputs import bind_verified_inputs
 
 # 直跑本脚本（uv run …）与 verify.py 的浏览器组共用同一隔离协议：启动任何真实服务前先取宿主机资源锁；
 # 被 verify.py 拉起时父入口已持锁，环境变量会让这次获取按借入处理，不会自锁
@@ -8569,6 +8570,13 @@ def generated_draft_checks(browser, tmp: Path):
     report, script = case / "report.html", case / "script.md"
     report.write_text(head_html + sec_sum + sec_rev + sec_next + tail_html, encoding="utf-8")
     script.write_text(script_md, encoding="utf-8")
+    source = case / "materials" / "q3-notes.md"
+    source.parent.mkdir()
+    source.write_text(
+        "# 三季度笔记\n\n## 1. 渠道\n上季堂食、外卖占比 66%、34%，本季 62%、38%。\n"
+        "## 2. 收入\n本季收入 112 万元，上年同期 100 万元。新开 3 家门店贡献主要增量。\n",
+        encoding="utf-8",
+    )
 
     def sha(path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -8583,7 +8591,9 @@ def generated_draft_checks(browser, tmp: Path):
             "length": "3 页",
             "script": "yes",
         },
-        "sources": [{"path": "materials/q3-notes.md", "status": "read", "coverage": "全文", "note": ""}],
+        "sources": [
+            {"path": "materials/q3-notes.md", "status": "read", "coverage": "全文", "sha256": sha(source), "note": ""}
+        ],
         "method": {"kind": "builtin", "name": "annotation-everything 内置范式", "version": "0.9.0", "unavailable": []},
         "links": {
             "report": "report.html",
@@ -8623,19 +8633,29 @@ def generated_draft_checks(browser, tmp: Path):
         return done
 
     # 公开核验入口：初稿通过，可交付未被支持（内容与视觉核验未执行）
-    checked = json.loads(
-        cli(
-            "report_check.py",
-            str(report),
-            "--script",
-            str(script),
-            "--record",
-            str(record_path),
-            "--locale",
-            "zh-CN",
-            "--json",
-        ).stdout
-    )
+    def check_draft():
+        return json.loads(
+            cli(
+                "report_check.py",
+                str(report),
+                "--script",
+                str(script),
+                "--record",
+                str(record_path),
+                "--locale",
+                "zh-CN",
+                "--json",
+            ).stdout
+        )
+
+    initial = check_draft()["record"]
+    ok(initial["fresh"] is False, "仅有文件摘要不能冒充已核验的输入版本")
+    inputs = initial["currentInputs"]
+    ok(inputs["sources"].get("materials/q3-notes.md") == sha(source), "初稿材料摘要来自实际合成文件")
+    # 只登记本次初稿所用的输入版本，内容和视觉项仍未执行。
+    record["verifiedInputs"] = inputs
+    record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    checked = check_draft()
     ok(checked["schema"] == "ae-report-check/1", "核验入口输出 ae-report-check/1 结构化结果")
     ok(checked["verdict"]["draftComplete"] is True, "初稿生成判定为完成")
     ok(checked["verdict"]["deliverable"] is False, "未执行内容与视觉核验时不支持可交付")
@@ -8727,6 +8747,41 @@ def generated_draft_checks(browser, tmp: Path):
         ctx.close()
 
 
+def measure_report_views(viewer, report, count=3):
+    """合成页的浏览器证据仅检查渲染与溢出。实际交付仍须逐页看图。"""
+    standalone = viewer.context.new_page()
+    evidence = []
+    try:
+        standalone.goto(report.resolve().as_uri())
+        for n in range(1, count + 1):
+            go_page(viewer, n)
+            views = {}
+            problems = []
+            for env, tab, selector in (
+                ("html", standalone, f'section.page[data-page="{n}"]'),
+                ("viewer", viewer, "#host section.page"),
+            ):
+                section = tab.locator(selector)
+                tab.evaluate("() => document.fonts.ready")
+                image = section.screenshot()
+                m = section.evaluate("""s=>({w:s.clientWidth,h:s.clientHeight,sw:s.scrollWidth,sh:s.scrollHeight})""")
+                issues = []
+                if m["sw"] > m["w"] or m["sh"] > m["h"]:
+                    issues.append(f"{env} 画布溢出 {m['sw']}×{m['sh']}")
+                problems.extend(issues)
+                views[env] = {
+                    "viewport": f"{m['w']}x{m['h']}",
+                    "rendered": m["w"] > 0 and m["h"] > 0,
+                    "checked": True,
+                    "issues": issues,
+                    "sha256": hashlib.sha256(image).hexdigest(),
+                }
+            evidence.append({"page": n, "checked": True, "issues": problems, "views": views})
+    finally:
+        standalone.close()
+    return evidence
+
+
 def report_verdict_checks(browser, tmp: Path):
     """场景 report-verdict-loop：结构与视觉核验的可交付判定（详见 e2e_scenarios 注册表）。
 
@@ -8765,7 +8820,11 @@ def report_verdict_checks(browser, tmp: Path):
         "### 第 2 页｜收入结构\n**讲法**：\n外卖占比继续上升。\n"
         "### 第 3 页｜下一步\n**讲法**：\n两件事。\n"
     )
-    material_text = "# 三季度笔记\n\n三季度收入 112 万元，上年同期 100 万元。\n"
+    material_text = (
+        "# 三季度笔记\n\n## §1 收入\n2025 年三季度收入 112 万元，上年同期 100 万元。\n"
+        "## §2 变动与结构\n新开 3 家门店贡献主要增量。堂食占比由上季 66% 降至 62%，"
+        "外卖占比由 34% 升至 38%。咖啡豆成本上升 9%。\n"
+    )
 
     def sha_text(text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -8894,25 +8953,6 @@ def report_verdict_checks(browser, tmp: Path):
             "verdict": {"draftComplete": True, "deliverable": declared},
         }
 
-    def measure_page_overflow(page) -> list[dict]:
-        """真实渲染逐页测量：当前页画布是否溢出（scrollWidth/Height 超出 client）。"""
-        evidence = []
-        for n in (1, 2, 3):
-            go_page(page, n)
-            m = page.evaluate(
-                "() => { const r = document.getElementById('host').shadowRoot;"
-                "  const s = r.querySelector('section.page');"
-                "  return {sw: s.scrollWidth, cw: s.clientWidth,"
-                "          sh: s.scrollHeight, ch: s.clientHeight}; }"
-            )
-            issues = []
-            if m["sw"] > m["cw"]:
-                issues.append(f"内容超出画布右缘约 {m['sw'] - m['cw']}px")
-            if m["sh"] > m["ch"]:
-                issues.append(f"内容超出画布底部约 {m['sh'] - m['ch']}px")
-            evidence.append({"page": n, "checked": True, "issues": issues, "viewport": "1280x720"})
-        return evidence
-
     def cli(tool, *args, expect=0):
         done = subprocess.run(
             [sys.executable, str(scripts / tool), *map(str, args)], env=env, capture_output=True, text=True, timeout=60
@@ -8967,7 +9007,7 @@ def report_verdict_checks(browser, tmp: Path):
         page.goto(f"http://127.0.0.1:{port}/")
         wait_mode(page, "server", condition="正确产物对照页进入服务模式")
         ok(page.locator("#jump option").count() == 3, "正确产物三页进入对照页")
-        evidence = measure_page_overflow(page)
+        evidence = measure_report_views(page, good["report"])
         ok(all(not e["issues"] for e in evidence), f"真实渲染逐页测量：正确产物无溢出（{evidence}）")
     finally:
         stop(server)
@@ -8985,6 +9025,7 @@ def report_verdict_checks(browser, tmp: Path):
         json.dumps(record_for(good, visual=visual_pass, declared=True), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    bind_verified_inputs({"report": good["report"], "script": good["script"], "record": record_path})
     checked = json.loads(
         cli(
             "report_check.py",
@@ -9055,7 +9096,7 @@ def report_verdict_checks(browser, tmp: Path):
         page = ctx.new_page()
         page.goto(f"http://127.0.0.1:{port}/")
         wait_mode(page, "server", condition="故障产物对照页进入服务模式")
-        evidence = measure_page_overflow(page)
+        evidence = measure_report_views(page, faulty["report"])
         overflow_pages = [e["page"] for e in evidence if e["issues"]]
         ok(overflow_pages == [3], f"真实渲染逐页测量：只有第 3 页溢出（{overflow_pages}）")
     finally:
@@ -9350,25 +9391,6 @@ def revision_update_checks(browser, tmp: Path):
             ).stdout
         )
 
-    def measure_page_overflow(page, pages=(1, 2, 3)) -> list[dict]:
-        """真实渲染逐页测量：当前页画布是否溢出（scrollWidth/Height 超出 client）。"""
-        evidence = []
-        for n in pages:
-            go_page(page, n)
-            m = page.evaluate(
-                "() => { const r = document.getElementById('host').shadowRoot;"
-                "  const s = r.querySelector('section.page');"
-                "  return {sw: s.scrollWidth, cw: s.clientWidth,"
-                "          sh: s.scrollHeight, ch: s.clientHeight}; }"
-            )
-            issues = []
-            if m["sw"] > m["cw"]:
-                issues.append(f"内容超出画布右缘约 {m['sw'] - m['cw']}px")
-            if m["sh"] > m["ch"]:
-                issues.append(f"内容超出画布底部约 {m['sh'] - m['ch']}px")
-            evidence.append({"page": n, "checked": True, "issues": issues, "viewport": "1280x720"})
-        return evidence
-
     def render_evidence() -> list[dict]:
         """对照页真实渲染逐页测量，返回视觉证据。"""
         port = free_port()
@@ -9379,7 +9401,7 @@ def revision_update_checks(browser, tmp: Path):
             page = ctx.new_page()
             page.goto(f"http://127.0.0.1:{port}/")
             wait_mode(page, "server", condition="改稿核验对照页进入服务模式")
-            return measure_page_overflow(page)
+            return measure_report_views(page, report_path)
         finally:
             stop(server)
             ctx.close()
@@ -9407,7 +9429,9 @@ def revision_update_checks(browser, tmp: Path):
         if item["id"] == "visual.pages":
             item["pages"] = evidence
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path})
     checked = run_check()
+    first_inputs = checked["record"]["currentInputs"]
     ok(checked["verdict"]["deliverable"] is True, "初态完整记录支持可交付判定")
     ok(checked["record"]["revision"] is None, "初次生成形态没有 revision 声明")
 
@@ -9423,6 +9447,8 @@ def revision_update_checks(browser, tmp: Path):
     ok(checked["verdict"]["draftComplete"] is True, "记录过期挡可交付，不挡初稿审阅")
 
     # ── 维护记录：更新哈希 + revision 重新核验声明 → 恢复 ──
+    cli("build_viewer.py", "--rebuild", str(review))
+    evidence = render_evidence()
     record = base_record(sha_file(report_path))
     for item in record["checks"]:
         if item["id"] == "visual.pages":
@@ -9433,6 +9459,7 @@ def revision_update_checks(browser, tmp: Path):
         "pending": [],
     }
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path}, previous=first_inputs)
     checked = run_check()
     ok(checked["verdict"]["deliverable"] is True, "受影响项重新核验并维护记录后可交付恢复（未受影响证据保留）")
     ok(checked["record"]["revision"]["rechecked"][0] == "content.numbers-charts", "结构化结果披露本次重新核验范围")
@@ -9448,6 +9475,7 @@ def revision_update_checks(browser, tmp: Path):
     write_report(write_body(v12="15%"), style_extra=" .page{padding:80px}")
     checked = run_check(expect=1)
     ok(checked["verdict"]["deliverable"] is False, "改样式后同样需要维护核验记录")
+    cli("build_viewer.py", "--rebuild", str(review))
     style_evidence = render_evidence()
     ok(all(not e["issues"] for e in style_evidence), "样式改动的视觉影响经真实渲染重测（无溢出）")
     record = base_record(sha_file(report_path))
@@ -9460,6 +9488,7 @@ def revision_update_checks(browser, tmp: Path):
         "pending": [],
     }
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path}, previous=first_inputs)
     checked = run_check()
     ok(checked["verdict"]["deliverable"] is True, "只改样式经视觉重测与记录维护后恢复")
     ok(checked["coverage"]["content"] == "covered", "内容类覆盖保留（未受影响证据不重查）")
@@ -9475,6 +9504,7 @@ def revision_update_checks(browser, tmp: Path):
         "pending": [{"scope": "第 2 页图表与讲稿对应说法", "reason": "边距变化是否影响表格可读无法确认"}],
     }
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path}, previous=first_inputs)
     checked = run_check()
     ok(checked["verdict"]["deliverable"] is False, "存在待核验项时不能判可交付")
     reasons = "；".join(checked["verdict"]["reasons"])
@@ -9541,6 +9571,7 @@ def revision_update_checks(browser, tmp: Path):
         "pending": [],
     }
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report_path, "script": script, "record": record_path}, previous=first_inputs)
     checked = run_check()
     page_refs = [c for c in checked["checks"] if c["id"] == "record.pageRefs"][0]
     ok(page_refs["status"] == "pass", "页序重排后记录引用经稳定页面键保持关联")
@@ -9729,23 +9760,7 @@ def legacy_report_checks(browser, tmp: Path):
         page = ctx.new_page()
         page.goto(f"http://127.0.0.1:{port}/")
         wait_mode(page, "server", condition="整体核验前对照页进入服务模式")
-        evidence = []
-        for n in (1, 2, 3):
-            go_page(page, n)
-            m = page.evaluate(
-                "() => { const r = document.getElementById('host').shadowRoot;"
-                "  const s = r.querySelector('section.page');"
-                "  return {sw: s.scrollWidth, cw: s.clientWidth,"
-                "          sh: s.scrollHeight, ch: s.clientHeight}; }"
-            )
-            evidence.append(
-                {
-                    "page": n,
-                    "checked": True,
-                    "issues": ([] if m["sw"] <= m["cw"] and m["sh"] <= m["ch"] else ["画布溢出"]),
-                    "viewport": "1280x720",
-                }
-            )
+        evidence = measure_report_views(page, report)
         ok(all(not e["issues"] for e in evidence), "整体核验逐页渲染测量完成")
     finally:
         stop(server)
@@ -9831,6 +9846,7 @@ def legacy_report_checks(browser, tmp: Path):
     }
     record_path = case / "report-record.json"
     record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report, "script": script, "record": record_path})
     checked = run_check(record=record_path)
     ok(checked["verdict"]["deliverable"] is True, "整体核验请求下为旧报告建立完整记录并恢复可交付判定")
     ok(checked["record"]["fresh"] is True, "补建的记录对应当前产物")
@@ -11724,34 +11740,13 @@ def alignment_navigation_checks(browser, tmp: Path):
                     "status": "pass",
                     "scope": "全部 4 页",
                     "note": "合成渲染检查",
-                    "pages": [{"page": n, "checked": True, "issues": [], "viewport": "1280x720"} for n in (1, 2, 3, 4)],
+                    "pages": [],
                 }
             ]
         ),
         "openItems": [],
         "verdict": {"draftComplete": True, "deliverable": True},
     }
-    record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    checked = json.loads(
-        cli(
-            "report_check.py",
-            str(report),
-            "--script",
-            str(script),
-            "--record",
-            str(record_path),
-            "--locale",
-            "zh-CN",
-            "--json",
-        ).stdout
-    )
-    ok(
-        checked["verdict"]["deliverable"] is True
-        and checked["record"]["length"]["countedPages"] == 3
-        and checked["record"]["length"]["supplementPages"] == 1,
-        "排除补充页后硬上限 3 页检查通过且 record.alignment / report.navigation 通过",
-    )
-
     review = case / "align-review"
     cli(
         "build_viewer.py",
@@ -11785,23 +11780,37 @@ def alignment_navigation_checks(browser, tmp: Path):
         wait_dom(page, JS_PAGE_IS, 5, arg=3, condition="结论页点击 #page-ev-detail 跳到证据页")
         page.locator("#host #back-sum").click()
         wait_dom(page, JS_PAGE_IS, 5, arg=2, condition="证据页双向链接返回对应结论页")
-        overflow = []
-        for n in (1, 2, 3, 4):
-            go_page(page, n)
-            m = page.evaluate(
-                "() => { const r = document.getElementById('host').shadowRoot;"
-                "  const s = r.querySelector('section.page');"
-                "  return s.scrollWidth > s.clientWidth || s.scrollHeight > s.clientHeight; }"
-            )
-            if m:
-                overflow.append(n)
-        ok(not overflow, f"1280×720 Shadow DOM 4 页均无溢出（溢出页：{overflow}）")
+        evidence = measure_report_views(page, report, count=4)
+        ok(all(not e["issues"] for e in evidence), "独立报告与对照页 4 页均无溢出")
         go_page(page, 2)
         add_note(page, "保留结论跳转与口径说明", pin=(0.5, 0.4))
         ok(wait_until(lambda: len(disk_notes(review)) == 1, page, 5), "重排前批注落盘")
     finally:
         stop(server)
         ctx.close()
+
+    record["checks"][-1]["pages"] = evidence
+    record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    bind_verified_inputs({"report": report, "script": script, "record": record_path})
+    checked = json.loads(
+        cli(
+            "report_check.py",
+            str(report),
+            "--script",
+            str(script),
+            "--record",
+            str(record_path),
+            "--locale",
+            "zh-CN",
+            "--json",
+        ).stdout
+    )
+    ok(
+        checked["verdict"]["deliverable"] is True
+        and checked["record"]["length"]["countedPages"] == 3
+        and checked["record"]["length"]["supplementPages"] == 1,
+        "排除补充页后硬上限 3 页检查通过且 record.alignment / report.navigation 通过",
+    )
 
     # 重排页面顺序并 rebuild：验证页面键与批注随页面搬迁，双向链接与板块导航继续准确
     report.write_text(build_html(swapped=True), encoding="utf-8")

@@ -2,7 +2,7 @@
 
 `verify.py` 是仓库的统一验证入口：`plan` 解释将执行什么，`run` 执行并留下结构化记录，`report` 只读已有结果。这份文档固定记录的结构、字段语义和必填 / 可空规则。后续子项（B–H）在同一个 schema 上追加字段，不重新定义已有字段的含义。
 
-当前记录 schema：`ae-verify-run/1`；`verify.py` 入口版本为 2。入口版本随执行策略演进，schema 仅在删字段或改变已有字段含义时升级；兼容的追加字段沿用当前 schema。schema 字符串进入记录，`report` 对不支持的 schema 明确报错，不静默按新结构读取。
+当前记录 schema：`ae-verify-run/1`；`verify.py` 入口版本为 3。入口版本随执行策略演进，schema 仅在删字段或改变已有字段含义时升级；兼容的追加字段沿用当前 schema。schema 字符串进入记录，`report` 对不支持的 schema 明确报错，不静默按新结构读取。
 
 ## 落点与文件
 
@@ -115,9 +115,29 @@
 | `result.usable_as_evidence` | 布尔 | 是 | 能否作为通过证据，见「证据可用性」 |
 | `result.notes` | 数组 | 是 | 需要人看的说明 |
 
+#### Lint 分步证据（AE-LINT-EXEC-01）
+
+`plan --json` 中的 `plan_seconds` 是计算计划的单调时钟耗时，独立于 `run`。计划只列出 lint 时才执行开发阶段的检查。效率守卫扩项时保留 `selected` 和 `selection.policy_guard.reason`，交审查者补验。
+
+入口 v3 的 `lint` 组保留 `counter=log`、`granularity=group` 和组退出码。执行器先用 uv 解析锁定版本的环境，校验版本并直接启动其中的 Ruff。两个进程的退出码分别记录。日志末行 `AE-LINT: <JSON>` 提供下列增量字段，原始诊断按步骤保存在 `lint.log`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `groups[].lint_setup[]` | 每次工具准备的 `exit_status`、`seconds` 和失败时的 `reason`。仅首次 `cache_denied` 可在临时缓存重试一次，重试超时记为 `setup_timeout` |
+| `groups[].lint_steps[]` | 顺序固定为 `check` 和 `format`。每步记录 `name`、`started`、`status`、原始 `exit_status`、`seconds` 和诊断定位 `diagnostic.log`、`diagnostic.section`。未启动时退出码为空，另记 `reason` |
+| `groups[].counts` | `total` 只计 Ruff 实际启动数。退出 0 计 `passed`，退出 1 计 `failed`。其余退出码记步骤 `error`，未启动记 `blocked`。两者均不计为源码违规 |
+
+要求两步均通过，且满足原有输入与证据资格要求。缺少 uv 时由 lint 执行器记录 `uv_missing`，两步均为受阻。工具受阻、异常或步骤证据缺失时组结论为 `error`，规则命中为 `failed`。两类均返回 1，混合情形逐步保留原因。中断和整组超时沿用原优先级。
+
+`report` 对照已校验的日志和记录，缺步、退出码冲突或分组计数不一致会取消证据资格。入口 v1、v2 保留原组结论，分步未知，不跨版本复用。`report --efficiency --json` 的 `metrics.lint_steps` 分别统计实际执行、通过、违规、异常、受阻和未知。引用不计为执行，缺目录进入 `gaps`。若某步的样本全部未知，除未知数外的计数均为空，不能推断零失败。
+
+#### 其他验证组
+
 组记录里 `counter` 标明计数方式：`unittest` 表示按用例计数，`log` 表示从日志末尾的「N/M 通过」摘要行计数，`composite` 表示展开组。`granularity` 标明计时粒度：`case`、`group` 或 `scenario`。浏览器组（`counter=log`）的子进程在「N/M 通过」摘要后输出一行 `AE-SCENARIOS: <JSON>` 场景执行清单；入口解析该行并填进 `groups[].scenarios`，每项含 `id`（注册表稳定场景 ID）、`status`（`passed` / `failed` / `error` / `interrupted` / `not_run`）、`checks`（`total` / `passed` / `failed`）、`started_at`、`ended_at`、`seconds`，场景出错时另带 `message`；`granularity` 相应从 `group` 细化为 `scenario`。`not_run` 表示因提前停止（如中断）没有执行的场景，不算通过。日志里没有该行时保持空列表与整组粒度，兼容不带场景清单的旧输出。场景注册表与选择见 `docs/verify/browser-scenarios.md`。
 
-组记录另有两个隔离字段（C 项起有值，见 [isolation.md](isolation.md)）：`resources` 是组要求的共享资源名数组（空数组即纯逻辑组）；`lock` 记录本次锁获取——`resources`、`wait_seconds`（等待时长，锁等待不是执行耗时）与可选的 `timeout: true`（等待超时，组没有执行、结论为 `timeout`，note 写明资源与持有者 pid）。
+服务安全自检的 `serve-check.log` 必须含有逐项 `PASS` 或 `FAIL`，与唯一的中文或英文摘要一致。缺行或矛盾时记为 `error`，空集合记为 `empty`，确有失败记为 `failed`。只有非空、全部通过且子进程正常退出才可用于验收。读取入口版本 3 的通过证据时，报告还会核对日志、计数和退出状态。缺证时保留原记录，在待验提交上补跑适用门禁。
+
+分组的 `resources` 列出所需共享资源。按[同机资源隔离协议](isolation.md)，`lock.wait_seconds` 单列锁等待，`lock.held_seconds` 覆盖本组取得资源至释放期间的执行与收尾，不能重复加到墙钟上。`lock.borrowed_resources` 列出从上级借入的资源，持锁时间只计本组所用区间。旧记录缺少持锁字段时显示未知。等待超时写入 `lock.timeout=true`，组结论为 `timeout`，`started_at=null`，持锁为 0，`note` 保留资源名与持有者 pid。等待中断同样不启动本组。超时标记与执行结果矛盾时，报告拒绝采信。
 
 纯文档 PR 自策略 v11 起可将产品组记为 `outcome=not_applicable`：保留请求组，`started_at=null`、`counts=null`、`cases=[]`，执行耗时为 0，不要求本地日志，不计入 `result.counts.groups`、通过数或效率执行样本。`note` 与 `result.notes` 写明「差异仅在文档允许列表内，由 CI 兜底」。整次门禁可为 `passed` 且 `usable_as_evidence=true`，条件仍包括正常结束、起止输入一致、证据完整及可信的内置文档判定；它不构成产品测试通过证据。报告读取时重新检查该判定，旧记录不要求这个新状态。
 
@@ -205,11 +225,20 @@ JSON 报告在记录副本上追加 `report_validation.problems` 字符串数组
 - `record.json` 是半写或损坏的 JSON；
 - `schema` 不是本入口认识的版本；
 - `state` 不是 `complete`；
-- 日志文件缺失，或内容校验和与记录里不一致；
+- `result`、`input`、`commit` 等必要对象损坏，按字段列出问题。读取引用来源时采用相同检查
+- 实际执行的组缺失独立的 `<组名>.log` 普通文件、重复登记、借用其他组的日志，或内容校验和与记录不一致
 - 必要的 `evidence` / 日志数组或实际执行组的日志定位、字节数、校验和缺失；实际执行组的启动时间或执行时长缺失 / 无效（非有限、负数、布尔或错误类型）；相同校验由单记录报告、证据复用和效率投影共用；
 - 记录里有引用（`reused`）的组，而被引用的来源 run 当前校验失败、来源输入指纹与引用时不一致、来源组不再是实际通过的执行，或来源当前不能作为通过证据（G 项起，报告对引用链做与读取时同一套的重校验）。
 
 元数据写失败的优先级：子进程的退出码优先。测试已经失败时，记录写不进去不会把退出码改成 0；测试通过但记录写不进去，入口返回 2 并明确报告。
+
+## 当前提交与历史记录
+
+`plan --json` 保留展开后的 `selected`，另列适用的 `applicable`、本次排除的 `not_applicable`、`no_reuse` 和显式选择器附带契约后的 `selectors_effective`。用 `input.head`、`input.fingerprint` 对照运行的 `commit.head`、`input.fingerprint`。用 `selection` 对照运行和报告里的 `context.selection`，其中 `suggested` 保留策略原建议。实际启动的组看 `shadow.executed_groups`，实际用例和场景看 `groups[].cases`、`groups[].scenarios`。
+
+入口 v3 的通过证据回读时核对起止快照、指纹和提交。单元组即使用例全过，进程收尾非零退出也会记为错误，并保留组退出码。实际通过的单元组还须具有匹配的 `.cases.json`，校验运行编号、发现模式、选择器、逐用例记录与计数，空集合或全跳过无效。复用策略 v4 拒绝基线缺失或无法排除宿主资源依赖的来源，继续按相同版本核对来源与引用。
+
+只有显式指定 `report --gate pr`、`--gate ci` 或 `--gate ci-lint` 才检查当前提交的门禁资格，具体流程见[接入说明](onboarding.md#如何核对待合并的版本)。`report_validation.gate` 标明所核对的范围，问题保存在 `report_validation.problems`。`report_validation.record_valid` 标明原记录是否通过完整性校验。门禁失败时仍展示已核实的 Ruff 两步结果，日志受损时标明未知。浏览器全量验收还核对日志中的完整模式、注册顺序、逐场景通过状态和检查数，每个场景必须实际执行且全部检查通过。旧版整组日志仍能按原语义回看。校验失败只影响本次读取，不修改原记录。
 
 ## 影子对照（F 项）
 

@@ -127,7 +127,7 @@ function paragraph(initial, word) {
 }
 
 async function batchScenario(scenario, openPane) {
-  const word = {writes: [], author: "乙"};
+  const word = {writes: [], saves: 0, author: "乙"};
   const body = paragraph("须在五日内通知甲方。", word);
   const cell = paragraph("保留纸本。", word);
   const items = [
@@ -142,7 +142,7 @@ async function batchScenario(scenario, openPane) {
       return {body: {paragraphs: collection([cell])}};
     }
   };
-  const context = {sync: async () => {}, document: {load() {}, changeTrackingMode: "TrackAll", isReadOnly: false,
+  const context = {sync: async () => {}, document: {load() {}, save() { word.saves++; }, changeTrackingMode: "TrackAll", isReadOnly: false,
     coauthoring: {get me() {
       if (scenario === "concurrent-no-writer") throw Error("No coauthor information for this local document.");
       return {name: word.author, load() {}};
@@ -190,6 +190,13 @@ async function batchScenario(scenario, openPane) {
       if (op.id === "party") body.appendText("手工补充。");
     };
   }
+  if (scenario === "partial") {
+    // First confirm the independent table edit, then lose proof of authorship in the body.
+    items.unshift(items.pop());
+    options.afterBegin = op => {
+      if (op.id === "days") word.author = "丙";
+    };
+  }
   const service = revisionService(items, options);
   const reopen = () => openPane(Word, service.fetch, files);
   let nodes = await reopen();
@@ -218,6 +225,7 @@ async function batchScenario(scenario, openPane) {
     assert.ok(button && !button.disabled, "The selected suggestions can be written as a batch.");
     assert.equal(button.textContent, "写入所选（" + ids.length + "）");
     await button.events.click();
+    assert.equal(word.saves, 0, "The reviewer decides whether to save the current Word document.");
   }
   function expectLocked(id, state) {
     assert.match(row(id).text, state);
@@ -259,9 +267,14 @@ async function batchScenario(scenario, openPane) {
     await write(items.map(item => item.id));
     for (const id of ["days", "period"]) assert.match(row(id).text, /重叠/);
     assert.match(row("missing").text, /定位/);
+    for (const {id} of items) assert.match(row(id).text, /未执行/, id);
     assert.deepEqual(word.writes, []);
     assert.deepEqual([body.current, cell.current], ["须在五日内通知甲方。", "保留纸本。"]);
     assert.deepEqual([...body.revisions, ...cell.revisions], []);
+    await write(["copy"]);
+    expectLocked("copy", /已写入.*保存状态/);
+    assert.deepEqual(word.writes, [["纸本", "原件"]]);
+    assert.equal(body.current, "须在五日内通知甲方。");
     return;
   }
   if (scenario === "undo") {
@@ -278,8 +291,26 @@ async function batchScenario(scenario, openPane) {
     return;
   }
   await write(items.map(item => item.id));
+  if (scenario === "partial") {
+    for (const pane of ["current", "reopened"]) {
+      if (pane === "reopened") nodes = await reopen();
+      expectLocked("copy", /已写入.*保存状态请在 Word 中确认/);
+      expectLocked("days", /需核对.*保存状态/);
+      assert.doesNotMatch(row("days").text, /曾回读|已写入/);
+      assert.match(row("party").text, /未执行/);
+      assert.equal(row("party").choice.disabled, false);
+      assert.deepEqual(word.writes, [["纸本", "原件"], ["五日", "十个工作日"]]);
+      assert.deepEqual([body.current, cell.current], ["须在十个工作日内通知甲方。", "保留原件。"]);
+      assert.deepEqual(cell.revisions, [["Deleted", "纸本", "乙"], ["Added", "原件", "乙"]]);
+      assert.deepEqual(body.revisions, [["Deleted", "五日", "丙"], ["Added", "十个工作日", "丙"]]);
+    }
+    return;
+  }
   if (scenario === "manual") {
     assert.deepEqual(word.writes, [["五日", "十个工作日"]]);
+    // The first readback succeeded, then the same paragraph changed. Keep that history
+    // without authorizing replay or presenting its old receipt as a current match.
+    expectLocked("days", /曾回读.*需核对.*保存状态/);
     assert.equal(body.current, "须在十个工作日内通知甲方。手工补充。");
     assert.deepEqual(body.revisions, [
       ["Deleted", "五日", "乙"], ["Added", "十个工作日", "乙"], ["Added", "手工补充。", "丙"]
@@ -293,6 +324,9 @@ async function batchScenario(scenario, openPane) {
   }
   if (scenario === "reconnect") {
     assert.deepEqual(word.writes, [["五日", "十个工作日"]]);
+    const disconnected = nodes["revision-disconnected"].children.map(entry => entry.textContent);
+    assert.match(disconnected[0], /^days .*需核对.*保存状态/);
+    assert.deepEqual(disconnected.slice(1), ["party · 未执行", "copy · 未执行", "must · 未执行"]);
     nodes = await reopen();
     expectLocked("days", /已写入/);
     for (const id of ["legacy", "previous-paragraph"]) expectLocked(id, /需核对/);
@@ -329,7 +363,7 @@ async function batchScenario(scenario, openPane) {
   ]);
   assert.deepEqual(cell.revisions, [["Deleted", "纸本", "乙"], ["Added", "原件", "乙"]]);
   await nodes.refresh.events.click();
-  for (const id of ["days", "party", "copy"]) expectLocked(id, /已写入/);
+  for (const id of ["days", "party", "copy"]) expectLocked(id, /已写入.*保存状态请在 Word 中确认/);
   assert.deepEqual(word.writes, [["五日", "十个工作日"], ["甲方", "乙方"], ["纸本", "原件"]]);
 }
 module.exports = {revisionService, batchScenario};

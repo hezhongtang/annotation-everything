@@ -32,8 +32,8 @@ import re
 import sys
 import posixpath
 import zipfile
+import zlib
 from decimal import Decimal, InvalidOperation
-from html.parser import HTMLParser
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -42,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_viewer
 import fsutil
 import i18n
+import report_freshness
 
 RECORD_SCHEMA = "ae-report-record/1"
 RESULT_SCHEMA = "ae-report-check/1"
@@ -67,6 +68,7 @@ KNOWN_RECORD_CHECKS = {
 # 讲稿关联的检查项（#73 适用性规则）：没有讲稿时这些项不计入覆盖总数，
 # 也不要求声明；声明了 pass 就是虚假的已检查，按程序检查失败暴露。
 SCRIPT_SCOPED_CHECKS = ("content.script-consistency", "structure.length")
+SCRIPT_REQUESTED = ("true", "yes", "是", "需要")
 # 记录 method.kind 的封闭取值（#74 决策 14）：实际生成方法必须声明类别与名称；
 # 外部方法还须写实际调用依据（invocation）——扫描到候选或名字出现不算已采用。
 METHOD_KINDS = ("builtin", "external")
@@ -138,11 +140,13 @@ class Checks:
         "record.alignment",
         "report.navigation",
         "record.deliverables",
+        "report.assets",
     )
 
     def __init__(self, locale: str):
         self.locale = locale
         self.warnings: list[str] = []
+        self.reading: dict | None = None
         self.items: dict[str, dict] = {
             cid: {"id": cid, "status": "not_applicable", "code": None, "detail": ""} for cid in self.ORDER
         }
@@ -156,6 +160,7 @@ class Checks:
     def set(self, cid: str, state: str, *, code: str | None = None, **params: object) -> None:
         key = {
             "report.parse": "check.err.reportParse",
+            "report.assets": "check.err.reportParse",
             "report.pageKeys": "check.err.reportParse",
             "script.pages": ("check.err.scriptParse" if code == "script.parse" else "check.err.scriptMismatch"),
             "record.structure": {
@@ -220,18 +225,7 @@ class Checks:
                 "record.alignment-qa-bad": "check.err.alignmentQaBad",
                 "record.alignment-conflict-pass": "check.err.alignmentConflictPass",
             }.get(code, "check.err.alignmentBad"),
-            "record.deliverables": {
-                "record.deliverable-bad": "check.err.deliverableBad",
-                "record.deliverable-missing": "check.err.deliverableMissing",
-                "record.deliverable-stale": "check.err.deliverableStale",
-                "record.deliverable-invocation": "check.err.deliverableInvocation",
-                "record.deliverable-pages": "check.err.deliverablePages",
-                "record.deliverable-visual": "check.err.deliverableVisual",
-                "record.deliverable-consistency": "check.err.deliverableConsistency",
-                "record.deliverable-openissues": "check.err.deliverableOpenIssues",
-                "record.deliverable-powerpoint": "check.err.deliverablePowerpoint",
-                "record.deliverable-status": "check.err.deliverableStatus",
-            }.get(code, "check.err.deliverableBad"),
+            "record.deliverables": "check.err.deliverableBad",  # 分件诊断由 check_record_deliverables 汇总
             "report.navigation": {
                 "report.nav-broken-link": "check.err.navBrokenLink",
                 "report.nav-bad-range": "check.err.navBadRange",
@@ -262,10 +256,9 @@ def check_report_and_script(report_doc: str, script_text: str | None, c: Checks)
         c.set("report.parse", "fail", detail=t(c.locale, "check.err.noPages"))
         draft_ok = False
     if pages:
-        keys = [p["key"] for p in pages]
-        dupes = sorted({k for k in keys if keys.count(k) > 1})
+        dupes = build_viewer.duplicate_keys(pages)
         if dupes:
-            c.set("report.pageKeys", "fail", detail="、".join(dupes))
+            c.set("report.pageKeys", "fail", detail=t(c.locale, "build.key.duplicate", keys=dupes))
             draft_ok = False
         else:
             c.set("report.pageKeys", "pass")
@@ -276,7 +269,8 @@ def check_report_and_script(report_doc: str, script_text: str | None, c: Checks)
     if script_text is None:
         return pages, draft_ok
     try:
-        _h1, _intro, script_pages, _warnings = build_viewer.parse_script(script_text, locale=c.locale)
+        _h1, _intro, script_pages, warnings = build_viewer.parse_script(script_text, locale=c.locale)
+        c.warnings.extend(warnings)
     except build_viewer.ScriptError as exc:
         c.set("script.pages", "fail", code="script.parse", detail=" / ".join(exc.messages))
         return pages, False
@@ -290,6 +284,8 @@ def check_report_and_script(report_doc: str, script_text: str | None, c: Checks)
             parts.append(t(c.locale, "build.diff.onlyReport", pages="、".join(map(str, missing))).lstrip("；; "))
         if extra:
             parts.append(t(c.locale, "build.diff.onlyScript", pages="、".join(map(str, extra))).lstrip("；; "))
+        if not parts:
+            parts.append(t(c.locale, "build.diff.order") + f" {report_ns} / {script_ns}")
         c.set(
             "script.pages",
             "fail",
@@ -317,7 +313,8 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
         c.set("record.structure", "fail", code="record.broken", reason=str(exc))
         return None, False
     try:
-        record = json.loads(raw.decode("utf-8"))
+        invalid_numbers = []
+        record = report_freshness.load_json(raw, invalid_numbers)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         c.set("record.structure", "fail", code="record.broken", reason=str(exc))
         return None, False
@@ -334,17 +331,26 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
             supported=RECORD_SCHEMA,
         )
         return None, False
+    # 只按已知版本读取材料登记。其他字段损坏也不能抹去全部材料不可读的初稿阻断依据。
+    if isinstance(record.get("sources"), list):
+        c.reading = check_reading(record, c)
     missing = [f for f in REQUIRED_RECORD_FIELDS if f not in record]
     if missing:
         c.set("record.structure", "fail", code="record.field-missing", fields="、".join(missing))
         return None, False
     type_errors = []
+    if not isinstance(record["generatedAt"], str) or not record["generatedAt"].strip():
+        type_errors.append("generatedAt")
+    if "verifiedInputs" in record and not report_freshness.valid_snapshot(record["verifiedInputs"]):
+        type_errors.append("verifiedInputs")
     if "summary" in record and not isinstance(record["summary"], str):
         type_errors.append("summary")
     links = record["links"]
     if (
         not isinstance(links, dict)
         or not isinstance(links.get("report"), str)
+        or not links["report"].strip()
+        or (links.get("script") is not None and not isinstance(links["script"], str))
         or not isinstance(links.get("sha256"), dict)
         or not isinstance(links.get("sha256", {}).get("report"), str)
     ):
@@ -361,6 +367,10 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
     ):
         if not isinstance(record[field], want):
             type_errors.append(field)
+    if isinstance(record["openItems"], list):
+        for i, item in enumerate(record["openItems"]):
+            if not isinstance(item, dict) or not _text(item.get("item")) or type(item.get("blocking")) is not bool:
+                type_errors.append(f"openItems[{i}]{{item,blocking}}")
     if isinstance(record["sources"], list) and any(
         isinstance(source, dict) and (not isinstance(source.get("path"), str) or "\0" in source["path"])
         for source in record["sources"]
@@ -370,8 +380,12 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
         not isinstance(item, dict) or not isinstance(item.get("id"), str) for item in record["checks"]
     ):
         type_errors.append("checks[].id")
+    if isinstance(record["checks"], list) and not type_errors:
+        ids = [row["id"] for row in record["checks"]]
+        if len(ids) != len(set(ids)):
+            type_errors.append("checks[].id")
     if isinstance(record["findings"], list):
-        for finding in record["findings"]:
+        for i, finding in enumerate(record["findings"]):
             if not isinstance(finding, dict):
                 type_errors.append("findings[]")
                 continue
@@ -380,24 +394,38 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
                     not isinstance(finding[field], list) or any(not isinstance(item, str) for item in finding[field])
                 ):
                     type_errors.append("findings[]." + field)
+                    if field == "pages":
+                        c.set("record.pageRefs", "fail", code="record.page-missing", keys=f"findings[{i}].pages")
     if type_errors:
         c.set("record.structure", "fail", code="record.bad-type", fields="、".join(type_errors))
+        return None, False
+    if invalid_numbers:
+        check_calculations(record, c)
+        c.set("record.structure", "fail", code="record.broken", reason="invalid JSON number")
         return None, False
     c.set("record.structure", "pass")
     return record, True
 
 
-def check_freshness(record: dict | None, report_sha: str, script_sha: str | None, c: Checks) -> bool:
+def check_freshness(
+    record: dict | None, report_sha: str, script_sha: str | None, c: Checks, report_path: Path, script_path: Path | None
+) -> bool:
     """记录里的产物哈希对不对得上当前文件（传入当前文件的 sha256，没有讲稿为 None）；
     返回记录是否新鲜（无记录为 False）。"""
     if record is None:
         return False
     links = record["links"]
     changed = []
-    if links["sha256"]["report"] != report_sha:
+    if (
+        links["sha256"]["report"] != report_sha
+        or report_freshness.local_file(report_path.parent, links["report"]) != report_path.resolve()
+    ):
         changed.append(str(links.get("report") or "report"))
     script_hash = links["sha256"].get("script")
-    if script_sha is not None and script_hash != script_sha:
+    if script_path is not None and (
+        script_hash != script_sha
+        or report_freshness.local_file(report_path.parent, links.get("script")) != script_path.resolve()
+    ):
         changed.append(str(links.get("script") or "script"))
     if changed:
         c.set("record.freshness", "fail", code="record.stale", items="、".join(changed))
@@ -407,27 +435,24 @@ def check_freshness(record: dict | None, report_sha: str, script_sha: str | None
 
 
 def script_declared_but_missing(record: dict | None, script_present: bool) -> bool:
-    """记录声明了讲稿哈希而核验调用未收到讲稿文件（#69 审查 P2-1）。
-
-    links.sha256.script 是对「讲稿」这份产物的声明；声明了而本次核验没有输入，
-    讲稿哈希比对与逐页对应都没有执行——已声明产物的检查缺席，拦可交付并显式
-    警告。没有声明哈希、真无讲稿的适用性规则（SCRIPT_SCOPED_CHECKS 不计入
-    覆盖总数）不受影响。"""
+    """明确要求、声明文件或摘要中的任一项都足以证明讲稿适用。"""
     if record is None or script_present:
         return False
-    script_hash = record["links"]["sha256"].get("script")
-    return isinstance(script_hash, str) and bool(script_hash.strip())
+    links = record["links"]
+    choice = str(record["request"].get("script")).strip().lower()
+    return choice in SCRIPT_REQUESTED or bool(links.get("script") or links["sha256"].get("script"))
 
 
 def check_page_refs(record: dict | None, pages: list[dict], c: Checks) -> bool:
     if record is None:
         return True
     keys = {p["key"] for p in pages}
-    referenced: list[str] = []
-    for f in record["findings"]:
-        if isinstance(f, dict) and isinstance(f.get("pages"), list):
-            referenced.extend(x for x in f["pages"] if isinstance(x, str))
-    missing = sorted({k for k in referenced if k not in keys})
+    missing = [
+        f"findings[{i}].pages[{j}] → {key or '?'}"
+        for i, finding in enumerate(record["findings"])
+        for j, key in enumerate(finding.get("pages", []))
+        if key not in keys
+    ]
     if missing:
         c.set("record.pageRefs", "fail", code="record.page-missing", keys="、".join(missing))
         return False
@@ -571,9 +596,7 @@ def valid_ref(r: object) -> bool:
     """refs[] 条目：path + locator 必填，quote / found 可选但类型要对。"""
     if not isinstance(r, dict):
         return False
-    if not isinstance(r.get("path"), str) or not r["path"]:
-        return False
-    if not isinstance(r.get("locator"), str) or not r["locator"]:
+    if not _text(r.get("path")) or not _text(r.get("locator")):
         return False
     if "found" in r and not isinstance(r["found"], bool):
         return False
@@ -594,7 +617,8 @@ def analyze_claims(record: dict) -> dict:
         "missing_evidence": [],
     }
     sources = {s.get("path"): s for s in record["sources"] if isinstance(s, dict)}
-    for f in record["findings"]:
+    unreadable = {s["path"] for s in record["sources"] if isinstance(s, dict) and s.get("status") == "unreadable"}
+    for i, f in enumerate(record["findings"]):
         if not isinstance(f, dict):
             continue
         claim = claim_label(f)
@@ -607,10 +631,11 @@ def analyze_claims(record: dict) -> dict:
             info["bad"].append(claim)
             continue
         cited = f.get("sources") or []
-        basis = f.get("basis")
-        if not refs or not cited or not isinstance(basis, str) or not basis.strip():
-            info["missing_evidence"].append(claim)
-        if isinstance(refs, list) and any(r["path"] not in cited or r["path"] not in sources for r in refs):
+        if not refs or not cited or not _text(f.get("basis")) or not _text(f.get("claim")) or not f.get("pages"):
+            info["missing_evidence"].append(f"findings[{i}] · {claim}")
+        if unreadable.intersection(cited) or any(
+            r["path"] not in cited or r["path"] not in sources for r in refs or []
+        ):
             info["unlocatable" if support == "supported" else "unfound_ref"].append(claim)
         if support is None:
             info["missing_support"].append(claim)
@@ -700,7 +725,7 @@ def content_cap(
 # ── 材料关联（#72：结论引用的材料登记在案，sha256 对应材料内容） ─────────────
 
 
-def check_record_sources(record: dict, base_dir: Path, info: dict, c: Checks) -> bool:
+def check_record_sources(record: dict, hashes: dict, info: dict, c: Checks) -> bool:
     """材料关联检查：登记项合法、结论引用的材料已登记、sha256 与报告旁材料一致。
 
     返回是否存在过期或无法对应的材料：旧核验结果均标为 unverified。
@@ -737,9 +762,8 @@ def check_record_sources(record: dict, base_dir: Path, info: dict, c: Checks) ->
         h = s.get("sha256")
         if not (isinstance(h, str) and h):
             continue
-        try:
-            current = sha256_bytes((base_dir / s["path"]).read_bytes())
-        except OSError:
+        current = hashes.get(s["path"])
+        if current is None:
             unresolved.append(s["path"])
             continue
         if current != h:
@@ -751,7 +775,11 @@ def check_record_sources(record: dict, base_dir: Path, info: dict, c: Checks) ->
         c.add_warning("check.warn.sourceUnresolved", items="、".join(dict.fromkeys(unresolved)))
     if info["no_hash"]:
         c.add_warning("check.warn.sourceNoHash", items=join_claims(sorted(dict.fromkeys(info["no_hash"]))))
-    c.set("record.sources", "pass")
+    if unresolved:
+        c.set("record.sources", "not_run", code="record.source-unavailable")
+        c.items["record.sources"]["detail"] = t(c.locale, "check.warn.sourceUnresolved", items="、".join(unresolved))
+    else:
+        c.set("record.sources", "pass")
     return bool(unresolved)
 
 
@@ -853,8 +881,17 @@ def check_reading(record: dict | None, c: Checks) -> dict | None:
             malformed = True
             continue
         if status != "read":
-            detail = "；".join(x for x in (coverage, reason) if isinstance(x, str) and x.strip())
-            unread.append({"path": path, "status": status, "detail": detail})
+            impact = _text(entry.get("impact"))
+            detail = "；".join(x for x in (coverage, reason, impact) if isinstance(x, str) and x.strip())
+            unread.append(
+                {
+                    "path": path,
+                    "status": status,
+                    "detail": detail,
+                    "impact": impact,
+                    "blocking": entry.get("blocking") is not False or not impact,
+                }
+            )
     if malformed:
         return {
             "read": counts["read"],
@@ -867,6 +904,70 @@ def check_reading(record: dict | None, c: Checks) -> dict | None:
         return {"read": 0, "partial": 0, "unreadable": counts["unreadable"], "unread": unread}
     c.set("record.reading", "pass")
     return {"read": counts["read"], "partial": counts["partial"], "unreadable": counts["unreadable"], "unread": unread}
+
+
+def visual_views(item: dict, pages: list[dict]) -> list[dict]:
+    """按报告页而非记录页枚举，保留两种显示环境各自的缺口。"""
+    entries = item.get("pages")
+    by_page = {
+        e["page"]: e
+        for e in (entries if isinstance(entries, list) else [])
+        if isinstance(e, dict) and type(e.get("page")) is int
+    }
+    rows = []
+    for page in pages:
+        entry = by_page.get(page["n"], {})
+        views = entry.get("views")
+        for env in ("html", "viewer"):
+            view = views.get(env) if isinstance(views, dict) else None
+            view = view if isinstance(view, dict) else {}
+            viewport = _text(view.get("viewport"))
+            issues = view.get("issues")
+            if not view or not viewport:
+                status = "missing"
+            elif view.get("rendered") is not True:
+                status = "unavailable"
+            elif view.get("checked") is not True or entry.get("checked") is not True:
+                status = "unchecked"
+            elif issues != [] or entry.get("issues"):
+                status = "issues"
+            else:
+                status = "pass"
+            rows.append(
+                {
+                    "page": page["n"],
+                    "view": env,
+                    "viewport": viewport,
+                    "status": status,
+                    "issues": issues if isinstance(issues, list) else [],
+                    "note": _text(view.get("note")) or _text(entry.get("note")) or _text(item.get("note")),
+                }
+            )
+    return rows
+
+
+def check_visual_views(record: dict, pages: list[dict], c: Checks) -> None:
+    check_record_visual(record, pages, c)
+    item = next((row for row in record["checks"] if row["id"] == "visual.pages"), None)
+    if not item or not pages:
+        return
+    views = visual_views(item, pages)
+    gaps = [
+        f"{row['page']} / {row['view']} {row['viewport']} ({row['status']}) "
+        + (", ".join(map(str, row["issues"])) or row["note"])
+        for row in views
+        if row["status"] != "pass"
+    ]
+    check = c.items["record.visual"]
+    if gaps:
+        message = t(c.locale, "check.visual.resume", items=" · ".join(gaps))
+        if check["status"] == "not_applicable" and item.get("status") == "unavailable":
+            check.update(status="not_run", code="record.visual-views")
+        if item.get("status") == "pass" and check["status"] == "pass":
+            legacy = all("views" not in e for e in item["pages"])
+            check.update(status="not_run" if legacy else "fail", code="record.visual-views")
+        check["detail"] = (check["detail"] + " " + message).strip()
+    check["views"] = views
 
 
 def check_record_visual(record: dict, pages: list[dict], c: Checks) -> None:
@@ -930,7 +1031,7 @@ def check_record_visual(record: dict, pages: list[dict], c: Checks) -> None:
         return
     missing = sorted(set(report_ns) - set(entry_ns))
     extra = sorted(set(entry_ns) - set(report_ns))
-    if missing or extra:
+    if extra or (missing and status == "pass"):
         parts = []
         if missing:
             parts.append(t(c.locale, "check.err.visualMissingPages", pages="、".join(map(str, missing))))
@@ -1312,251 +1413,416 @@ def check_record_alignment(record: dict | None, c: Checks) -> dict | None:
     return align_info
 
 
-def check_record_deliverables(record: dict, base_dir: Path, c: Checks) -> list[dict]:
-    """额外交付（issue #180）：核对记录里的 PPTX 证据链并派生各项可交付判定。
+def png_structure(data: bytes) -> bool:
+    """验证 PNG 块边界、尺寸与校验和，不展开像素或代替实际看图。"""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    pos, pixels = 8, False
+    while pos + 12 <= len(data):
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        kind = data[pos + 4 : pos + 8]
+        end = pos + size + 8
+        if end + 4 > len(data) or zlib.crc32(data[pos + 4 : end]) != int.from_bytes(data[end : end + 4], "big"):
+            return False
+        if pos == 8:
+            if kind != b"IHDR" or size != 13 or not all(any(data[i : i + 4]) for i in (16, 20)):
+                return False
+        elif kind == b"IDAT" and size:
+            pixels = True
+        elif kind == b"IEND":
+            return pixels and size == 0 and end + 4 == len(data)
+        pos = end + 4
+    return False
 
-    程序只核对证据的完整性与一致性：产物存在、哈希新鲜、调用依据、页面覆盖、
-    图片证据绑定、pass 与未解决问题的矛盾、跨格式数字对应，以及实测声明的
-    依据。诚实记录的未完成（unavailable / not_run）不是程序失败——它在摘要里
-    如实披露缺口。返回每项的派生信息供摘要与结构化结果使用。
-    """
-    items = record.get("deliverables")
-    if items is None:
+
+def render_images(item, render, count):
+    """核对 pptx_render 输出的文件名、目录和完整页序，返回对应的页图清单。"""
+    pages = render.get("pages")
+    directory = _text(render.get("outDir"))
+    if (
+        render.get("schema") != "ae-pptx-render/1"
+        or render.get("status") != "ok"
+        or render.get("file") != Path(item["file"]).name
+        or not directory
+        or not isinstance(pages, list)
+        or len(pages) != count
+    ):
+        return {}
+    images = {}
+    for n, row in enumerate(pages, 1):
+        if not isinstance(row, dict) or type(row.get("page")) is not int or row["page"] != n:
+            return {}
+        name = _text(row.get("image"))
+        if not re.fullmatch(rf"page-0*{n}\.png", name):
+            return {}
+        images[n] = ((Path(directory) / name).as_posix(), row.get("sha256"))
+    return images
+
+
+def pptx_visual(item, check, root, count, digest):
+    """逐页核对渲染来源、图片与看图声明，保留缺证类别。"""
+    render = item.get("render")
+    render = render if isinstance(render, dict) else {}
+    rendered = render.get("status", "ok") == "ok" and _text(render.get("tool"))
+    stale = digest != render.get("pptxSha256")
+    images = render_images(item, render, count)
+    used = set()
+    pages = check.get("pages")
+    statuses = dict.fromkeys(range(1, count + 1), "missing" if rendered else "unavailable")
+    seen = set()
+    for row in pages if isinstance(pages, list) else []:
+        n = row.get("page") if isinstance(row, dict) else None
+        if type(n) is not int or not 1 <= n <= count:
+            statuses[0] = "invalid"
+            continue
+        if n in seen:
+            statuses[n] = "duplicate"
+            continue
+        seen.add(n)
+        if not rendered:
+            continue
+        image = report_freshness.local_file(root, row.get("image"))
+        try:
+            matches = False
+            if image and images.get(n) == (image.relative_to(root.resolve()).as_posix(), row.get("sha256")):
+                stat = image.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                if identity not in used:
+                    used.add(identity)
+                    data = image.read_bytes()
+                    matches = sha256_bytes(data) == row.get("sha256") and png_structure(data)
+        except (OSError, ValueError, RuntimeError):
+            matches = False
+        if stale or not matches:
+            statuses[n] = "stale" if stale else "image"
+        elif row.get("checked") is not True:
+            statuses[n] = "unchecked"
+        elif row.get("issues") != []:
+            statuses[n] = "issues"
+        else:
+            statuses[n] = "pass"
+    return statuses, stale
+
+
+def _units(text):
+    # 仅比对同行紧随数字的显式单位。图表裸值及复杂口径由生成方核对。
+    result = {}
+    for m in _NUMBER_TOKEN.finditer(text):
+        suffix = re.match(r"[ \t]*(百分点|[%％]|亿元|万元|元|吨|千克|人次|人)", text[m.end() :])
+        if suffix:
+            for value in _numeric_tokens(m.group()):
+                result.setdefault(value, set()).add(suffix.group(1).replace("％", "%"))
+    return result
+
+
+def cross_format(findings, mappings, html, slides):
+    """按记录映射检查两侧实际页面，不根据文件名或页序猜测对应关系。"""
+    mapped = {}
+    errors = []
+    claims = {_text(f.get("claim")) for f in findings}
+    for row in mappings if isinstance(mappings, list) else []:
+        claim = _text(row.get("claim")) if isinstance(row, dict) else ""
+        if not claim or claim not in claims or claim in mapped:
+            errors.append("findings: " + (claim or "?"))
+        else:
+            mapped[claim] = row
+    if not isinstance(mappings, list) or len(claims) != len(findings):
+        errors.append("findings")
+    for finding in findings:
+        claim = _text(finding.get("claim"))
+        row = mapped.get(claim, {})
+        keys = finding.get("pages", [])
+        numbers = row.get("pages")
+        if not isinstance(numbers, list) or not all(type(n) is int for n in numbers):
+            numbers = []
+        position = f"HTML {', '.join(keys) or '?'} ↔ PPTX {', '.join(map(str, numbers)) or '?'} · {claim}"
+        if not keys or not numbers or not set(keys) <= html.keys() or not set(numbers) <= slides.keys():
+            errors.append(position)
+            continue
+        left = "\n".join(html[key] for key in keys)
+        right = "\n".join(slides[n] for n in numbers)
+        left_units, right_units = _units(left), _units(right)
+        expected = _claim_numbers(finding)
+        diff = expected - (_numeric_tokens(left) & _numeric_tokens(right))
+        for token in expected & left_units.keys() & right_units.keys():
+            if left_units[token].isdisjoint(right_units[token]):
+                diff.add(f"{token} {'/'.join(sorted(left_units[token]))} ↔ {'/'.join(sorted(right_units[token]))}")
+        calculation = finding.get("calculation")
+        if isinstance(calculation, dict):
+            for field in ("unit", "period", "definition"):
+                if field in row and row[field] != calculation.get(field):
+                    diff.add(f"{field} {calculation.get(field)} ↔ {row[field]}")
+        if row.get("issues", []) != [] or row.get("status", "pass") != "pass":
+            diff.add(str(row.get("issues") or row.get("status")))
+        if diff:
+            errors.append(position + " · " + ", ".join(sorted(diff)))
+    return errors
+
+
+def missing_placeholders(previous, items):
+    """新命名的必需件或保留的占位各抵一件，旧必需件与重复路径不能再抵扣。"""
+    pending = sorted(previous.get("unnamedRequired", []), key=lambda row: row["requirePowerpoint"], reverse=True)
+    used = set(previous.get("requiredFiles", {}))
+    for row in items:
+        if not isinstance(row, dict) or report_freshness.required_item(row) is not True:
+            continue
+        name = _text(row.get("file") or row.get("requestedFile"))
+        if name:
+            if name in used:
+                continue
+            used.add(name)
+        for slot in pending:
+            if slot["kind"] == row.get("kind") and (
+                not slot["requirePowerpoint"] or row.get("requirePowerpoint") is True
+            ):
+                pending.remove(slot)
+                break
+    return pending
+
+
+def check_record_deliverables(record: dict, base_dir: Path, c: Checks, pages: list[dict]) -> list[dict]:
+    """独立核对请求与产物。诚实未完成保留补验入口，矛盾的通过声明报程序失败。"""
+    import pptx_check
+
+    items = record.get("deliverables", [])
+    requested = record["request"].get("deliverables", [])
+    required_files = report_freshness.required_files(record)
+    for name, desktop in record.get("verifiedInputs", {}).get("requiredFiles", {}).items():
+        required_files[name] = desktop or required_files.get(name, False)
+    previous = record.get("verifiedInputs", {})
+    if items == [] and requested == [] and not required_files and not previous.get("unnamedRequired"):
         return []
-    problems: list[dict] = []
-    infos: list[dict] = []
-    if not isinstance(items, list):
-        c.set("record.deliverables", "fail", code="record.deliverable-bad")
-        return infos
+    html = {p["key"]: build_viewer.strip_tags(build_viewer.MASKED.sub(" ", p["html"])) for p in pages}
+    problems = []
+    infos = []
 
-    detail_keys = {
-        "record.deliverable-bad": "check.err.deliverableBad",
-        "record.deliverable-missing": "check.err.deliverableMissing",
-        "record.deliverable-stale": "check.err.deliverableStale",
-        "record.deliverable-invocation": "check.err.deliverableInvocation",
-        "record.deliverable-pages": "check.err.deliverablePages",
-        "record.deliverable-visual": "check.err.deliverableVisual",
-        "record.deliverable-consistency": "check.err.deliverableConsistency",
-        "record.deliverable-openissues": "check.err.deliverableOpenIssues",
-        "record.deliverable-powerpoint": "check.err.deliverablePowerpoint",
-        "record.deliverable-status": "check.err.deliverableStatus",
-    }
-
-    def fail(code: str, part: str = "", slide: int | None = None, **params: object) -> None:
+    def fail(code, part, detail="", slide=None):
+        key = {
+            "required": "Required",
+            "duplicate": "Duplicate",
+            "bad": "Bad",
+            "missing": "Missing",
+            "stale": "Stale",
+            "invocation": "Invocation",
+            "pages": "Pages",
+            "visual": "Visual",
+            "consistency": "Consistency",
+            "openissues": "OpenIssues",
+            "powerpoint": "Powerpoint",
+            "status": "Status",
+            "package": "Package",
+        }[code]
+        message = t(c.locale, "check.err.deliverable" + key, part=part)
         problems.append(
             {
-                "code": code,
+                "code": "record.deliverable-" + code,
                 "part": part,
                 "slide": slide,
-                "detail_key": detail_keys.get(code, "check.err.deliverableBad"),
-                "params": params,
+                "detail": (message + " " + detail).strip(),
             }
         )
 
-    for index, item in enumerate(items, 1):
-        problem_start = len(problems)
+    if not isinstance(items, list):
+        fail("bad", "deliverables")
+        items = []
+    if not isinstance(requested, list):
+        fail("bad", "request.deliverables")
+        requested = []
+    seen_names = set()
+    for index, row in enumerate(requested):
+        if (
+            not isinstance(row, dict)
+            or row.get("kind") != "pptx"
+            or not _text(row.get("file"))
+            or row["file"] in seen_names
+            or row.get("required", True) is not True
+            or type(row.get("requirePowerpoint", False)) is not bool
+        ):
+            fail("bad", f"request.deliverables[{index}]")
+        else:
+            seen_names.add(row["file"])
+    manifest_ok = not problems
+    names = {_text(x.get("file") or x.get("requestedFile")) for x in items if isinstance(x, dict)}
+    missing = [(name, "pptx") for name in sorted(required_files.keys() - names)]
+    missing.extend((None, row["kind"]) for row in missing_placeholders(previous, items))
+    for name, kind in missing:
+        fail("required", name or kind)
+        infos.append(
+            {
+                "kind": kind,
+                "file": name,
+                "required": True,
+                "deliverable": False,
+                "checks": {},
+                "resume": problems[-1]["detail"],
+                "state": "missing",
+            }
+        )
+    required_paths = {}
+    for index, item in enumerate(items):
+        start = len(problems)
         label = f"deliverables[{index}]"
         if not isinstance(item, dict):
-            fail("record.deliverable-bad", label)
+            fail("bad", label)
+            manifest_ok = False
             continue
-        kind = item.get("kind")
-        file_name = item.get("file")
-        required = item.get("required", False)
-        require_powerpoint = item.get("requirePowerpoint", False)
+        file_name = _text(item.get("file"))
+        name = file_name or _text(item.get("requestedFile"))
+        required = report_freshness.required_item(item)
+        desktop = item.get("requirePowerpoint", False)
+        if type(required) is not bool or type(desktop) is not bool or (item.get("file") is not None and not file_name):
+            fail("bad", label)
+            required = True
+        if name in required_files:
+            if required is not True or (required_files[name] and desktop is not True):
+                fail("required", name)
+            required = True
+            desktop = desktop or required_files[name]
         info = {
-            "kind": kind if isinstance(kind, str) else "?",
-            "file": file_name if isinstance(file_name, str) and file_name else None,
+            "kind": _text(item.get("kind")),
+            "file": file_name or None,
+            "requestedFile": name,
             "required": bool(required),
-            "requirePowerpoint": bool(require_powerpoint),
+            "requirePowerpoint": bool(desktop),
             "deliverable": False,
-            "powerpoint": None,
+            "powerpoint": "not_run",
             "openIssues": 0,
             "checks": {},
-            "note": item.get("note", ""),
+            "note": _text(item.get("note")),
+            "resume": _text(item.get("resume")) or t(c.locale, "check.deck.rebuild"),
+            "state": "missing" if not file_name else "blocked",
         }
         infos.append(info)
-        if kind != "pptx":
-            fail("record.deliverable-bad", label, kind=str(kind))
+        if info["kind"] != "pptx":
+            fail("bad", label)
             continue
-        # 结构与枚举：三项检查与实测状态都用 pass / fail / not_run / unavailable
         checks = item.get("checks")
-        statuses: dict[str, str] = {}
-        if file_name:
-            if not isinstance(checks, dict):
-                fail("record.deliverable-bad", label)
-                continue
-            for name in ("file", "visual", "consistency"):
-                entry = checks.get(name)
-                status = entry.get("status") if isinstance(entry, dict) else None
-                if status not in CHECK_STATUSES:
-                    fail("record.deliverable-bad", label, field=name)
-                    status = "not_run"
-                statuses[name] = status
-            info["checks"] = dict(statuses)
-        else:
-            # 没有有效产物：如实声明状态并给出原因与可继续的条件
-            status = item.get("status")
-            if status not in CHECK_STATUSES:
-                fail("record.deliverable-bad", label, field="status")
-            note = item.get("note")
-            resume = item.get("resume")
-            has_reason = (
-                isinstance(note, str) and bool(note.strip()) or isinstance(resume, str) and bool(resume.strip())
-            )
-            if not has_reason:
-                fail("record.deliverable-status", label)
-            if checks:
-                fail("record.deliverable-bad", label, field="checks")
-            open_issues = (
-                [x for x in item.get("openIssues", []) if isinstance(x, str)]
-                if isinstance(item.get("openIssues"), list)
-                else []
-            )
-            info["openIssues"] = len(open_issues)
-        if file_name is None:
+        if not file_name:
+            info["state"] = "missing"
+            if item.get("status") not in ("not_run", "fail", "unavailable") or checks:
+                fail("bad", label)
+            if not info["note"] or not _text(item.get("resume")):
+                fail("status", label)
             continue
-        powerpoint = item.get("powerpoint")
-        ppt_status = None
-        if isinstance(powerpoint, dict):
-            ppt_status = powerpoint.get("status")
-            info["powerpoint"] = ppt_status if ppt_status in CHECK_STATUSES else None
-            if ppt_status not in CHECK_STATUSES:
-                fail("record.deliverable-powerpoint", label, status=str(ppt_status))
-            elif ppt_status == "pass" and (
-                not str(powerpoint.get("os", "")).strip() or not str(powerpoint.get("version", "")).strip()
-            ):
-                fail("record.deliverable-powerpoint", label)
-        else:
-            fail("record.deliverable-powerpoint", label)
-
-        # 产物与哈希：旧通过声明不适用于已改变的文件
-        part_path = base_dir / str(file_name)
-        declared_sha = item.get("sha256")
-        actual_sha = None
+        path = report_freshness.local_file(base_dir, file_name)
+        if not path:
+            fail("missing", file_name)
+            info["state"] = "missing"
+            continue
         try:
-            actual_sha = sha256_bytes(part_path.read_bytes())
-        except OSError:
-            fail("record.deliverable-missing", str(file_name))
+            if required:
+                stat = path.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                if identity in required_paths:
+                    fail("duplicate", f"{file_name} ↔ {required_paths[identity]}")
+                    continue
+            package = pptx_check.check_deck(path, locale=c.locale)
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, pptx_check.CheckInputError) as exc:
+            fail("package", file_name, str(exc))
             continue
-        if declared_sha != actual_sha:
-            fail("record.deliverable-stale", str(file_name))
+        digest = info["sha256"] = package["sha256"]
+        info["package"] = package["problems"]
+        if item.get("sha256") != digest:
+            fail("stale", file_name)
         build = item.get("build")
-        if (
-            not isinstance(build, dict)
-            or not str(build.get("tool", "")).strip()
-            or not str(build.get("invocation", "")).strip()
-        ):
-            fail("record.deliverable-invocation", str(file_name))
-        pages = item.get("pages")
-        texts, actual_pages = _pptx_slide_texts(part_path)
-        if not isinstance(pages, int) or isinstance(pages, bool) or pages <= 0:
-            fail("record.deliverable-pages", str(file_name), field="pages")
-            pages = 0
-        elif pages != actual_pages:
-            fail("record.deliverable-pages", str(file_name), declared=pages, actual=actual_pages)
-        if statuses.get("visual") == "pass":
-            render = item.get("render")
-            if not isinstance(render, dict) or render.get("pptxSha256") != actual_sha:
-                fail("record.deliverable-stale", str(file_name), field="render.pptxSha256")
-            evidence = checks["visual"].get("pages")
-            seen: set[int] = set()
-            if not isinstance(evidence, list):
-                fail("record.deliverable-visual", str(file_name), field="pages")
-                evidence = []
-            for entry in evidence:
-                if not isinstance(entry, dict):
-                    fail("record.deliverable-visual", str(file_name), field="page")
-                    continue
-                number = entry.get("page")
-                issues = entry.get("issues", [])
-                image = entry.get("image")
-                image_sha = entry.get("sha256")
-                if not isinstance(number, int) or not (1 <= number <= (pages or 0)):
-                    fail("record.deliverable-pages", str(file_name), page=number)
-                    continue
-                seen.add(number)
-                if entry.get("checked") is not True:
-                    fail("record.deliverable-visual", str(file_name), page=number)
-                if isinstance(issues, list) and issues:
-                    fail("record.deliverable-visual", str(file_name), page=number, issues=len(issues))
-                image_path = base_dir / str(image) if isinstance(image, str) and image else None
-                if image_path is None or not image_path.is_file():
-                    fail("record.deliverable-visual", str(file_name), page=number, field="image")
-                elif not isinstance(image_sha, str) or sha256_bytes(image_path.read_bytes()) != image_sha:
-                    fail("record.deliverable-visual", str(file_name), page=number, field="sha256")
-            missing = [n for n in range(1, (pages or 0) + 1) if n not in seen]
-            if missing:
-                fail("record.deliverable-visual", str(file_name), missing="、".join(map(str, missing)))
-        if statuses.get("consistency") == "pass":
-            mappings = checks["consistency"].get("findings")
-            claims = {
-                f.get("claim"): f
-                for f in record.get("findings", [])
-                if isinstance(f, dict) and isinstance(f.get("claim"), str)
-            }
-            mapped: set[str] = set()
-            if not isinstance(mappings, list):
-                fail("record.deliverable-consistency", str(file_name), field="findings")
-                mappings = []
-            for entry in mappings:
-                if not isinstance(entry, dict):
-                    fail("record.deliverable-consistency", str(file_name), field="finding")
-                    continue
-                claim = entry.get("claim")
-                mapped.add(claim if isinstance(claim, str) else "")
-                page_list = entry.get("pages")
-                if not isinstance(page_list, list) or not page_list:
-                    fail("record.deliverable-consistency", str(file_name), claim=str(claim))
-                    continue
-                page_tokens: set[str] = set()
-                for number in page_list:
-                    if not isinstance(number, int) or not (1 <= number <= (pages or 0)):
-                        fail("record.deliverable-pages", str(file_name), page=number)
-                    else:
-                        page_tokens |= _numeric_tokens(texts.get(number, ""))
-                for token in _claim_numbers(claims.get(claim, {})):
-                    if token not in page_tokens:
-                        fail(
-                            "record.deliverable-consistency",
-                            str(file_name),
-                            page=page_list if isinstance(page_list, list) and page_list else None,
-                            claim=str(claim),
-                            token=token,
-                        )
-            unmapped = sorted(set(claims) - mapped)
-            if unmapped:
-                fail("record.deliverable-consistency", str(file_name), missing="、".join(unmapped))
-        open_issues = item.get("openIssues")
-        if isinstance(open_issues, list):
-            info["openIssues"] = len(open_issues)
-            if open_issues and any(status == "pass" for status in statuses.values()):
-                fail("record.deliverable-openissues", str(file_name))
-        no_failures = len(problems) == problem_start
-        info["deliverable"] = bool(
-            no_failures
-            and statuses.get("file") == "pass"
-            and statuses.get("visual") == "pass"
-            and statuses.get("consistency") == "pass"
-            and not info["openIssues"]
-            and (not require_powerpoint or info["powerpoint"] == "pass")
+        if not isinstance(build, dict) or not _text(build.get("tool")) or not _text(build.get("invocation")):
+            fail("invocation", file_name)
+        for problem in package["problems"]:
+            fail(
+                "package", file_name, f"{problem['check']} · {problem['part']} · {problem['reason']}", problem["slide"]
+            )
+        slides, count = _pptx_slide_texts(path) if package["ok"] else ({}, 0)
+        if type(item.get("pages")) is not int or item["pages"] != count or not count:
+            fail("pages", file_name)
+        if not isinstance(checks, dict) or not package["ok"]:
+            if not isinstance(checks, dict):
+                fail("bad", label)
+            info["checks"]["file"] = "fail"
+            continue
+        statuses = info["checks"]
+        notes = []
+        for key in ("file", "visual", "consistency"):
+            row = checks.get(key)
+            if not isinstance(row, dict) or row.get("status") not in CHECK_STATUSES:
+                fail("bad", label, key)
+                statuses[key] = "not_run"
+                continue
+            statuses[key] = row["status"]
+            if statuses[key] == "pass" and (not _text(row.get("note")) or row.get("issues", []) != []):
+                fail("bad", label, key)
+                statuses[key] = "fail"
+            if statuses[key] != "pass":
+                notes.append(f"{key} {statuses[key]} {_text(row.get('note'))}")
+        powerpoint = item.get("powerpoint")
+        if not isinstance(powerpoint, dict) or powerpoint.get("status") not in CHECK_STATUSES:
+            fail("powerpoint", file_name)
+        else:
+            info["powerpoint"] = powerpoint["status"]
+            if info["powerpoint"] == "pass" and (
+                not _text(powerpoint.get("os"))
+                or not _text(powerpoint.get("version"))
+                or powerpoint.get("opened") is not True
+                or powerpoint.get("edited") is not True
+                or item.get("sha256") != digest
+            ):
+                info["powerpoint"] = "unverified"
+                fail("powerpoint", file_name)
+        fonts = item.get("fonts")
+        fonts = fonts if isinstance(fonts, dict) else {}
+        info["fonts"] = _text(fonts.get("status")) or "unknown"
+        fonts_ok = bool(_text(fonts.get("note"))) and (
+            info["fonts"] == "pass" or (info["fonts"] == "unknown" and fonts.get("blocking") is False)
         )
-    rendered = [
-        {
-            "code": p["code"],
-            "part": p["part"],
-            "slide": p["slide"],
-            "detail": t(c.locale, p["detail_key"], part=p["part"], **p["params"]),
-        }
-        for p in problems
-    ]
-    c.set(
-        "record.deliverables",
-        "fail" if problems else "pass",
-        code=problems[0]["code"] if problems else None,
-        **({"part": problems[0]["part"]} if problems else {}),
-    )
+        if not fonts_ok or info["fonts"] != "pass":
+            notes.append(f"fonts {info['fonts']} {_text(fonts.get('note'))}")
+        visual = checks.get("visual")
+        states, stale = pptx_visual(item, visual if isinstance(visual, dict) else {}, base_dir, count, digest)
+        info["pages"] = [{"page": n, "status": v} for n, v in states.items()]
+        missing = [f"{n} ({v})" for n, v in states.items() if v != "pass"]
+        if statuses["visual"] == "pass":
+            if stale:
+                fail("stale", file_name, "render.pptxSha256")
+            if missing or stale:
+                fail("visual", file_name, ", ".join(missing))
+                statuses["visual"] = "fail"
+        if not fonts_ok or statuses["visual"] != "pass":
+            notes.append("PPTX " + ", ".join(missing or map(str, states)))
+            if isinstance(item.get("render"), dict):
+                notes.append(_text(item["render"].get("note")))
+        if statuses["consistency"] == "pass":
+            mismatches = cross_format(record["findings"], checks["consistency"].get("findings"), html, slides)
+            if mismatches:
+                fail("consistency", file_name, " · ".join(mismatches))
+                statuses["consistency"] = "fail"
+        open_issues = item.get("openIssues", [])
+        if not isinstance(open_issues, list):
+            fail("bad", label, "openIssues")
+        elif open_issues:
+            info["openIssues"] = len(open_issues)
+            if "pass" in statuses.values():
+                fail("openissues", file_name)
+        actions = []
+        if (desktop and info["powerpoint"] != "pass") or info["powerpoint"] == "fail":
+            actions.append(t(c.locale, "check.deck.desktop"))
+        if statuses["visual"] != "pass" or not fonts_ok:
+            actions.append(t(c.locale, "check.deck.review"))
+            if statuses["file"] == "pass" and statuses["consistency"] == "pass" and item.get("sha256") == digest:
+                info["state"] = "draft"
+        if statuses["file"] != "pass" or statuses["consistency"] != "pass":
+            actions.append(t(c.locale, "check.deck.rebuild"))
+        if len(problems) == start and not actions and not info["openIssues"]:
+            if required:
+                required_paths[identity] = file_name
+            info.update(state="ready", deliverable=True, resume="")
+        elif actions:
+            info["resume"] = " ".join(actions + [_text(item.get("resume"))]).strip()
+        info["note"] = " ".join([info["note"]] + notes).strip()
+        info["problems"] = problems[start:]
+    c.set("record.deliverables", "fail" if problems else "pass", code=problems[0]["code"] if problems else None)
     entry = c.items["record.deliverables"]
-    entry["problems"] = rendered
+    entry.update(problems=problems, manifestValid=manifest_ok, requiredFiles=required_files)
+    if problems:
+        entry["detail"] = " ".join(dict.fromkeys(p["detail"] for p in problems))
     return infos
 
 
@@ -1571,92 +1837,15 @@ def _alignment_deviation_pairs(deviations: list[dict] | None, dimensions: dict |
     return out
 
 
-class _NavigationLinkParser(HTMLParser):
-    """仅收集实际锚点，忽略注释、原始文本元素和未实例化的模板。"""
-
-    CDATA_CONTENT_ELEMENTS = ("script", "style", "textarea", "title")
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.links: list[dict[str, str | None]] = []
-        self.anchors: set[str] = set()
-        self.template_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "template":
-            self.template_depth += 1
-        if self.template_depth:
-            return
-        attributes = dict(attrs)
-        if attributes.get("id"):
-            self.anchors.add(attributes["id"])
-        if tag == "a":
-            self.links.append(attributes)
-            if attributes.get("name"):
-                self.anchors.add(attributes["name"])
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "template" and self.template_depth:
-            self.template_depth -= 1
-
-
-def check_report_navigation(pages: list[dict], c: Checks) -> None:
-    """跨页导航与目录章节范围核验（issue #169）。
-
-    检查 #page-<key>、data-page-ref 与 data-range-start/end：引用缺失页面键、
-    href 的真实锚点不在对应页面，或目录起始页晚于结束页时判定程序检查失败；
-    完全未声明此类链接时判不适用。"""
-    if not pages:
+def check_report_navigation(pages: list[dict], c: Checks, doc: str) -> None:
+    issues = build_viewer.navigation_issues(pages, doc, c.locale)
+    if issues is None:
         c.set("report.navigation", "not_applicable")
-        return
-    pos_by_key = {p["key"]: idx for idx, p in enumerate(pages)}
-    found_nav = False
-    broken_refs: list[str] = []
-    bad_ranges: list[str] = []
-    parsed_pages: list[_NavigationLinkParser] = []
-    anchor_pages: dict[str, set[str]] = {}
-    for p in pages:
-        parser = _NavigationLinkParser()
-        parser.feed(p["html"])
-        parser.close()
-        parsed_pages.append(parser)
-        for anchor in parser.anchors:
-            anchor_pages.setdefault(anchor, set()).add(p["key"])
-    for parser in parsed_pages:
-        for attrs in parser.links:
-            href = (attrs.get("href") or "").strip()
-            if href.lower().startswith("#page-"):
-                found_nav = True
-                target_key = href[6:].strip()
-                if not target_key or target_key not in pos_by_key or anchor_pages.get(href[1:]) != {target_key}:
-                    broken_refs.append(href)
-            if "data-page-ref" in attrs:
-                found_nav = True
-                page_ref = (attrs["data-page-ref"] or "").strip()
-                if not page_ref or page_ref not in pos_by_key:
-                    broken_refs.append(f"data-page-ref={page_ref or '?'}")
-            if "data-range-start" in attrs or "data-range-end" in attrs:
-                found_nav = True
-                start_k = (attrs.get("data-range-start") or "").strip()
-                end_k = (attrs.get("data-range-end") or "").strip()
-                if (
-                    not start_k
-                    or not end_k
-                    or start_k not in pos_by_key
-                    or end_k not in pos_by_key
-                    or pos_by_key[start_k] > pos_by_key[end_k]
-                ):
-                    bad_ranges.append(f"{start_k or '?'}..{end_k or '?'}")
-    if not found_nav:
-        c.set("report.navigation", "not_applicable")
-        return
-    if broken_refs:
-        c.set("report.navigation", "fail", code="report.nav-broken-link", refs="、".join(dict.fromkeys(broken_refs)))
-        return
-    if bad_ranges:
-        c.set("report.navigation", "fail", code="report.nav-bad-range", items="、".join(dict.fromkeys(bad_ranges)))
-        return
-    c.set("report.navigation", "pass")
+    elif issues:
+        c.set("report.navigation", "fail", code=issues[0][0])
+        c.items["report.navigation"]["detail"] = " ".join(message for _, message in issues)
+    else:
+        c.set("report.navigation", "pass")
 
 
 def _local_tag(tag: str) -> str:
@@ -1720,16 +1909,16 @@ def _posix_norm(source: str, target: str) -> str:
 
 
 _NUMBER_TOKEN = re.compile(
-    r"[+-]?(?:[0-9]+(?:[0-9,，]*[0-9])?(?:\.[0-9]+)?|\.[0-9]+)"
-    r"(?:[eE][+-]?[0-9]+)?"
+    r"[+−-]?(?:[0-9]+(?:[0-9,，]*[0-9])?(?:\.[0-9]+)?|\.[0-9]+)"
+    r"(?:[eE][+−-]?[0-9]+)?"
 )
 
 
 def _numeric_tokens(text: str) -> set[str]:
     """抽取文本里的数字令牌，归一化成可比较的 Decimal 文本（12 与 12.0 相等）。"""
     tokens: set[str] = set()
-    for match in _NUMBER_TOKEN.finditer(text.replace("，", ",").replace("−", "-")):
-        raw = match.group(0).replace(",", "")
+    for match in _NUMBER_TOKEN.finditer(text):
+        raw = match.group(0).replace("，", "").replace(",", "").replace("−", "-")
         try:
             tokens.add(str(Decimal(raw).normalize()))
         except (InvalidOperation, ValueError):
@@ -1749,25 +1938,51 @@ def _claim_numbers(finding: dict) -> set[str]:
     return tokens
 
 
-def coverage_for(record: dict | None, fresh: bool, kind: str, script_present: bool = True) -> tuple[str, int, int, int]:
-    """汇总一类核验的覆盖情况；状态语义语言无关，返回 (状态, 通过数, 总数, 失败数)。
+def checklist_status(record, fresh, checks, script_present, impact):
+    """分开保留声明、适用情况和本版证据，缺少依据的 pass 不计进度。"""
+    if not record:
+        return {}
+    rows = {x["id"]: x for x in record["checks"]}
+    result = {}
+    for key in KNOWN_RECORD_CHECKS:
+        row = rows.get(key, {})
+        status = row.get("status", "not_run")
+        missing = []
+        if key in SCRIPT_SCOPED_CHECKS and not script_present:
+            status = "not_run" if script_declared_but_missing(record, False) else "not_applicable"
+        elif status == "pass":
+            missing = [field for field in ("scope", "note") if not _text(row.get(field))]
+            if not fresh or (impact and key in impact["pending"]):
+                missing.append("verifiedFor")
+            if key == "visual.pages" and checks.items["record.visual"]["status"] != "pass":
+                missing.append("views")
+            if missing:
+                status = "unverified"
+        result[key] = {
+            "status": status,
+            "declared": row.get("status"),
+            "missing": missing,
+            "scope": _text(row.get("scope")),
+            "note": _text(row.get("note")),
+        }
+    return result
 
-    总数按内置清单的全部条目计（决策 10：可交付要求清单逐项检查），记录未声明的
-    条目视为未执行；讲稿关联项在无讲稿时不计入总数（#73 适用性规则）。
-    covered 全部通过；partial 有通过也有未完成；uncovered 有失败；
-    not_run 未执行；unverified 无法证明（记录对不上当前产物）。
-    """
-    if record is None:
+
+def coverage_for(checklist, fresh, kind):
+    if not checklist:
         return "not_run", 0, 0, 0
     if not fresh:
         return "unverified", 0, 0, 0
-    known_ids = [cid for cid, k in KNOWN_RECORD_CHECKS.items() if k == kind]
-    if not script_present:
-        known_ids = [cid for cid in known_ids if cid not in SCRIPT_SCOPED_CHECKS]
-    by_id = {x.get("id"): x for x in record["checks"] if isinstance(x, dict)}
-    total = len(known_ids)
-    passed = sum(1 for cid in known_ids if by_id.get(cid, {}).get("status") == "pass")
-    failed = sum(1 for cid in known_ids if by_id.get(cid, {}).get("status") == "fail")
+    states = [
+        row["status"]
+        for key, row in checklist.items()
+        if KNOWN_RECORD_CHECKS[key] == kind and row["status"] != "not_applicable"
+    ]
+    total = len(states)
+    passed = states.count("pass")
+    failed = states.count("fail")
+    if "unverified" in states and not failed:
+        return "unverified", passed, total, failed
     if passed == total:
         return "covered", passed, total, failed
     if failed:
@@ -1801,11 +2016,12 @@ def summarize(
     alignment: dict | None = None,
     length_info: dict | None = None,
     deliverables: list[dict] | None = None,
+    impact: dict | None = None,
 ) -> dict:
     reasons: list[str] = []
     failed_program = [item for item in checks.failed() if item["id"] != "record.deliverables"]
     # 全部实质材料不可读：空结构或虚构内容不能当作初稿生成完成（issue #71）。
-    reading_blocked = any(f["id"] == "record.reading" and f["code"] == "record.reading-blocked" for f in failed_program)
+    reading_blocked = bool(reading and reading["unreadable"] and not reading["read"] and not reading["partial"])
     draft_complete = (
         draft_ok
         and not reading_blocked
@@ -1815,9 +2031,11 @@ def summarize(
             if f["id"] in ("report.parse", "report.pageKeys", "script.pages", "record.pageRefs")
         ]
     )
-    coverage_raw = {
-        kind: coverage_for(record, fresh, kind, script_present) for kind in ("content", "structure", "visual")
-    }
+    checklist = checklist_status(record, fresh, checks, script_present, impact)
+    coverage_raw = {kind: coverage_for(checklist, fresh, kind) for kind in ("content", "structure", "visual")}
+    missing = [key + " (" + ", ".join(row["missing"]) + ")" for key, row in checklist.items() if row["missing"]]
+    if missing:
+        reasons.append(t(checks.locale, "check.reason.evidence", items=" · ".join(missing)))
     coverage = {k: v[0] for k, v in coverage_raw.items()}
     coverage_counts = {k: {"done": v[1], "total": v[2], "failed": v[3]} for k, v in coverage_raw.items()}
     # 覆盖封顶：记录声明了 pass，但结论支持、计算口径或材料对应的证据不足时，
@@ -1829,6 +2047,20 @@ def summarize(
         if cap is not None and CAP_SEVERITY[cap] > CAP_SEVERITY[coverage[kind]]:
             capped[kind] = True
             coverage[kind] = cap
+    if impact and impact["status"] != "current":
+        for key in impact["pending"]:
+            kind = KNOWN_RECORD_CHECKS[key]
+            if coverage[kind] == "covered":
+                coverage[kind] = "unverified"
+                capped[kind] = True
+        reasons.append(
+            t(
+                checks.locale,
+                "check.reason.inputs",
+                pages=", ".join(impact["pages"]) or "?",
+                items=", ".join(impact["pending"]),
+            )
+        )
     dev_names = _alignment_dev_names(alignment)
     if alignment and (alignment.get("conflicts") or dev_names):
         if CAP_SEVERITY["partial"] > CAP_SEVERITY[coverage["content"]]:
@@ -1843,11 +2075,7 @@ def summarize(
     if deliverable:
         deliverable = all(coverage[k] == "covered" for k in ("content", "structure", "visual"))
         if deliverable:
-            blocking = [
-                x.get("item")
-                for x in record["openItems"]
-                if isinstance(x, dict) and x.get("blocking") is True and isinstance(x.get("item"), str)
-            ]
+            blocking = [x["item"] for x in record["openItems"] if x["blocking"]]
             if blocking:
                 deliverable = False
                 reasons.append(t(checks.locale, "check.reason.blocking", items="；".join(blocking)))
@@ -1857,10 +2085,6 @@ def summarize(
             # 对齐待确认、内部冲突或偏离未关闭（#169）：确认前不判可交付。
             if deliverable and alignment and (alignment.get("pending") or alignment.get("conflicts") or dev_names):
                 deliverable = False
-            # 声明讲稿哈希而未收到讲稿：已声明产物的检查未执行，拦可交付。
-            if deliverable and script_missing:
-                deliverable = False
-                reasons.append(t(checks.locale, "check.reason.scriptDeclaredMissing"))
         else:
             not_run = [k for k, v in coverage.items() if v != "covered"]
             reasons.append(
@@ -1890,6 +2114,9 @@ def summarize(
                     items="、".join(checks.name(f["id"]) for f in failed_program),
                 )
             )
+    if script_missing:
+        deliverable = False
+        reasons.append(t(checks.locale, "check.reason.scriptDeclaredMissing"))
     # 待核验范围与原因始终披露（#75）：即使整体已因其他原因不可交付，
     # 用户也要知道哪些范围没有核验、为什么。
     if revision and revision.get("pending"):
@@ -1901,11 +2128,60 @@ def summarize(
         reasons.append(t(checks.locale, "check.reason.revisionPending", items=items))
     # 额外交付缺口（issue #180）：用户明确要求的 PPTX 未完成时保留整项请求缺口，
     # 不影响 HTML 自己的可交付判定，也不把已通过的 HTML 检查记成失败。
+    # 跨格式清单要求每条结论均有映射，双方一致也不能抵消结论本身的错误或缺证。
+    shared_failed = (
+        cap is not None
+        or any(
+            checks.items[key]["status"] == "fail" for key in ("record.claims", "record.calculations", "record.sources")
+        )
+        or any(
+            checklist.get(key, {}).get("status") == "fail"
+            for key in ("content.claims", "content.units-dates", "content.numbers-charts", "structure.claim-support")
+        )
+    )
+    if impact and (shared_failed or not fresh or source_stale or impact["status"] != "current"):
+        for item in deliverables or []:
+            if item["deliverable"]:
+                item.update(deliverable=False, state="blocked", resume=t(checks.locale, "check.deck.rebuild"))
+                item["checks"]["consistency"] = "unverified"
     gap_items = [
-        f"{d['file'] or d['note'] or d['kind']}"
+        f"{d['file'] or d.get('requestedFile') or d.get('note') or d['kind']}"
         for d in (deliverables or [])
         if d.get("required") and not d.get("deliverable")
     ]
+    if record:
+        req = record["request"]
+        gaps = [key for key in ("purpose", "audience") if not _text(req.get(key))]
+        questions = req.get("coreQuestions")
+        if not isinstance(questions, list) or not questions or not all(_text(q) for q in questions):
+            gaps.append("coreQuestions")
+        if not _text(req.get("length")) and not length_info:
+            gaps.append("length")
+        choice = str(req.get("script")).lower().strip()
+        if choice not in (SCRIPT_REQUESTED if script_present else ("false", "no", "否", "不需要")):
+            gaps.append("script")
+        method = record["method"]
+        specified = _text(method.get("requested"))
+        if (
+            specified
+            and specified != method.get("name")
+            and not (method.get("substitutionAccepted") is True and _text(method.get("note")))
+        ):
+            gaps.append("method.requested")
+        gaps.extend("sources · " + x["path"] for x in (reading or {}).get("unread", []) if x["blocking"])
+        if gaps:
+            deliverable = False
+            reasons.append(t(checks.locale, "check.reason.request", items=", ".join(gaps)))
+        if impact and impact["status"] != "current":
+            deliverable = False
+    inspected = deliverables is not None
+    request_complete = bool(
+        deliverable
+        and inspected
+        and not gap_items
+        and checks.items["record.deliverables"].get("manifestValid", True)
+        and (not impact or impact["status"] == "current")
+    )
     if gap_items:
         reasons.append(t(checks.locale, "check.reason.deliverablesGap", items="、".join(gap_items)))
     if alignment:
@@ -1937,6 +2213,7 @@ def summarize(
             "name": method.get("name"),
             "version": method.get("version"),
             "requested": method.get("requested"),
+            "note": method.get("note"),
             "invocation": method.get("invocation"),
             "unavailable": [x for x in unavailable if isinstance(x, str)] if isinstance(unavailable, list) else [],
         }
@@ -1945,7 +2222,13 @@ def summarize(
         "warnings": list(checks.warnings),
         "record": {
             "version": None if record is None else record["schema"],
-            "fresh": bool(record is not None and fresh),
+            "fresh": bool(
+                record is not None
+                and fresh
+                and not script_missing
+                and not source_stale
+                and (not impact or impact["status"] == "current")
+            ),
             "method": method_info,
             "declaredDeliverable": declared,
             "declaredDraftComplete": None if record is None else bool(record["verdict"].get("draftComplete")),
@@ -1953,11 +2236,16 @@ def summarize(
             "openItems": {"n": 0, "blocking": 0}
             if record is None
             else {
-                "n": sum(1 for x in record["openItems"] if isinstance(x, dict)),
-                "blocking": sum(1 for x in record["openItems"] if isinstance(x, dict) and x.get("blocking") is True),
+                "n": len(record["openItems"]),
+                "blocking": sum(x["blocking"] for x in record["openItems"]),
             },
             "scopes": scopes,
+            "checklist": checklist,
+            "claimEvidence": claims_info,
+            "request": record["request"] if record else None,
             "revision": revision,
+            "impact": impact,
+            "currentInputs": impact["current"] if impact else None,
             "alignment": alignment,
             "length": length_info,
         },
@@ -1967,7 +2255,13 @@ def summarize(
         "coverageCapped": capped,
         "reading": reading,
         "gaps": [g for g in record["gaps"] if isinstance(g, str) and g.strip()] if record is not None else [],
-        "verdict": {"draftComplete": draft_complete, "deliverable": deliverable, "reasons": reasons},
+        "verdict": {
+            "draftComplete": draft_complete,
+            "deliverable": deliverable,
+            "reasons": reasons,
+            "programPassed": not checks.failed(),
+            "requestComplete": request_complete,
+        },
     }
 
 
@@ -1975,7 +2269,12 @@ def summarize(
 
 
 def check_report(
-    report_path: Path, script_path: Path | None = None, record_path: Path | None = None, locale: str | None = None
+    report_path: Path,
+    script_path: Path | None = None,
+    record_path: Path | None = None,
+    locale: str | None = None,
+    *,
+    inspect_deliverables: bool = True,
 ) -> dict:
     """检查一套报告产物；返回结构化结果（字段名与状态值语言无关）。"""
     loc = i18n.resolve_locale(locale, system_languages=i18n.system_languages())
@@ -1993,7 +2292,12 @@ def check_report(
         report_bytes = report_path.read_bytes()
     except OSError as exc:
         raise UsageError(t(loc, "check.fileMissing", path=report_path)) from exc
-    report_doc = report_bytes.decode("utf-8", errors="replace")
+    invalid_report = invalid_script = None
+    try:
+        report_doc = report_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        report_doc = ""
+        invalid_report = t(loc, "build.text.invalid", path=report_path.name, offset=exc.start + 1)
     script_bytes = None
     script_text = None
     if script_path is not None:
@@ -2001,39 +2305,70 @@ def check_report(
             script_bytes = script_path.read_bytes()
         except OSError as exc:
             raise UsageError(t(loc, "check.fileMissing", path=script_path)) from exc
-        script_text = script_bytes.decode("utf-8", errors="replace")
+        try:
+            script_text = script_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            script_text = ""
+            invalid_script = t(loc, "build.text.invalid", path=script_path.name, offset=exc.start + 1)
 
     pages, draft_ok = check_report_and_script(report_doc, script_text, c)
-    if script_text is not None and c.items["script.pages"]["status"] == "not_applicable":
-        c.set("script.pages", "pass")  # 能解析且页序一致时已 set(pass)，这里兜底
-    check_report_navigation(pages, c)
+    if invalid_report:
+        c.set("report.parse", "fail", detail=invalid_report)
+    if invalid_script:
+        c.set("script.pages", "fail", code="script.parse", detail=invalid_script)
+    check_report_navigation(pages, c, report_doc)
+    asset_inputs = {}
+    if pages:
+        assets = build_viewer.Assets(report_path.resolve().parent, locale=loc, probe=True)
+        build_viewer.report_parts(report_doc, report_path, assets)
+        asset_inputs = assets.inputs
+        if assets.problems:
+            c.set("report.assets", "fail", code="report.asset-unavailable", detail=" ".join(assets.problems))
+        elif assets.has_references:
+            c.set("report.assets", "pass")
     record, record_ok = load_record(record_path, c)
     report_sha = sha256_bytes(report_bytes)
     script_sha = None if script_bytes is None else sha256_bytes(script_bytes)
-    fresh = check_freshness(record, report_sha, script_sha, c)
+    fresh = check_freshness(record, report_sha, script_sha, c, report_path, script_path)
     claims_info = None
     calc_pending: list[str] = []
     source_stale = False
-    reading = None
     revision = None
     alignment = None
     length_info = None
     deliverables = None
+    impact = None
     if record is not None:
         claims_info = analyze_claims(record)
         check_page_refs(record, pages, c)
         calc_pending = check_calculations(record, c)
         check_record_claims(claims_info, c)
         check_record_method(record, c)
-        source_stale = check_record_sources(record, report_path.parent, claims_info, c)
+        hashes = report_freshness.source_hashes(record, report_path.parent)
+        source_stale = check_record_sources(record, hashes, claims_info, c)
+        current = report_freshness.snapshot(record, report_doc, pages, report_sha, script_sha, hashes, asset_inputs)
+        applicable = set(KNOWN_RECORD_CHECKS)
+        if script_text is None and not script_declared_but_missing(record, False):
+            applicable.difference_update(SCRIPT_SCOPED_CHECKS)
         check_record_checks(record, c, script_present=script_text is not None)
-        reading = check_reading(record, c)
-        check_record_visual(record, pages, c)
+        check_visual_views(record, pages, c)
         length_info = check_record_length(record, pages, c)
         revision = check_record_revision(record, c)
+        impact = report_freshness.impact(record, current, all(p["stable"] for p in pages), applicable, revision)
         alignment = check_record_alignment(record, c)
-        deliverables = check_record_deliverables(record, report_path.parent, c)
+        if impact["status"] != "current" and c.items["record.freshness"]["status"] == "pass":
+            c.set("record.freshness", "not_run", code="record.recheck-required")
+            c.items["record.freshness"]["detail"] = t(
+                loc, "check.reason.inputs", pages=", ".join(impact["pages"]) or "?", items=", ".join(impact["pending"])
+            )
+        if inspect_deliverables:
+            deliverables = check_record_deliverables(record, report_path.parent, c, pages)
         if script_declared_but_missing(record, script_text is not None):
+            if c.items["record.freshness"]["status"] == "pass":
+                c.set("record.freshness", "not_run", code="script.missing")
+                c.items["record.freshness"]["detail"] = t(loc, "check.reason.scriptDeclaredMissing")
+            c.set("script.pages", "not_run", code="script.missing")
+            c.items["script.pages"]["detail"] = t(loc, "check.reason.scriptDeclaredMissing")
             c.add_warning("check.warn.scriptDeclaredMissing")
     result = summarize(
         record,
@@ -2044,13 +2379,18 @@ def check_report(
         claims_info=claims_info,
         calc_pending=calc_pending,
         source_stale=source_stale,
-        reading=reading,
+        reading=c.reading,
         script_present=script_text is not None,
         revision=revision,
         alignment=alignment,
         length_info=length_info,
         deliverables=deliverables,
+        impact=impact,
     )
+    if not record:
+        result["record"]["currentInputs"] = report_freshness.snapshot(
+            {"findings": []}, report_doc, pages, report_sha, script_sha, {}, asset_inputs
+        )
     result["schema"] = RESULT_SCHEMA
     result["inputs"] = {
         "report": {"path": report_path.name, "sha256": report_sha},
@@ -2058,6 +2398,91 @@ def check_report(
         "record": None if record_path is None else {"path": record_path.name},
     }
     result["locale"] = loc
+    return result
+
+
+def review_verification(report, script, locale):
+    """构建与阶段收尾共用同一只读入口，只核对主报告及其材料，额外交付另验。"""
+    candidate = report.parent / "report-record.json"
+    if candidate.is_symlink() or candidate.exists() and not candidate.is_file():
+        raise UsageError("record.broken")
+    path = candidate if candidate.is_file() else None
+    result = check_report(report, script, path, locale, inspect_deliverables=False)
+    data = result["record"]
+    impact = data["impact"] or {}
+    inputs = data["currentInputs"]
+    failures = [item["code"] or item["id"] for item in result["checks"] if item["status"] in ("fail", "not_run")]
+    if path is None:
+        failures.append("record.missing")
+    missing = [name for name, value in inputs["sources"].items() if not value]
+    # 能计算文件摘要不代表材料已经读全。未读范围不影响核心结论时仍可独立审阅。
+    unread = [row["path"] for row in (result["reading"] or {}).get("unread", [])]
+    pending = [entry["scope"] for entry in (data["revision"] or {}).get("pending", [])]
+    return {
+        "status": "current" if result["verdict"]["deliverable"] else "pending",
+        "deliverable": result["verdict"]["deliverable"],
+        "previous": impact.get("previous", {}).get("fingerprint"),
+        "current": inputs["fingerprint"],
+        "reportPages": list(inputs["pages"]),
+        "scriptPages": list(inputs["pages"]) if inputs["script"] else [],
+        "inputGaps": list(dict.fromkeys(missing + unread))
+        + [
+            x
+            for x in failures
+            if x.startswith(("report.", "script.", "record.broken", "record.field-", "record.bad-", "record.version-"))
+            or x in ("record.source-bad", "record.source-field", "record.source-status", "record.source-missing")
+        ],
+        "issues": failures + missing,
+        "pages": impact.get("pages", []),
+        "sources": impact.get("sources", []),
+        "findings": impact.get("findings", []),
+        "rechecked": impact.get("rechecked", []),
+        "pending": impact.get("pending", []) + pending,
+    }
+
+
+def safe_verification(report, script, locale):
+    # 损坏的旁证不能妨碍保存或按进度收尾。绝不把异常当作通过。
+    try:
+        return review_verification(report, script, locale)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError, UsageError):
+        return {"status": "unknown", "deliverable": False, "issues": ["record.broken"]}
+
+
+def verification_text(summary, locale):
+    locale = locale or i18n.DEFAULT_LOCALE
+    parts = []
+    if not summary.get("deliverable"):
+        parts.append(t(locale, "check.deliverable.no"))
+        for key in ("issues", "pages", "sources", "findings", "rechecked", "pending"):
+            if summary.get(key):
+                parts.append(f"{key}={', '.join(map(str, summary[key]))}")
+        if summary.get("current"):
+            parts.append(f"{summary.get('previous') or '?'} → {summary['current']}")
+        parts.append(t(locale, "check.review.restore"))
+    full = summary.get("fullCheck", {})
+    if full and full["status"] != "not_requested":
+        parts.append(t(locale, "check.review.full", status=full["status"], pending=", ".join(full["pending"]) or "—"))
+    return " · ".join(parts)
+
+
+def batch_verification(review_dir, manifest, item, stage, evidence):
+    if not manifest or manifest.get("format", {}).get("report") in ("video", "pptx", "docx"):
+        return None
+    sources = build_viewer.verification_sources(review_dir, manifest)
+    if sources is None:
+        result = {"status": "unknown", "deliverable": False, "issues": ["source.missing"]}
+    else:
+        report = sources["report"]
+        if not report or not build_viewer.is_html_report(report):
+            return None
+        result = safe_verification(report, sources.get("script"), manifest.get("locale"))
+    check = {"status": "not_requested", "pending": []}
+    if item.get("fullCheck") is True:
+        check = report_freshness.full_check(evidence, manifest.get("reviewId"), item["seq"], stage, result)
+        if check["status"] != "complete":
+            result.update(status="pending", deliverable=False)
+    result["fullCheck"] = check
     return result
 
 
@@ -2106,16 +2531,25 @@ def render_summary(result: dict) -> str:
     for c in result["checks"]:
         if c["status"] == "pass":
             lines.append("  ✓ " + t(loc, "check.line.pass", item=t(loc, "check.item." + c["id"])))
+            if c["id"] == "record.visual" and c["detail"]:
+                lines.append("  — " + c["detail"])
+        elif c["status"] == "not_run":
+            lines.append("  — " + c["detail"])
         elif c["status"] == "fail":
             lines.append("  ✗ " + t(loc, "check.line.fail", item=t(loc, "check.item." + c["id"]), detail=c["detail"]))
         else:
             if c["id"] == "script.pages":
                 reason = t(loc, "check.na")
+            elif c["id"] == "report.assets":
+                reason = t(loc, "check.naAssets")
             elif c["id"] == "report.navigation":
                 reason = t(loc, "check.naNav")
             else:
                 reason = t(loc, "check.naRecord")
             lines.append("  — " + t(loc, "check.line.na", item=t(loc, "check.item." + c["id"]), reason=reason))
+    for key, row in result["record"]["checklist"].items():
+        if row["status"] not in ("pass", "not_applicable", "unverified"):
+            lines.append(f"  · {t(loc, 'check.check.' + key)} ({key}) · {row['status']} {row['note']}".rstrip())
     for w in result["warnings"]:
         lines.append("  ⚠ " + w)
     lines.append(t(loc, "check.coverage.label"))
@@ -2230,7 +2664,9 @@ def render_summary(result: dict) -> str:
         oi = rec["openItems"]
         lines.append(t(loc, "check.openItems.line", n=oi["n"], blocking=oi["blocking"]))
     for d in result.get("deliverables") or []:
-        label = d.get("file") or d.get("note") or d.get("kind") or "?"
+        label = d.get("file") or d.get("requestedFile") or d.get("note") or d.get("kind") or "?"
+        if d.get("sha256"):
+            label += " @ " + d["sha256"][:12]
         lines.append(
             "  "
             + t(
@@ -2241,10 +2677,25 @@ def render_summary(result: dict) -> str:
                 powerpoint=d.get("powerpoint") or "not_run",
             )
         )
-    lines.append(t(loc, "check.deliverable.yes" if v["deliverable"] else "check.deliverable.no"))
+        if d.get("state") == "draft":
+            lines.append("  " + t(loc, "check.deck.draft"))
+        if d.get("checks"):
+            lines.append("  " + " · ".join(f"{k}={v}" for k, v in d["checks"].items()))
+        for field in ("note", "resume"):
+            if d.get(field):
+                lines.append("  " + d[field])
+    report = result["inputs"]["report"]
+    lines.append(
+        f"HTML · {report['path']} @ {report['sha256'][:12]} · "
+        + t(loc, "check.deliverable.yes" if v["deliverable"] else "check.deliverable.no")
+    )
+    lines.append(t(loc, "check.request.complete" if v["requestComplete"] else "check.request.pending"))
+    if v["deliverable"] and not v["requestComplete"]:
+        lines.append(t(loc, "check.request.partial"))
     for r in v["reasons"]:
         lines.append(f"  - {r}")
-    lines.append(t(loc, "check.next" if v["draftComplete"] else "check.next.blocked"))
+    if not v["deliverable"]:
+        lines.append(t(loc, "check.next" if v["draftComplete"] else "check.next.blocked"))
     return "\n".join(lines)
 
 
@@ -2292,7 +2743,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(render_summary(result))
-    return 1 if any(c["status"] == "fail" for c in result["checks"]) else 0
+    return 0 if result["verdict"]["programPassed"] else 1
 
 
 if __name__ == "__main__":

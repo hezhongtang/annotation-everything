@@ -8,9 +8,14 @@ function revisionRequest(action, body) {
 }
 
 const revisionLabels = {
-  unexecuted: "未执行", unknown: "需核对 · 请检查 Word 原页修订，已暂停重试",
+  unexecuted: "未执行", unknown: "需核对 · 已暂停重试，请在 Word 中检查原页修订和保存状态",
   written: "已写入当前 Word 文档 · 保存状态请在 Word 中确认"
 };
+
+function revisionLabel(op) {
+  const history = op.status === "unknown" && op.receipt ? "曾回读到本条修订，当前结果" : "";
+  return history + revisionLabels[op.status];
+}
 
 async function refreshRevisionRows(result) {
   const latest = new Map();
@@ -80,10 +85,14 @@ async function writeSelected(items) {
       if (problem) { errors.set(first.id, problem); errors.set(other.id, problem); }
     }
   }
-  binding.revisionErrors = errors;
+  binding.revisionErrors = new Map();
   if (errors.size) {
+    for (const {id} of items) {
+      const reason = errors.get(id) || "同组选项存在冲突。";
+      binding.revisionErrors.set(id, "未执行 · " + reason);
+    }
     displaySuggestions(binding.items);
-    return message([...errors].map(([id, reason]) => id + " · " + reason).join("；"));
+    return message("预检未通过，本组未执行。" + [...errors].map(([id, reason]) => id + " · " + reason).join("；"));
   }
 
   const {batch} = await revisionRequest("plan", {items: items.map(item => item.id)});
@@ -128,7 +137,7 @@ async function writeSelected(items) {
   await refreshWordList();
   binding.queuedRevisions = null;
   const observed = binding.operations.get(interruptedItem);
-  if (observed && observed.status !== "unexecuted") lastMessage = interruptedItem + " · " + revisionLabels[observed.status];
+  if (observed && observed.status !== "unexecuted") lastMessage = interruptedItem + " · " + revisionLabel(observed);
   message(lastMessage);
 }
 </script>

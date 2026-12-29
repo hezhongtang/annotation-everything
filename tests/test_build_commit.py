@@ -137,7 +137,7 @@ class PublicationTests(unittest.TestCase):
                 raise OSError(errno.ENOSPC, "synthetic disk full")
             return mkstemp(*args, **kwargs)
 
-        with mock.patch("tempfile.mkstemp", side_effect=simulate_full), self.assertRaises(OSError):
+        with mock.patch("tempfile.mkstemp", side_effect=simulate_full), self.assertRaises(build_viewer.BuildError):
             self.build()
         self.assertTrue(full)
         self.assertEqual(self.pair(), self.before)
@@ -174,7 +174,7 @@ class PublicationTests(unittest.TestCase):
         with (
             mock.patch.object(ledger, "metadata_lock", interleave),
             mock.patch.object(build_viewer, "write_private", side_effect=interrupt_writer),
-            self.assertRaises(OSError),
+            self.assertRaises(build_viewer.BuildError),
         ):
             self.build()
         self.assertTrue(changed)

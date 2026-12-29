@@ -309,13 +309,14 @@ def check_catalogs(root: Path | None = None) -> list[str]:
     if len(catalogs) != len(SUPPORTED):
         return problems
 
-    def bases(tag: str) -> dict[str, set[str]]:
+    base_fields = {}
+    for tag in SUPPORTED:
         messages = catalogs[tag]["messages"]
-        return {k: placeholders(v) for k, v in messages.items() if not _is_branch(k, messages)}
+        base_fields[tag] = {k: placeholders(v) for k, v in messages.items() if not _is_branch(k, messages)}
 
-    reference = bases(SUPPORTED[0])
+    reference = base_fields[SUPPORTED[0]]
     for tag in SUPPORTED[1:]:
-        current = bases(tag)
+        current = base_fields[tag]
         for key in sorted(set(reference) - set(current)):
             problems.append(f"{tag} 缺少消息 {key}（{SUPPORTED[0]} 里有）")
         for key in sorted(set(current) - set(reference)):
@@ -342,8 +343,8 @@ def check_catalogs(root: Path | None = None) -> list[str]:
                         problems.append(f"{tag} 的 {full} 占位符与 {head} 不一致：{sorted(want)} 对 {sorted(got)}")
         # 计数消息必须分支齐全：英文分 one / other，中文不分。少了分支会静默退化成
         # "1 annotations"，所以这里当成资源错误，而不是留给运行时发现。
-        for key in sorted(bases(tag)):
-            if "count" not in bases(tag)[key]:
+        for key in sorted(base_fields[tag]):
+            if "count" not in base_fields[tag][key]:
                 continue
             if tag == "en":
                 for suffix in _BRANCH_SUFFIXES:

@@ -83,6 +83,8 @@
 
 向后兼容的可选扩展；没有该字段的旧记录按原规则处理，不会被误读为已检查 PPTX。
 
+生成前把用户确认的必需附加件写入 `request.deliverables`，如 `[{"kind":"pptx","file":"deck.pptx","requirePowerpoint":true}]`。只要 HTML 时省略。核验器同时核对首次核验基线 `verifiedInputs.requiredFiles`，删除、改名或降级必需件都会留下缺口。尚未产出时用 `requestedFile` 对应请求文件名，保留原因和恢复条件。只有用户要求逐份实机验收时才在请求和文件行都设 `requirePowerpoint: true`。
+
 ```json
 {"kind": "pptx", "required": true, "file": "deck.pptx", "sha256": "<最终文件 sha256>",
  "pages": 12,
@@ -90,6 +92,8 @@
            "invocation": "python3 $S/pptx_build.py --deck deck.json --out deck.pptx",
            "deckSpec": "deck.json", "deckSpecSha256": "<deck 规格 sha256>"},
  "render": {"tool": "LibreOffice soffice", "version": "26.2", "notes": "pdftoppm 26.07",
+            "schema": "ae-pptx-render/1", "file": "deck.pptx", "status": "ok", "outDir": "pages",
+            "pages": [{"page": 1, "image": "page-01.png", "sha256": "<页图 sha256>"}],
             "pptxSha256": "<渲染清单中的源文件 sha256>"},
  "checks": {
    "file": {"id": "pptx.file", "status": "pass", "note": "pptx_check 全部通过", "issues": []},
@@ -98,16 +102,23 @@
                          "checked": true, "issues": []}]},
    "consistency": {"id": "pptx.consistency", "status": "pass", "note": "逐条核对数字与结论",
                    "findings": [{"claim": "收入同比增长 12%", "pages": [2]}]}},
+ "fonts": {"status":"pass", "note":"已核对环境字体及 PDF 嵌入清单"},
  "powerpoint": {"status": "not_run", "note": "本机无 PowerPoint，待 PR review 实测"},
  "openIssues": [], "note": ""}
 ```
+
+上例只展示第一页。将本轮 `pptx_render.py --json` 清单中的 `schema`、`file`、`status`、`pptxSha256`、`outDir` 和完整 `pages` 写入 `render`，补上工具信息。嵌套目录用相对报告目录的完整路径填写 `outDir`。页号、PNG 路径和摘要须与逐页看图记录一致。各页文件可同内容，不能复用同一个文件。程序核对 PNG 结构与摘要，仍须逐页查看画面。旧清单缺证时先重新渲染并检查。
+
+旧记录省略 `required` 的件按必需件处理。未命名的占位也按类型、数量与实机要求保留在 `verifiedInputs.unnamedRequired` 中，逐件补齐或经用户确认后重新核验。共用结论缺依据或复算错误时，相同错误出现在两份文件中仍阻止两件交付。仅 HTML 显示失败不影响独立达标的 PPTX。
 
 - `required`：用户明确要求的额外交付写 `true`。必需而未完成时，摘要保留整项请求缺口，但不改变 HTML 自己的可交付判定；「HTML 已可交付、PPTX 未完成」可以同时成立。
 - `build`：HTML 用内置范式、PPTX 用另一种制作工具时分别记清，不能一个笼统的方法名覆盖两种产物。缺 `tool` 或 `invocation`，核验入口判失败——只出现技能名称或一段自述不算调用证据。
 - `render.pptxSha256`：从本次渲染清单复制源 PPTX 的哈希；视觉检查声明 `pass` 时，该值必须与当前产物哈希一致。重建改变文件后，先重新渲染、复核，再更新证据；只更新产物的 `sha256` 不能沿用旧截图。
 - `checks.visual.pages[]`：逐页证据绑定到被检查的文件版本——每页带图片相对路径与 sha256；缺页、有页 `checked: false`、图片缺失或哈希不匹配、带问题却声明 pass，都判失败。
 - `checks.consistency.findings[]`：每条记录 `findings` 的结论映射到幻灯片页码；声明里的关键数字（声明文本 + 计算期望值）必须在映射页的幻灯片文本或图表数据中出现。
-- `powerpoint`：`pass`（附 `os`、`version`，有则附 `build`）/ `fail` / `not_run` / `unavailable`。未实测的文件必须如实披露该项未执行，不能宣称已在 PowerPoint 实测或兼容所有 Office/WPS 版本。
+- `powerpoint`：`pass`（附 `os`、`version`、`opened: true`、`edited: true`，有则附 `build`）/ `fail` / `not_run` / `unavailable`。未实测的文件必须如实披露该项未执行，不能宣称已在 PowerPoint 实测或兼容所有 Office/WPS 版本。
+- `fonts` 记录核对字体清单和 PDF 嵌入结果的依据。证据未知写 `status: "unknown"`。影响必要视觉确认时仅可给待验草稿。确有独立证据排除影响时写 `blocking: false` 并在 `note` 说明依据，摘要仍披露未知。
+- 文件、逐页视觉及一致性检查逐项写 `note`。文件层会重跑 `pptx_check.py` 的检查。交叉核对映射页中的 HTML 正文和幻灯片文字、图表数值，程序只识别显式数字与部分单位。请独立核对实质口径，记录映射的 `unit`、`period`、`definition` 以及 `issues`。发现差异时列出两侧位置，先核实来源，再修订相应产物。
 - `openIssues`：非空却声明 pass，核验入口判失败。
 - 每份 PPTX 独立记录；主题补写、图表修复等后续改动后更新 `sha256` 并重新核验受影响范围。
 - 记录、渲染图与产物保存在材料旁的受控位置，不进仓库或技能副本。
@@ -116,7 +127,7 @@
 
 | 情况 | PPTX 的结果与交付说明 |
 |---|---|
-| 制作工具缺失、生成失败或没有有效产物 | 未完成；`deliverables[]` 写 `{"file": null, "status": "unavailable", "note": "具体原因", "resume": "可继续的条件"}`，用户明确要求时整项请求不宣称完成 |
+| 制作工具缺失、生成失败或没有有效产物 | 未完成；`deliverables[]` 写 `{"kind":"pptx", "required":true, "requestedFile":"deck.pptx", "file": null, "status": "unavailable", "note": "具体原因", "resume": "可继续的条件"}`，用户明确要求时整项请求不宣称完成 |
 | 有有效文件，但无法渲染、缺看图能力或部分页面尚未查看 | 可保留草稿；对应检查记 `unavailable` 或 `not_run`，不能声明 PPTX 可交付 |
 | 文件、视觉或内容一致性检查失败 | 记 `fail` 与问题位置；修复并重新核验后才能通过 |
 | 所有适用检查通过且无阻塞缺口 | PPTX 可交付；同时披露实际检查范围与 PowerPoint 实测状态 |

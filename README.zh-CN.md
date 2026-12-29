@@ -38,11 +38,12 @@ README 随 `main` 分支更新；自动更新只安装正式版本标签。升�
 - **对着材料写意见**：报告与讲稿按页对照；选中文字即可引用、删除或改写，也能在报告上放点、框选区域。对应句子可提示两侧一起改。
 - **交付前核对板块导航**。多事项审阅可以要求必须有板块，还可核对数量和名称。分组不符合要求时停止构建，保留上次的审阅页面。
 - **Word 文档直接审阅**：`.docx` 不用先转 HTML，按 Word 保存的原分页和页面方向生成对照页；分页可信度与只能近似显示的结构在页面和命令行都标明；批注记录所在段落和文字位置，Word 重排后重建对照页，批注仍跟着原段落。支持的纯文字删除／替换可按批次或批注回写 `.docx`，先校验和备份，再原子替换；只读结构会说明限制。
-- **桌面 Word 原页审阅**。在支持 WordApi 1.6 的 macOS Word 中连接新建或已有的 DOCX 审阅，Mac 16.115.2 已实测开发侧载，Windows 入口待真机验收。在原页选中文字交给 Agent，可填写附言。窗格只附上勾选的 Word 批注。发表和回复批注在 Word 的「审阅 → 批注」中操作。窗格按批次显示 Agent 说明与建议。勾选建议并预检全部所选项，再在原页写为修订。重连后逐项核对 Word 原生修订。建议若与原有 Word 批注交叠，侧栏保留建议，Mac 实测原 Word 批注和回复都在。[从 skill 打开与重连](skill/annotation-everything/references/word-native.zh-CN.md) · [原型实测步骤](docs/word-taskpane-prototype.md) · [收件人验收矩阵](docs/word-recipient-acceptance.md)
+- **桌面 Word 原页审阅**。在支持 WordApi 1.6 的 macOS Word 中连接新建或已有的 DOCX 审阅，Mac 16.115.2 已实测开发侧载，Windows 入口待真机验收。在原页选中文字交给 Agent，可填写附言。窗格只附上勾选的 Word 批注。发表和回复批注在 Word 的「审阅 → 批注」中操作。窗格按批次显示 Agent 说明与建议。勾选建议并预检全部所选项，再在原页写为修订。预检冲突时整组不写。写入中途发生冲突时停止余项，重连后逐项核对原生修订与保存状态。[Office 写回与恢复](docs/verify/office-writeback.md)。建议若与原有 Word 批注交叠，侧栏保留建议，Mac 实测原 Word 批注和回复都在。[从 skill 打开与重连](skill/annotation-everything/references/word-native.zh-CN.md) · [原型实测步骤](docs/word-taskpane-prototype.md) · [收件人验收矩阵](docs/word-recipient-acceptance.md)
 - **PPT 演示文稿直接审阅**。每张幻灯片对应一页，保留原始尺寸、方向与顺序，页名优先取幻灯片标题。默认用 LibreOffice 与 Poppler 以 150 DPI 渲染。要按 PowerPoint 或 WPS 的排版审阅，可用 `--pptx-pdf` 指定导出的 PDF，此时只需 Poppler。只改 PPTX 后重建，横幅会提醒画面可能过期。macOS 上装有 Microsoft PowerPoint 时，还可在征得审阅人同意后用 `--pptx-renderer powerpoint` 由 AE 打开 PowerPoint 导出，重建时 PPTX 有变就自动重新导出，没变则复用。元素、定位与回写仍使用 PPTX。演讲者备注进入讲稿侧。幻灯片下方的「元素文本」默认折叠，全屏时隐藏。浏览器按审阅记住手动选择，隐私审阅仅保留到刷新前。点击标题展开，或点选带文字的元素直达对应文字。拖选文字后，批注保留元素身份、段落和字符偏移。点和区域使用归一化坐标，重建和重排后批注按幻灯片键跟随。图表、SmartArt、图片、组合内部和媒体等只读元素可选可批注。支持的修改经过整组预检，先存 0600 快照再原子替换。交付前仍需检查字体证据并逐页核对画面。[查看文本选择示例](docs/assets/pptx-text.zh.png)。
 - **按帧和片段审阅视频**。可以直接批注本地 MP4，也可以从 Remotion 或 HyperFrames 工程开始。把选中的意见交给接收会话，改稿后从原批注对照前后画面、分别试听片段，再逐条通过或写明理由退回。也可勾选已核对的条目批量通过，通过后不可撤销。加载失败时，点击「重新加载成片」或从批注再次跳转即可重试。[视频操作与验收记录](docs/video-acceptance.zh-CN.md)。
-- **一键交给 Agent 改稿**：批注自动保存。绑定接收会话后，显式提交这一批意见，Agent 同步修改报告和讲稿、重建对照页，并逐条记录处理结果。
+- **按批次交给 Agent 改稿**。批注自动保存。绑定接收会话并提交后，凭当前审阅、绑定、批次和阶段的[接手回执](docs/verify/review-receipts.md)确认接手。Agent 按授权改稿并逐条记录处理结果。
 - **按需要检查和复核**：可选择全量勾稽，检查数字、口径和前后表述；也可先初改再复核，或停在待复核，由审阅人决定是否定稿。
+- **核对改稿与交付**。重建会检查页面键、讲稿、导航和资源，列出需要重新定位的批注和待核验范围。HTML 达标后可以先交，尚未逐页查看的 PPTX 标为待验草稿。
 
 <p align="center"><img src="docs/assets/receiver.zh.png" alt="合成对照页，显示报告、讲稿、批注、接收会话和顶部停止审阅按钮" width="92%"><br><sub>在原文和位置上写清意见，按批次交给 Agent。图中材料均为合成样例。</sub></p>
 
@@ -157,7 +158,11 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 | `ae.py vault config [--idle-timeout 分钟] [--json]` | 查看或设置保险箱的闲置自动上锁时长，默认 30 分钟 |
 | `ae.py vault move-in <审阅>` / `move-out <审阅> --to <目录>` | 把已停止的审阅移进或移出保险箱。移出须由审阅人在可交互终端确认两次，目标须为新目录或空目录 |
 | `update.py auto` / `check` / `now` | 在 macOS/Linux 技能副本中检查正式版本并自动更新 / 只检查 / 立即检查并安装（Windows 首期跳过自动原地更新并引导改用 `ae.py upgrade`）；`auto` 由技能入口触发，最多每天一次 |
-| `verify.py plan` / `run` / `report` | 仓库根目录的统一验证入口：`plan` 解释将执行哪些组与命令，不启动测试（`plan --phase development` 还给出当前改动选测建议与回退原因）；`run` 执行并把结构化记录和原始日志写进 `.verify/`（已忽略），默认影子模式记录选测建议与完整检查的对照，并把当前仍有效的通过证据跨阶段引用给后续阶段（`--no-reuse` 强制全部重跑）；`report` 只读记录并展示证据链。组有 `unit`（完整单元）、`unit-related`（显式指定的相关单元，自动附带 `tests/test_i18n_catalog_contract.py` 的全局词典一致性契约）、`browser`（完整浏览器）、`serve-check`（服务安全自检）、`lint`（锁定 `ruff==0.17.5` 的全仓只读静态与格式检查；复现命令 `python3 verify.py _lint-runner` 依次执行 `ruff check .` 和 `ruff format --check .`，任一项失败返回 `1`）、`all`（按 `unit` → `serve-check` → `browser` 顺序执行）。字段契约见 [docs/verify/record-contract.md](docs/verify/record-contract.md)，选测策略见 [docs/verify/selection-strategy.md](docs/verify/selection-strategy.md) |
+| `verify.py plan` / `run` / `report` | 从仓库根目录查看计划、执行并记录到 `.verify/`、只读回查。`unit-related` 附带全局词典契约。`all` 依次执行 `unit`、`serve-check`、`browser`。独立 `lint` 执行全仓 Ruff 静态与格式检查。见[记录契约](docs/verify/record-contract.md)与[选测策略](docs/verify/selection-strategy.md) |
+| `verify.py report --run <ID> --gate pr` | 核对当前干净检出、24 小时时效与验收范围。在对应 CI 检出中分别用 `--gate ci`、`--gate ci-lint` 核对产品与 Lint 构件。可用 `--out-dir` 指定记录根目录 |
+| `verify.py run --group text-trial --phase development --no-reuse` | [16 类受控文本的只读试行](docs/verify/text-trial.md)。先查看同组计划。告警、例外、工具受阻与正式检查分列 |
+| `verify.py fix --baseline HEAD` / `verify.py text-gate` | 前者默认只读，按[独占声明与核对步骤](docs/verify/text-policy.md)使用 `--owned` 和 `--apply` 修复安全范围内的 Python 改动。后者要求受控范围内的非空 SVG 以 LF 结尾，其他文本规则继续试行 |
+| `python3 tools/grade_iteration.py <迭代目录>` | 仅判分。按[技能评测说明](docs/verify/skill-evidence.md)分别查看执行、自动断言与待判分范围 |
 | `build_viewer.py --report … [--script …] --out 审阅目录` | 从 HTML、DOCX、PPTX、本地 MP4 或单引擎视频工程生成对照页，文档可附讲稿。`--rebuild 审阅目录` 按上次记录的参数重新生成；`--locale auto`、`zh-CN` 或 `en` 设定界面语言，省略时新审阅保持中文，重建沿用已保存的选择 |
 | `build_viewer.py --report 演示.pptx --pptx-pdf 画面.pdf --out 演示审阅` | 用导出的 PDF 提供画面。`--rebuild 演示审阅` 沿用原 PDF，可加 `--pptx-pdf 新画面.pdf` 更换文件。页数或宽高比不符时停止构建。 |
 | `build_viewer.py --report 演示.pptx --pptx-renderer powerpoint --out 演示审阅` | macOS 上由本机 PowerPoint 导出画面（需先征得审阅人同意，会打开 PowerPoint）。`--rebuild` 沿用该来源：PPTX 变了自动重新导出，没变则复用；改回默认画面用 `--pptx-renderer libreoffice`。 |
@@ -194,6 +199,7 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 | `notes.py show` / `resolve` / `reopen` | 列出批注、标为已处理、重新打开。`show --locale` 选择阅读语言，优先于 `AE_LOCALE` 和审阅设置；`show --json` 仍导出原始值 |
 | `notes.py export` / `import` | 导出可再导入的批注摘要（Markdown 带版本与语言标记，或 JSON 结构化备份）／导入页面导出的 JSON 或 Markdown。`export --lang` 与 `show --locale` 同一套优先级，`--format json`、`--all`、`--page N`、`--out 文件` |
 | `notes.py done` / `review` / `diff` | 结束当前阶段、给出复核结论、按页查看初改改动了哪些地方；均可用 `--locale` 选择输出语言 |
+| `notes.py done REVIEW --seq N --full-check-evidence REVIEW/proof.json` | 选择全量勾稽后，提交[本阶段实际核对的页键、依据和待办](skill/annotation-everything/references/protocol.md)。收尾按实记录进度，摘要不增加已解决数 |
 | `notes.py batches` | 查看处理记录 |
 | `notes.py skills` | 查看或设置技能目录和常驻技能。`--locale` 选择输出语言，优先于 `AE_LOCALE` 和审阅设置；范围可写 `全部` / `报告` / `讲稿` / `风格优化` 或 `all` / `report` / `script` / `style` |
 | `check_pptx_fonts.py 原始.pptx [--pdf 转换后.pdf]` | PPTX 转换前后的字体核查；`--locale auto\|zh-CN\|en` 或 `AE_LOCALE` 选界面语言 |
@@ -335,13 +341,15 @@ Markdown 的第一行是格式标记（`<!-- annotation-everything export v1 lan
 - **可执行的信息密度与篇幅规则**：围绕`演示为主`、`独立阅读`、`深入审阅`组织内容，有讲稿和无讲稿时都保持正文完整可读，并记录篇幅约束属于硬上限还是参考目标、以及 `data-kind="supplement"` 补充页是否计入总数（`request.lengthSpec`）。`hard` 的单一页数表示上限，旧记录保留精确页数检查；需求内部冲突时先提醒取舍，未解决的冲突或未回答的问答项会阻止交付。
 - **具象视觉约定与任务导向导航**：将参考样张或抽象风格词转成可核对的变量、字号层级、栅格、留白与图表规则，在报告与对照页 `1280×720` Shadow DOM 渲染下实查可读性、溢出与遮挡；报告支持概览把握、按板块定位与 `结论 → 证据或补充页 → 对应分析` 的双向跳转（`href="#page-<key>"`，对照页额外支持 `data-page-ref` 兜底与「返回上一浏览页」，重排重建后仍准确）。
 - **共用验收与旧记录兼容**：外部生成技能同样遵守对齐与偏差披露约定（`record.alignment`、`report.navigation`、扩展后的 `record.length`，以及 `ae-report-record/1` 可选的 `request.alignment`、`request.qa`、`request.lengthSpec`、`deviations`）；未包含新增字段的旧记录继续兼容并如实标注未记录偏好。
-- **内置 PPTX 额外交付**：使用者要求演示文稿时，AE 随技能提供标准库制作器、文件层检查、可选工具渲染与逐页证据规则（[generation-pptx 指引](skill/annotation-everything/references/generation-pptx.zh-CN.md)）；PPTX 登记在 `ae-report-record/1` 的可选 `deliverables[]` 里，含调用依据、文件哈希、逐页渲染证据、跨格式数字一致性与如实披露的 PowerPoint 实测状态。网页版报告流程不变，审阅回写白名单不变；没有该字段的旧记录继续有效。
+- **逐件核对交付**。用 `request.deliverables` 登记必需件，在 `deliverables[]` 记录附加件的版本和证据。按 [PPTX 生成指引](skill/annotation-everything/references/generation-pptx.zh-CN.md)检查文件结构、渲染与字体、逐页画面及跨格式数字口径。要求 PowerPoint 实机兼容时，另附打开与编辑的实测结果。
 
 默认提供[报告基础样式](skill/annotation-everything/references/report-base.css)。材料读取依赖宿主实际可用的能力。Agent 登记已读、部分读取或无法读取的范围与原因，保留关键结论、数值的引用和计算口径；缺口与偏离项如实披露，全部实质材料不可读时不能宣布初稿完成。报告、所需讲稿与 `report-record.json` 核验记录保存在受控材料位置，记录契约和操作步骤见生成指引。
 
 新生成的报告在核验记录里写一两句 `summary`，供总览识别。字段可选，旧记录仍合法；没有摘要时，总览显示「（无摘要）」和封面页标题。摘要不替代报告核验结论，写法见[生成指引第 4 步「写核验记录」](skill/annotation-everything/references/generation.zh-CN.md)。
 
-「初稿生成完成」与「报告可交付」分别判定：内容可读、结构完整、可审阅且缺口已披露，可以形成初稿；可交付还须通过程序检查和内容、结构、视觉核验，影响核心结论的缺口会阻止交付验收。`report_check.py` 提供结构化结果与可读摘要，只执行确定规则；内容判断与逐页视觉检查由 Agent 实际执行，未执行、无法执行或过期的结果不计为通过。已有报告没有核验记录时仍可直接审阅，无需补建；带记录的报告改稿后维护受影响的核验信息，报告质量判定与批注处理状态分别保留。
+重复页面键或严格板块检查失败会阻止重建，保留旧对照页和清单。补齐已声明的讲稿、修复断链和缺失资源，再核对受影响的批注。已有报告无需补造记录即可审阅。旧记录缺版本依据、只更新摘要或仅写 `checked` 时，仍须补验。查看 `report_check.py --json` 的 `record.currentInputs` 与 `record.impact`，按[改稿流程](skill/annotation-everything/references/workflow.zh-CN.md)维护 `verifiedInputs` 和各项证据。
+
+核验结果 `verdict` 分列程序检查 `programPassed`、初稿 `draftComplete`、HTML 可交付 `deliverable` 和整项完成 `requestComplete`。Agent 须独立核对来源，并逐页查看独立 HTML 和对照页。批次可按实际进度收尾，所有必需件达标后才可报告整项完成。
 
 ### 语言与 Agent 操作指引
 
@@ -403,6 +411,7 @@ python ae.py doctor --target "D:\AgentSkills" --json
 - 更新只替换技能副本，保留指向它的软链接、审阅台账与审阅目录，不修改来源仓库的检出。正式版本的本地来源通常保存在 `${XDG_DATA_HOME:-~/.local/share}/annotation-everything/updates/`，若与技能副本重叠则存到副本旁的独立目录；这些文件供后续体检、修复和更新使用，不要在仍使用该副本时删除。首次获得更新功能仍需先用包含此功能的版本运行一次 `ae.py install`。升级已有审阅时，停止旧服务、重建对照页、启动新服务并刷新浏览器。
 - 更新需要 Git、来源仓库的访问权限、本机进程枚举权限，以及文件系统支持原子目录交换（macOS 的 `renamex_np`，或 Linux C 库提供的 `renameat2`）。受限环境无法确认或交换时会提示并保留当前版本；可在具备权限的终端手动运行 `update.py now`。成功切换后，旧副本保留在技能目录根下的 `.ae-update-*` 中，便于找回切换期间的并发改动。
 - 体检逐项给出「通过 / 警告 / 失败」；失败项附修复或排障命令。退出码 0 表示全部通过或只有警告，1 表示有失败项，2 表示命令自身出错（`doctor --json` 输出 `error`）。开发环境类别仅在当前工作目录位于来源仓库内时出现。
+- 对目标目录运行 `ae.py doctor --json`，核对 `skill-copy-present`、`skill-copy-source`、`skill-copy-sync` 和 `skill-copy-version`。四项均通过后，再核对副本内 `.install-record.json` 的 `commit` 与拟交接提交。自动更新后，来源可能是独立的正式版检出。参见[副本、警告与实机核验](docs/verify/skill-evidence.md)。
 - **界面语言**：`ae.py`、`serve.py`（`serve` / `status` / `stop` / `list` / `forget` / `check` / `overview`）、`notes.py`、`check_pptx_fonts.py` 都支持 `--locale auto|zh-CN|en`（写在子命令前后都认）和环境变量 `AE_LOCALE`；生成器的帮助、结果与资源诊断也按显式 `--locale`、`AE_LOCALE`、已保存审阅配置的顺序选语言。优先级是显式参数、`AE_LOCALE`，两者都没有则中文；只有 `auto` 才读 `LC_ALL` / `LC_MESSAGES` / `LANG`。`serve.py serve`、`serve.py status` 和 `serve.py stop` 在目录解析出来后还会回落到那份审阅里保存的 `locale`；`list` / `forget` / `check` / `overview` 不对应单份审阅，只认前两级。语言选择非法时命令以退出码 2 停下并说明原因，不改动任何状态。帮助、参数说明、缺参、非法值和命令失败都用同一种语言；来源路径、命令、字体名、技能名与系统原始错误保持原文。
 - **机器判定与人读文案分开**：`doctor --json` 的 `category`、`level`、`code` 和 `summary` 是旧消费者在读的判定字段，恒为中文、不随语言改值；新增的语言无关判定信息是每项的 `status`（`pass` / `warn` / `fail`）和 `category_id`（`install` / `tools` / `dev` / `runtime`），以及顶层的 `schema`（结构版本）和 `locale`（`message` 用的是哪种语言）。新消费者比较 `status` / `category_id` 即可，不必比较本地化标签；`message`、`fix_command` 里的人读文案按语言变。`serve.py` 的拒绝与错误同理：HTTP 状态和原因代码（`bad-host`、`cross-site`、`bad-origin`、`no-origin`、`bad-content-type`、`chunked`、`bad-length`、`too-large`、`bad-json`、`not-found`、`preflight`、`no-index`、`no-note`、`server-error`、`review-mismatch`、`no-api`）不随语言变，说明按服务启动时定的语言输出；未知错误只说明类型与恢复动作，不回显请求内容。
 - `repair` 里删除台账失效记录（`--forget-stale`）、结束残留服务（`--stop-orphans`）、把实目录副本换成软链接（`--replace-with-links`）是破坏性操作，要显式加参数；`--dry-run` 只看计划不动手。计划与执行报告都写清楚「本次未执行」，翻译后的提示不弱化后果。
@@ -569,6 +578,7 @@ skill/annotation-everything/       技能本体，安装时整体复制
 │   ├── pptx_check.py              生成类 PPTX 的文件层检查：部件、关系、版式、图表结构与章节
 │   ├── pptx_render.py             经可选 LibreOffice/poppler 把 PPTX 渲染成逐页 PNG，并写带哈希的渲染清单
 │   ├── report_check.py            报告产物核验：确定规则、覆盖与交付判定
+│   ├── report_freshness.py        输入指纹、受影响页与改稿复验依据
 │   ├── i18n.py                    读取共享词典，并按所选语言插值；持进程级的界面语言状态（入口设置一次，各模块共用）；命令行共用的语言样板（取 --locale、翻译 argparse 报错、报告非法语言）
 │   ├── update.py                  检查正式版本并更新技能副本
 │   ├── content_manifest.py        记录技能副本的文件、目录和链接指纹
@@ -595,6 +605,11 @@ skill/annotation-everything/       技能本体，安装时整体复制
 └── evals/                         技能评测用例，含生成、核验与改稿（供 skill-creator 使用）
 ae.py                             统一管理命令：install 安装技能副本，upgrade 手动升级，doctor 体检，repair 修复，uninstall 卸载，vault 管理 macOS 保险箱
 verify.py                         统一验证入口：plan 解释范围，run 执行并记录，report 只读记录
+verify_fix.py                     预览改动、校验独占范围与 Python 修复结果
+verify_text.py                    受控文本分类、只读试行与逐项证据
+verify_text_web.py                模板、窗格、脚本与文档检查
+verify_text_config.py             配置、词典、工作流、Shell 与 Git 检查
+verify_text_policy.py             规则启用、存量比对与复发判定
 verify_selection.py               阶段选测与影子对照策略：版本化映射、保守回退与遗漏对照
 verify_evidence.py                证据复用策略：同输入同环境且当前有效的通过记录跨阶段引用
 verify_report.py                  持续效率报告、同环境分组、有界回顾与去重
@@ -608,10 +623,17 @@ fixtures/pptx/                     合成 PPTX 样例生成器（多页、跨 ru
 fixtures/video/                    可复现的 Remotion 与 HyperFrames 工程，含画面和声音变化
 fixtures/show-baseline/            notes.py show 中英输出的逐字基线（合成数据）
 fixtures/verify-doc-allowlist.json  文档门禁路径与依赖契约的合成数据
+fixtures/verify-text-bytes.json    受保护的许可、快照与逐字基准清单
 fixtures/external-report-skill/    合成外部生成技能，测试外部产物走同一验收
 fixtures/external-report-skill-lite/ 合成外部生成技能的精简变体，验证缺依据时如实列为缺口
 tests/                             单元测试和浏览器端到端测试
 tests/test_report_alignment.py     初稿九维度对齐、信息密度与篇幅、视觉与任务导向导航契约
+tests/test_build_integrity.py      构建与重建的输出保护、资源与定位
+tests/report_inputs.py             合成核验记录和输入
+tests/test_report_freshness.py     改稿后的核验失效、部分复查与恢复
+tests/test_verify_text*.py         分类、专项试行与规则启用
+tests/test_verify_fix.py           独占范围、写入保护与二次格式化
+tests/test_grade_iteration.py      技能评测的执行证据、自动断言与待判分
 tests/test_section_requirements.py 新建与重建时的板块检查、页面导航和兼容性
 tests/test_docx_review.py          DOCX 渲染、分页、不可信输入与集成回归
 tests/test_docx_anchor.py          DOCX 批注段落定位、重建重映射、show 与导出
@@ -636,12 +658,16 @@ tests/e2e_servers.py                端到端测试的服务起停与中断后�
 tools/
 ├── setup-dev.sh                   启用仓库自带的 git 钩子并配置 blame.ignoreRevsFile
 ├── collect_verify_history.py      只读 GitHub 上已有的验证构件与合并事件，不启动测试
-├── grade_iteration.py             给一轮技能评测打分，写出每次运行的 grading.json
+├── grade_iteration.py             分列技能评测执行与断言结果，写入 grading.json
+├── text-web/                      Web 试行解析器和锁定依赖，仅开发与 CI 使用
 ├── release.py                     CI 通过后打版本标签、补全 Release 并关闭里程碑
 └── git-hooks/                     拒绝在 main 上提交、推送到 main、删除 main
 .github/                           CI、issue 模板和 PR 模板
+.github/workflows/text-trial.yml   独立文本试行与脱敏构件
 docs/                              架构决策记录（ADR）、Agent 协作约定、README 配图
 docs/verify/                       验证记录字段契约、统一入口接入说明与浏览器场景注册
+docs/verify/quality-matrix.md      验收场景、检查编号、入口与待验范围
+docs/verify/text-baseline.json     首次只读盘点存量
 LICENSE、NOTICE                    Apache-2.0 许可证与归属声明
 SECURITY.md                        漏洞报告方式与安全范围
 GLOSSARY.md                        术语表
@@ -658,11 +684,15 @@ git config --local --replace-all blame.ignoreRevsFile .git-blame-ignore-revs '^[
 
 关联工作树共享这项配置。切换到缺少清单的旧版本后，可在该工作树运行 `git blame --no-ignore-revs-file -- verify.py` 查看完整归属。要查看指定提交中的某一行，可用同一个选项，例如 `git blame --no-ignore-revs-file -L 622,622 41ec733e -- verify.py`。
 
-采用两阶段流程：issue 实现阶段只做直接相关的快速单元测试（单次反馈目标 60 秒）、已配置的 Lint 与格式检查，完成后开 PR 并交接。用户手动调用 agents 后，再做全量代码审查、完整单元、服务安全自检和完整浏览器验证；全量审查、验证与 CI 全部通过后才能合并，PR 验收查看 Linux Python 3.12 产品测试（`单元测试与服务安全自检（Python 3.12）`，`protect-main` 唯一要求的必需检查）和独立的 `Lint 静态检查`（`--group lint`，构件名 `verify-lint`）两项结果。Windows 与 Python 3.9 CI 已暂停，Ruff 兼容目标为 `py39`。Windows 的 `browser` 检查（`tests/e2e_browser.py`，默认 `chrome`，支持 `AE_E2E_BROWSER_CHANNEL=msedge` 验证 Edge）与真实宿主 Agent 交互验收在真实 Windows 11 桌面完成。
+实现阶段只做直接相关的快速单元（首反馈目标 60 秒）、Lint 和格式检查，开 PR 后交接。用户发起 PR review 后，审查者在最新提交完成全量审查和适用的本地验收。参见[质量门禁验收索引](docs/verify/quality-matrix.md)。
+
+`protect-main` 要求 GitHub Actions 的 `单元测试与服务安全自检（Python 3.12）` 和 `Lint 静态检查`（`verify-lint` 构件）两项成功。合并前按[生效规则和回读步骤](docs/verify/github-checks.md)核对 PR 源提交与 CI 检出。文本试行独立报告。Windows 与 Python 3.9 CI 已暂停，Ruff 兼容目标为 `py39`。Windows 的 `browser` 检查（`tests/e2e_browser.py`，默认 `chrome`，支持 `AE_E2E_BROWSER_CHANNEL=msedge` 验证 Edge）与真实宿主 Agent 交互验收在真实 Windows 11 桌面完成。
 
 Lint 与格式检查使用 `pyproject.toml` 锁定的 Ruff `0.17.5`。先运行 `python3 verify.py plan --group lint --phase development`。如果「本次将执行」只列出 `lint`，运行 `python3 verify.py run --group lint --phase development` 执行全仓只读检查并记录结果。如果效率守卫加入了产品测试，将本次扩大的检查移交 PR review。
 
-计划和验证记录中的复现命令为 `python3 verify.py _lint-runner`。它依次执行 `ruff check .` 和 `ruff format --check .`，任一项失败时返回 `1`。写入式格式化和自动修复限于本次改动文件，分别使用 `uv tool run --from ruff==0.17.5 ruff format <文件...>` 和 `uv tool run --from ruff==0.17.5 ruff check --fix <文件...>`。`git diff --check` 单列为空白检查。运行时只使用 Python 标准库，类型检查仍未配置。快速检查范围、纯文档改动、慢项移交及证据要求见 [AGENTS.md](AGENTS.md#开发与-pr-review) 与[验证接入说明](docs/verify/onboarding.md)。
+计划和验证记录中的复现命令为 `python3 verify.py _lint-runner`。它依次执行 `ruff check .` 和 `ruff format --check .`，任一项失败时返回 `1`。用 `python3 verify.py report --run <ID>` 核对两步的启动状态、退出码和耗时。uv 缓存权限受限时可用临时缓存自动重试一次，持续受阻的步骤保持待验。按[安全修复流程](docs/verify/text-policy.md)仅处理本次独占且能证明等价的改动。混合编辑只提示，修复后复核差异并重跑检查。`git diff --check` 单列为空白检查。运行时只使用 Python 标准库，类型检查仍未配置。快速检查范围、纯文档改动、慢项移交及证据要求见 [AGENTS.md](AGENTS.md#开发与-pr-review) 与[验证接入说明](docs/verify/onboarding.md)。
+
+独立试行前，按 [Web](docs/verify/text-web.md) 与[配置检查](docs/verify/text-config.md)准备开发工具。Web 依赖使用 `npm ci --ignore-scripts --no-audit --no-fund --prefix tools/text-web`。仅当 `python3 verify.py plan --group text-trial --phase development` 只列出该组时才单独执行。查看 [text-trial.json 的覆盖与诊断](docs/verify/text-trial.md)。使用 AE 无需安装试行工具。
 
 ```bash
 python3 verify.py plan                                            # 统一验证入口：解释将执行哪些组与命令
@@ -686,13 +716,17 @@ uv run --no-project --with playwright python tests/e2e_browser.py --list        
 uv run --no-project --with playwright python tests/e2e_browser.py --only skill-i18n # 只跑选定的浏览器场景（逗号分隔、去重；--delivery-only 等旧参数保留为别名）
 ```
 
-`verify.py` 是统一验证入口：`plan` 解释范围，`run` 执行并把结构化记录和原始日志写进 `.verify/`（已被忽略），`report` 只读记录。输入指纹包含有效输入文件的完整内容；文本与 JSON 报告保留原测试结果，并显示当前校验后的证据可用性。记录还含提交与基线、环境和逐用例耗时，字段契约见 [docs/verify/record-contract.md](docs/verify/record-contract.md)，接入说明见 [docs/verify/onboarding.md](docs/verify/onboarding.md)。纯文档 PR 的全部差异都在内置文档允许列表内时，`run --group all --phase pr` 记录产品测试不适用，由 CI 兜底；其他 PR 仍实际执行全量。其余阶段保留影子模式；原来的直接命令继续有效，完整执行的成功 / 失败退出码语义一致。空集合与全跳过不算通过，新入口返回 1。同机多个工作区并行验证时，资源敏感的组（完整单元、完整浏览器、敏感模块直跑）按共享资源自动互斥排队：跨 worktree 与独立 checkout 生效，锁等待单独计时、超时不算通过，纯逻辑组不受影响；详见[同机资源隔离协议](docs/verify/isolation.md)。
+验证记录保留提交、基线、完整输入指纹、环境和逐用例耗时。报告保留原结果，另列当前证据是否有效。仅当全部有效差异限于双语 README 和 `docs/assets/`、基线和内置策略可信且没有回退或守卫扩项时，`run --group all --phase pr` 才可将本地产品组记为 `not_applicable`。其他 PR 实际执行全量。CI 与 Lint 始终要验。空集合与全跳过均返回 1。
+
+完整单元、完整浏览器与敏感模块直跑在同一台机器上共享资源锁，跨 worktree 和独立检出生效。锁等待与持锁分别计时，等待超时保留未完成。纯逻辑组不受影响。验收服务自检时对照逐条结果、汇总和退出码。详见[同机资源隔离协议](docs/verify/isolation.md)。
 
 验证组内部最多使用 3 个独立进程。敏感单元模块、执行器测试和未分类的新模块仍在原验证进程串行执行，只有显式允许的模块才并行；完整浏览器场景分别使用独立浏览器、合成 HOME、台账与技能目录。整组继续持有原有资源锁，不会与其他工作区的敏感验证重叠。`AE_VERIFY_SERIAL=1` 恢复串行；执行方式进入环境记录，失败与未完成结果不会被后续成功覆盖。边界与回退见 [docs/verify/parallel-execution.md](docs/verify/parallel-execution.md)。
 
 阶段选测与影子对照默认开启：`run` 依据版本化的映射（`verify_selection.py`）记录「当前改动建议跑什么」，除符合内置文档允许列表的 PR 豁免外，实际执行仍是请求的组；结束时把建议范围与实际结果并列对照，完整检查发现而建议范围没覆盖的失败保留为候选遗漏并归因。未知路径、坏基线、损坏规则、测试清单缺口和策略自身变化一律建议回退完整检查并解释原因。CLI 的 `issue` 标签用于需求阶段，不自动启动测试；issue 实现用 `development` 记录快速单元，全量回退要求移交 PR review。若效率守卫要求扩大实际范围，快速阶段只读计划，不绕过守卫。策略、回退情形与对照样本见 [docs/verify/selection-strategy.md](docs/verify/selection-strategy.md)。
 
-有效验证证据跨阶段引用（`verify_evidence.py`，判定从紧）：同一逻辑工作会话内，同输入指纹、同环境、请求范围被已验证范围覆盖，且来源记录当前校验后仍可作为通过证据、未超 24 小时保鲜窗口、版本一致时，`run` 在 `issue` / `development` / `review` / `manual` 阶段直接引用已有结果。会话身份只保存摘要，优先使用 `AE_VERIFY_SESSION`，其次继承 `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID`；无法确认身份时实际执行，终端设置方式见[接入说明](docs/verify/onboarding.md)。报告列出来源 run、指纹、范围、环境与理由（差异被证明仅在文档允许列表内时不算输入变化；覆盖映射下停用该放宽）；依赖宿主机状态的组（完整单元、完整浏览器、敏感模块直跑）指纹相同也不复用，`pr` / `ci` 门禁阶段不复用（纯文档 PR 的产品测试不适用，其余门禁实际执行），点名到类 / 用例的补测不复用。被引用的组显示为「引用已有验证」，不重复计入通过数量；来源被篡改、超期或失效时，完整性和影子结论同步降级为不可用。`--no-reuse` 强制全部重跑。
+同一工作会话内，`issue`、`development`、`review` 和 `manual` 阶段可引用 24 小时内的有效证据。复用要求基线、输入指纹、环境与策略版本一致，且原检查覆盖本次范围。仅产品测试可按内置策略忽略允许列表内的文档差异，Lint 始终要求完整指纹一致。只保存会话标识摘要，依次采用 `AE_VERIFY_SESSION`、`CODEX_THREAD_ID`、`CLAUDE_SESSION_ID`。终端设置见[接入说明](docs/verify/onboarding.md)。
+
+无法确认会话、依赖宿主状态、点名类或用例的补测以及 `pr`、`ci` 门禁均不复用。报告列出引用来源、范围和理由，引用不重复计数。来源损坏、过期或失效时，相应证据与影子结论同步失效。`--no-reuse` 强制实际执行。
 
 持续效率报告：自动更新耗时、重复执行、证据引用与失败候选；只读历史用 `python3 verify.py report --efficiency`，重建衍生归档用 `--rebuild`，不启动产品测试。比较、周期回顾、CI 缺口与策略维护见 [docs/verify/efficiency.md](docs/verify/efficiency.md)。工程提效的覆盖对照、性能样本和合成原始证据见[总验收记录](docs/verify/final-acceptance.md)。
 

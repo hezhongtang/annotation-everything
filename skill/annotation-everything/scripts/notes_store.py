@@ -320,7 +320,7 @@ def _atomic_write(path: Path, text: str) -> None:
 def append_private(path: Path, line: str) -> None:
     """追加一行；文件不存在时以 0600 新建。"""
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+    with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as fh:
         fh.write(line if line.endswith("\n") else line + "\n")
 
 
@@ -2850,6 +2850,7 @@ def handoff_done(
     by: str = "agent",
     mode: str | None = None,
     accept_rest: bool = False,
+    full_check_evidence: dict | None = None,
     authorize: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """收尾当前阶段。不给 seq 时取最近一个处理中（初改中 / 复核中）的，没有就取最近一个等待接收的。
@@ -2977,6 +2978,12 @@ def handoff_done(
             )
         else:
             raise HandoffError(f"第 {n_seq} 批已经定稿了", code="already-done", seq=n_seq)
+        if not is_video:
+            import report_check
+
+            verification = report_check.batch_verification(review_dir, manifest, item, e["stage"], full_check_evidence)
+            if verification:
+                e["verification"] = verification
         if to == "done":
             if len(document_drafts) == len(mine):
                 _finish(item, notes, items, by, summary)
@@ -5114,6 +5121,7 @@ def remap_pages(
     ambiguous: set[str] | None = None,
     docx: dict[str, Any] | None = None,
     pptx: dict[str, Any] | None = None,
+    unchanged_unkeyed: dict[int, str] | None = None,
     *,
     on_written: Callable[[], None] | None = None,
     already_locked: bool = False,
@@ -5149,6 +5157,21 @@ def remap_pages(
                 changed = _remap_docx(n, docx, new_titles, result) or changed
                 continue
             page = int(n.get("page", 0) or 0)
+            if unchanged_unkeyed is not None:
+                # 旧清单有重键、批注与旧页矛盾，或仅有页码且内容发生变化。不得在下次重建时自动认领。
+                saved = n.get("key")
+                old_key = old_keys.get(page)
+                expected = old_key or unchanged_unkeyed.get(page)
+                if n.get("orphan") or old_key in ambiguous or not expected or (saved and saved != expected):
+                    if not n.get("orphan"):
+                        n["orphan"] = True
+                        changed = True
+                    result["orphans"].append(
+                        {"id": n.get("id"), "page": page, "key": saved, "reason": "uncertain-page"}
+                    )
+                    continue
+                if not old_key:
+                    continue  # 只确认原位未变，不能用页码或 id 派生键跨页迁移。
             if not n.get("key") and page in old_keys:
                 n["key"] = old_keys[page]
                 result["keyed"] += 1

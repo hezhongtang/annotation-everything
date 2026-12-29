@@ -151,6 +151,24 @@ def document_references(root: Path, prefixes: list) -> list:
 
 
 class DocumentationAllowlistTests(unittest.TestCase):
+    def test_published_allowlist_matches_selection_and_reuse(self):
+        import verify_evidence
+
+        expected = FIXTURE["legacy_allowlist"] + FIXTURE["audited_paths"]
+        self.assertEqual([item.prefix for item in verify_selection.DOC_ALLOWLIST], expected)
+        for name in ("onboarding.md", "selection-strategy.md"):
+            text = (ROOT / "docs" / "verify" / name).read_text(encoding="utf-8")
+            declarations = re.findall(r"^- `DOC_ALLOWLIST`[^：\n]*：([^。\n]+)。", text, re.MULTILINE)
+            self.assertEqual(declarations, ["、".join(f"`{path}`" for path in expected)], name)
+        for path in (*expected, *FIXTURE["probe_prefixes"]):
+            probe = path + "synthetic.md" if path.endswith("/") else path
+            self.assertEqual(verify_evidence.doc_exempt_path(probe), path in expected, probe)
+        self.assertFalse(verify_evidence.doc_exempt_path("docs/assets/../private.md"))
+        self.assertTrue(verify_evidence.doc_exempt_path("docs/assets/example.png"))
+        for path in ("docs/assets/banner.zh.svg", "docs/assets/nested/new.SVG"):
+            self.assertIsNone(verify_selection.allowlist_category(path))
+            self.assertFalse(verify_evidence.doc_exempt_path(path))
+
     def test_optional_empty_ast_fields_do_not_invalidate_an_audited_scope(self):
         scope = ast.parse("def synthetic(): pass").body[0]
         original = function_digest(scope)

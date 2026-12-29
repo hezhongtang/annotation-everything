@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -46,24 +47,27 @@ while index < len(args):
         index += 2
     else:
         break
+if args[:3] == ["tool", "run", "--from"] and args[index] == "python":
+    import json
+    from pathlib import Path
+
+    cache = os.environ.get("SYNTH_UV_CACHE")
+    if cache == "denied" or (cache == "once" and os.environ.get("UV_CACHE_DIR") == "denied"):
+        print("error: Failed to initialize cache at <cache>", file=sys.stderr)
+        print("  Caused by: Permission denied (os error 13)", file=sys.stderr)
+        sys.exit(2)
+    if cache == "other":
+        print("error: cannot resolve tool", file=sys.stderr)
+        sys.exit(2)
+    path = Path(__file__).with_name("ruff.cmd" if os.name == "nt" else "ruff")
+    if cache == "fake_success":
+        print("2/2 通过")
+    else:
+        version = "0.0.0" if cache == "wrong_version" else args[3].split("==")[1]
+        print(json.dumps([version, str(path)]))
+    sys.exit(0)
 if args[index] == "python":
     args[index] = sys.executable
-if args[index] == "ruff" and args[index + 1 : index + 2] == ["check"]:
-    failed = int(os.environ.get("SYNTH_RUFF_CHECK_FAILED", os.environ.get("SYNTH_RUFF_FAILED", "0")))
-    if failed:
-        print("synth.py:1:1: F401 合成未使用的导入")
-        print("Found %d error." % failed)
-    else:
-        print("All checks passed!")
-    sys.exit(1 if failed else 0)
-if args[index] == "ruff" and args[index + 1 : index + 3] == ["format", "--check"]:
-    failed = int(os.environ.get("SYNTH_RUFF_FORMAT_FAILED", "0"))
-    if failed:
-        print("Would reformat: synth.py")
-        print("%d file would be reformatted" % failed)
-    else:
-        print("1 file already formatted")
-    sys.exit(1 if failed else 0)
 if os.name == "nt":
     for name in ("SIGINT", "SIGBREAK"):
         sig = getattr(signal, name, None)
@@ -77,7 +81,33 @@ if os.name == "nt":
 os.execvp(args[index], args[index:])
 """
 
-# 合成服务安全自检：只打印与真自检相同的摘要行，退出码由 SYNTH_SERVE_FAILED 决定
+RUFF_STUB = """#!/usr/bin/env python3
+import os
+import sys
+
+args = sys.argv[1:]
+if os.environ.get("SYNTH_RUFF_ERROR") == args[0]:
+    sys.exit(2)
+if args == ["check", "."]:
+    failed = int(os.environ.get("SYNTH_RUFF_CHECK_FAILED", os.environ.get("SYNTH_RUFF_FAILED", "0")))
+    if failed:
+        print("synth.py:1:1: F401 合成未使用的导入")
+        print("Found %d error." % failed)
+    else:
+        print("All checks passed!")
+    sys.exit(1 if failed else 0)
+if args == ["format", "--check", "."]:
+    failed = int(os.environ.get("SYNTH_RUFF_FORMAT_FAILED", "0"))
+    if failed:
+        print("Would reformat: synth.py")
+        print("%d file would be reformatted" % failed)
+    else:
+        print("1 file already formatted")
+    sys.exit(1 if failed else 0)
+sys.exit(64)
+"""
+
+# 合成服务安全自检：输出与真自检一致的逐项判定和摘要，退出码由 SYNTH_SERVE_FAILED 决定
 SERVE_STUB = """#!/usr/bin/env python3
 import os
 import sys
@@ -85,9 +115,9 @@ import sys
 total = int(os.environ.get("SYNTH_SERVE_TOTAL", "3"))
 failed = int(os.environ.get("SYNTH_SERVE_FAILED", "0"))
 for index in range(total - failed):
-    print("通过  合成自检项 %d" % index)
+    print("PASS  合成自检项 %d" % index)
 for index in range(failed):
-    print("失败  合成自检项 %d" % (total - failed + index))
+    print("FAIL  合成自检项 %d" % (total - failed + index))
 print("\\n%d/%d 通过" % (total - failed, total))
 sys.exit(1 if failed else 0)
 """
@@ -212,7 +242,10 @@ class SynthRepo:
         (self.path / "skill" / "annotation-everything" / "scripts").mkdir(parents=True)
         (self.path / "bin").mkdir(parents=True)
         self.write("bin/uv", UV_STUB, executable=True)
+        self.write("bin/ruff", RUFF_STUB, executable=True)
         if os.name == "nt":
+            self.write("bin/ruff_stub.py", RUFF_STUB)
+            self.write("bin/ruff.cmd", f'@echo off\r\n"{sys.executable}" "%~dp0ruff_stub.py" %*\r\n')
             self.write("bin/uv_stub.py", UV_STUB)
             self.write("bin/uv.cmd", f'@echo off\r\n"{sys.executable}" "%~dp0uv_stub.py" %*\r\n')
         self.write(".gitignore", ".verify/\n__pycache__/\n*.pyc\n*.log\n")
@@ -332,11 +365,149 @@ class VerifyEntryTestCase(unittest.TestCase):
         self.repo.write("tests/test_synth.py", body)
 
 
+class TextTrialEntryTests(VerifyEntryTestCase):
+    def test_trial_plan_announces_fresh_execution(self):
+        plan = self.repo.run_verify("plan", "text-trial", "--phase", "development", "--json")
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertTrue(json.loads(plan.stdout)["no_reuse"])
+
+    def prepare_trial(self):
+        for rel in ("verify_text.py", "verify_text_policy.py"):
+            self.repo.write(rel, (ROOT / rel).read_text(encoding="utf-8"))
+        self.repo.write("skill/annotation-everything/NOTICE", "sample\n")
+        self.repo.write(
+            "fixtures/verify-text-bytes.json",
+            json.dumps({"skill/annotation-everything/NOTICE": hashlib.sha256(b"sample\n").hexdigest()}) + "\n",
+        )
+        for name, kind in [("web", "markdown"), ("config", "json")]:
+            self.repo.write(
+                f"verify_text_{name}.py",
+                f"""
+VERSION="example-1"
+KINDS={{{kind!r}}}
+def check(path,text,files,root):
+    return []
+""",
+            )
+        self.repo.git("add", "verify_text_web.py", "verify_text_config.py", "fixtures", "skill")
+        self.repo.write("bin/.gitignore", "*\n")  # 合成工具不属于待检源码
+        self.repo.write(
+            "bin/ruff",
+            RUFF_STUB.replace("sys.exit(64)", 'if "--output-format=json" in args: print("[]")'),
+            executable=True,
+        )
+
+    def trial(self, expected):
+        proc = self.repo.run_verify("run", "text-trial", "--phase", "development")
+        self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+        folder = self.repo.artifact_dir / "runs" / self.repo.latest_run_id()
+        result = json.loads((folder / "text-trial.json").read_bytes())
+        self.assertEqual(result["complete"], expected == 0)
+        return result
+
+    def test_trial_counts_markdown_python_fences_for_ruff_format_only(self):
+        self.prepare_trial()
+        self.repo.write("docs/guide.md", "~~~Python\nx= 1\n~~~\n\n```` py\ny= 2\n````\n")
+        self.repo.write("docs/example.md", "~~~~md\n```python\nx= 1\n```\n~~~~\n")
+        self.repo.write("docs/regular.md", "```python\nx= 3\n```\n")
+        self.repo.git("add", "docs")
+        report = self.trial(0)
+        steps = {r["step"]: r for r in report["steps"] if r["tool"] == "ruff"}
+        count = report["coverage"]["python"]["executed"]
+        self.assertEqual(steps["check"]["files"], count)
+        self.assertEqual(steps["format"]["files"], count + 2)
+        rows = {row["path"]: row["fragments"] for row in report["files"] if row.get("kind") == "markdown"}
+        self.assertEqual(rows["docs/guide.md"], [{"kind": "python", "line": 1}, {"kind": "python", "line": 5}])
+        self.assertEqual(rows["docs/example.md"], [])
+
+    def test_trial_needs_the_modules_it_registers(self):
+        self.prepare_trial()
+        self.repo.write("page.html", "<p>example</p>\n")
+        self.repo.git("add", "page.html")
+        path = "verify_text_web.py"
+        self.repo.git("rm", "--cached", "-f", path)
+        failed = self.trial(1)
+        self.assertTrue(any(i["path"] == "page.html" and i["severity"] == "blocked" for i in failed["issues"]))
+        self.assertEqual(next(s for s in failed["steps"] if s["tool"] == "verify_text_web")["files"], 0)
+        self.repo.git("add", path)
+        self.trial(0)
+
+    def test_trial_protected_inventory_detects_removed_unreadable_and_excluded_files(self):
+        self.prepare_trial()
+        name = "skill/annotation-everything/NOTICE"
+        self.repo.git("rm", "--cached", "-f", name)
+        removed = self.trial(1)
+        self.assertIn("protected.missing", {row["rule"] for row in removed["issues"]})
+        self.repo.git("add", name)
+        (self.repo.path / name).write_bytes(b"\xff")
+        unreadable = self.trial(1)
+        self.assertIn("protected.unreadable", {row["rule"] for row in unreadable["issues"]})
+        self.repo.write(".gitignore", name + "\n")
+        self.repo.write(name, "private_content")
+        excluded = self.trial(1)
+        self.assertIn("protected.excluded", {row["rule"] for row in excluded["issues"]})
+        self.assertNotIn("private_content", json.dumps(excluded))
+        self.assertNotIn(name, json.dumps(excluded))
+        self.repo.write(".gitignore", ".verify/\n*.log\n")
+        self.repo.write(name, "sample\n")
+        self.trial(0)
+
+    def test_mixed_trial_reruns_even_when_lint_can_reuse(self):
+        self.prepare_trial()
+        args = ["run", "--group", "lint", "--group", "text-trial", "--phase", "development", "--json"]
+        first = self.repo.run_verify(*args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.repo.run_verify(*args)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        record = json.loads(second.stdout)
+        self.assertEqual([item["outcome"] for item in record["groups"]], ["reused", "passed"])
+        self.assertTrue((self.repo.artifact_dir / "runs" / record["run_id"] / "text-trial.json").is_file())
+        report = self.repo.run_verify("report", "--latest")
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+
+    def test_trial_diagnostics_and_tool_outage_leave_formal_groups_independent(self):
+        self.prepare_trial()
+        self.repo.write("README.md", "synthetic_warning")
+        self.repo.write(
+            "verify_text_web.py",
+            """
+VERSION = "example-1"
+KINDS = {"markdown"}
+def check(path, text, files, root):
+    yield dict(rule="web.sample", line=1, severity="warning", message="示例提示")
+""",
+        )
+        self.repo.git("add", "verify_text_web.py")
+        for unavailable in (False, True):
+            with self.subTest(unavailable=unavailable):
+                extra = {"SYNTH_UV_CACHE": "other"} if unavailable else {}
+                trial = self.repo.run_verify("run", "text-trial", "--phase", "ci", extra_env=extra)
+                folder = self.repo.artifact_dir / "runs" / self.repo.latest_run_id()
+                self.assertEqual(trial.returncode, int(unavailable), trial.stdout + trial.stderr)
+                report = json.loads((folder / "text-trial.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["complete"], not unavailable)
+                self.assertTrue(any(i["rule"] == "text.final-newline" for i in report["issues"]))
+                self.assertTrue(
+                    any(i["rule"] == "web.sample" and i["version"] == "example-1" for i in report["issues"])
+                )
+                self.assertNotIn("synthetic_warning", json.dumps(report))
+                self.assertIn("text-trial.json", self.repo.run_verify("report", "--latest").stdout)
+                if not unavailable:
+                    (folder / "text-trial.json").write_text("{}", encoding="utf-8")
+                    stale = self.repo.run_verify("report", "--latest")
+                    self.assertNotEqual(stale.returncode, 0)
+                    self.assertIn("试行清单", stale.stdout)
+        formal = self.repo.run_verify("run", "lint", "--phase", "ci")
+        self.assertEqual(formal.returncode, 0, formal.stdout + formal.stderr)
+        for name in ("ci.yml", "release.yml"):
+            self.assertNotIn("text-trial", (ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+
+
 class PlanTests(VerifyEntryTestCase):
     def test_plan_explains_every_group_and_command_without_running_tests(self):
         p = self.repo.run_verify("plan")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        for name in ("unit", "unit-related", "browser", "serve-check", "lint", "all"):
+        for name in ("unit", "unit-related", "browser", "serve-check", "lint", "text-trial", "all"):
             self.assertIn(name, p.stdout, f"plan 说明 {name}")
         self.assertIn("python3 -m unittest discover tests", p.stdout, "说明完整单元的等价命令")
         self.assertIn(
@@ -367,7 +538,7 @@ class PlanTests(VerifyEntryTestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         plan = json.loads(p.stdout)
         names = [group["name"] for group in plan["groups"]]
-        self.assertEqual(names, ["unit", "unit-related", "browser", "serve-check", "lint", "all"])
+        self.assertEqual(names, ["unit", "unit-related", "browser", "serve-check", "lint", "text-trial", "all"])
         unit = plan["groups"][0]
         self.assertEqual(unit["counter"], "unittest")
         self.assertEqual(unit["granularity"], "case")
@@ -647,6 +818,18 @@ class OutcomeTests(VerifyEntryTestCase):
         self.assertEqual(record["result"]["outcome"], "empty")
         self.assertEqual(record["result"]["counts"]["cases"], 0)
         self.assertFalse(record["result"]["usable_as_evidence"])
+
+    def test_unit_shutdown_failure_after_passing_cases_invalidates_ci(self):
+        self.unit(UNIT_PASS + "\nimport atexit, os\natexit.register(os._exit, 7)\n")
+        self.repo.commit_all("合成单元用例全部通过但进程退出失败")
+        p, record = self.outcome_of("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        group = record["groups"][0]
+        self.assertGreater(group["counts"]["passed"], 0)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(group["outcome"], "error")
+        self.assertEqual(group["exit_status"], 7)
+        self.assertFalse(record["result"]["usable_as_evidence"])
+        self.assertEqual(self.repo.run_verify("report", "--latest", "--gate", "ci").returncode, 1)
 
     def test_child_that_escapes_the_runner_is_not_a_pass(self):
         self.unit(UNIT_HARD_EXIT)
@@ -979,6 +1162,34 @@ class IsolationLockTests(VerifyEntryTestCase):
         self.assertIn("锁等待", p.stdout, "报告文本要呈现锁等待")
         self.assertEqual(holder.wait(timeout=15), 0)
 
+    def test_passed_group_requires_matching_lock_evidence(self):
+        result = self.repo.run_verify("run", "--group", "browser", extra_env=self.lock_env())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        path = self.repo.artifact_dir / "runs" / self.repo.latest_run_id() / "record.json"
+        original = path.read_bytes()
+        for damage in ("missing", "resources", "wait", "held", "short"):
+            with self.subTest(damage=damage):
+                record = json.loads(original)
+                group = record["groups"][0]
+                if damage == "missing":
+                    del group["lock"]
+                elif damage == "resources":
+                    group["lock"]["resources"] = []
+                elif damage == "wait":
+                    group["lock"]["wait_seconds"] = -1
+                elif damage == "held":
+                    del group["lock"]["held_seconds"]
+                else:
+                    group["lock"]["held_seconds"] = 0
+                path.write_text(json.dumps(record), encoding="utf-8")
+                report = self.repo.run_verify("report", "--latest", "--json")
+                self.assertEqual(report.returncode, 1)
+                checked = json.loads(report.stdout)
+                self.assertFalse(checked["result"]["usable_as_evidence"])
+                self.assertIn("锁", " ".join(checked["report_validation"]["problems"]))
+        path.write_bytes(original)
+        self.assertEqual(self.repo.run_verify("report", "--latest").returncode, 0)
+
     def test_lock_wait_timeout_is_failure_and_external_holder_survives(self):
         # 让合成占用者等到超时和存活断言都结束，避免子进程启动时间吃掉固定持锁窗口。
         release = Path(self.temp.name) / "timeout-observed"
@@ -1000,6 +1211,20 @@ class IsolationLockTests(VerifyEntryTestCase):
         self.assertIsNone(holder.poll(), "等待超时绝不停止外部占用者")
         release.touch()
         self.assertEqual(holder.wait(timeout=15), 0, "占用者按自己的节奏退出")
+        self.assertEqual(group["lock"]["held_seconds"], 0.0)
+
+        # 合法重试继续走原协议，旧记录不随新一轮通过而变成有效证据。
+        timed_out_id = self.repo.latest_run_id()
+        retry = self.repo.run_verify("run", "--group", "browser", extra_env=self.lock_env())
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        retried = read_record(self.repo.artifact_dir, self.repo.latest_run_id())["groups"][0]
+        self.assertEqual(retried["outcome"], "passed")
+        self.assertIsNotNone(retried["started_at"])
+        self.assertEqual(retried["lock"]["resources"], ["host-state"])
+        self.assertGreater(retried["timing"]["child_seconds"], 0)
+        self.assertGreaterEqual(retried["lock"]["held_seconds"], retried["timing"]["child_seconds"])
+        self.assertIn("持锁 %s 秒" % retried["lock"]["held_seconds"], retry.stdout)
+        self.assertEqual(self.repo.run_verify("report", "--run", timed_out_id).returncode, 1)
 
     def test_timeout_message_uses_limit_while_record_keeps_actual_wait(self):
         """调度延迟使实际等待越过上限时，提示上限与耗时记录不能混为一谈。"""
@@ -1078,6 +1303,7 @@ def acquire(resources, timeout=None, env=None):
         self.assertIn("等待共享资源 host-state", group["note"])
         self.assertIn("本组没有执行", group["note"])
         self.assertGreaterEqual(group["lock"]["wait_seconds"], 0.2)
+        self.assertEqual(group["lock"]["held_seconds"], 0.0)
         self.assertEqual(record["timing"]["lock_wait_seconds"], group["lock"]["wait_seconds"])
         self.assertLess(record["timing"]["wrapper_seconds"], record["timing"]["wall_seconds"] - 0.2)
         self.assertFalse((self.repo.artifact_dir / "runs" / run_id / "unit.log").exists())
@@ -1131,6 +1357,8 @@ while time.monotonic() < deadline:
         hi.release(handle)
         record = read_record(self.repo.artifact_dir, self.repo.latest_run_id())
         self.assertEqual(record["groups"][0]["outcome"], "interrupted")
+        self.assertGreater(record["timing"]["cleanup_seconds"], 0)
+        self.assertGreaterEqual(record["groups"][0]["lock"]["held_seconds"], record["timing"]["cleanup_seconds"])
 
     def test_concurrent_sensitive_groups_serialize_without_false_failure(self):
         env = dict(os.environ)
@@ -1534,6 +1762,51 @@ class OtherGroupTests(VerifyEntryTestCase):
         record = read_record(self.repo.artifact_dir, self.repo.latest_run_id())
         self.assertEqual(record["groups"][0]["outcome"], "empty")
 
+    def test_serve_check_requires_consistent_results_even_on_zero_exit(self):
+        path = "skill/annotation-everything/scripts/serve.py"
+        for log in (
+            "2/2 通过",
+            "FAIL  origin\n1/1 passed",
+            "PASS  host\n2/1 通过",
+            "PASS  host\n1/1 通过（上次）",
+        ):
+            with self.subTest(log=log):
+                self.repo.write(path, "print(%r)\n" % log)
+                run = self.repo.run_verify("run", "serve-check", "--phase", "ci")
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                record = read_record(self.repo.artifact_dir, self.repo.latest_run_id())
+                self.assertEqual(record["groups"][0]["outcome"], "error")
+                self.assertFalse(record["result"]["usable_as_evidence"])
+
+        self.repo.write(path, "print('PASS  host\\n1/1 passed')\n")
+        self.repo.commit_all("恢复合成自检")
+        run = self.repo.run_verify("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        check = self.repo.run_verify("report", "--latest", "--gate", "ci")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
+        run_id = self.repo.latest_run_id()
+        evidence = self.repo.artifact_dir / "runs" / run_id / "record.json"
+        original = evidence.read_bytes()
+        for damage in ("counts", "lock_timeout", "lock_shape", "lock_held"):
+            with self.subTest(damage=damage):
+                record = json.loads(original)
+                if damage == "counts":
+                    record["groups"][1]["counts"].update(total=2, passed=2)
+                elif damage == "lock_timeout":
+                    record["groups"][0]["lock"]["timeout"] = True
+                elif damage == "lock_shape":
+                    record["groups"][0]["lock"] = "broken"
+                else:
+                    record["groups"][0]["lock"]["held_seconds"] = -1
+                evidence.write_text(json.dumps(record), encoding="utf-8")
+                report = self.repo.run_verify("report", "--latest")
+                self.assertEqual(report.returncode, 1)
+                self.assertNotIn("Traceback", report.stderr)
+                self.assertEqual(self.repo.run_verify("report", "--latest", "--gate", "ci").returncode, 1)
+        evidence.write_bytes(original)
+        self.assertEqual(self.repo.run_verify("report", "--latest", "--gate", "ci").returncode, 0)
+
     def test_all_runs_the_three_groups_in_order_under_one_record(self):
         p = self.repo.run_verify("run", "--group", "all", "--phase", "pr", "--pr", "50")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -1591,25 +1864,259 @@ class LintVersionLockTests(unittest.TestCase):
 class LintGroupTests(VerifyEntryTestCase):
     """lint 组的命令启动、执行范围、结果记录与证据复用。"""
 
+    def test_lint_cache_denied_is_not_a_ruff_finding(self):
+        p = self.repo.run_verify(
+            "run", "--group", "lint", "--no-reuse", "--json", extra_env={"SYNTH_UV_CACHE": "denied"}
+        )
+        self.assertEqual(p.returncode, 1, p.stderr)
+        record = json.loads(p.stdout)
+        group = record["groups"][0]
+        self.assertEqual(group["outcome"], "error")
+        self.assertEqual(group["counts"], {"total": 0, "passed": 0, "failed": 0})
+        self.assertFalse(record["result"]["usable_as_evidence"])
+        self.assertEqual([s["status"] for s in group["lint_steps"]], ["blocked", "blocked"])
+        self.assertEqual([s["exit_status"] for s in group["lint_steps"]], [None, None])
+        self.assertEqual([a["exit_status"] for a in group["lint_setup"]], [2, 2])
+        report = self.repo.run_verify("report", "--run", record["run_id"])
+        self.assertEqual(report.returncode, 1)
+        self.assertIn("Ruff 未启动", report.stdout)
+        self.assertNotIn("有用例失败", report.stdout)
+
+    def test_ci_lint_summary_keeps_verified_failures_and_rejects_damaged_steps(self):
+        cases = (
+            ({"SYNTH_RUFF_CHECK_FAILED": "1"}, "failed", "passed"),
+            ({"SYNTH_RUFF_FORMAT_FAILED": "1"}, "passed", "failed"),
+            ({"SYNTH_UV_CACHE": "denied"}, "blocked", "blocked"),
+        )
+        for env, check, fmt in cases:
+            with self.subTest(env=env):
+                run = self.repo.run_verify("run", "lint", "--phase", "ci", extra_env=env)
+                self.assertEqual(run.returncode, 1)
+                command = ("report", "--latest", "--gate", "ci-lint")
+                report = self.repo.run_verify(*command)
+                self.assertEqual(report.returncode, 1)
+                self.assertIn("Ruff check · " + check, report.stdout)
+                self.assertIn("Ruff format · " + fmt, report.stdout)
+                if check == "blocked":
+                    self.assertIn("工具准备 2 · cache_denied", report.stdout)
+                self.repo.write(".verify/runs/%s/lint.log" % self.repo.latest_run_id(), "broken")
+                self.assertIn("Ruff 分步结果未知", self.repo.run_verify(*command).stdout)
+
+    def test_lint_missing_uv_preserves_both_blocked_steps(self):
+        p = self.repo.run_verify("run", "lint", "--no-reuse", "--json", extra_env={"PATH": self.temp.name})
+        self.assertEqual(p.returncode, 1, p.stderr)
+        record = json.loads(p.stdout)
+        group = record["groups"][0]
+        self.assertFalse(record["result"]["usable_as_evidence"])
+        self.assertEqual([a["reason"] for a in group["lint_setup"]], ["uv_missing"])
+        self.assertEqual(group["counts"], {"total": 0, "passed": 0, "failed": 0})
+        self.assertEqual([s["started"] for s in group["lint_steps"]], [False, False])
+        self.assertEqual([s["status"] for s in group["lint_steps"]], ["blocked", "blocked"])
+        self.assertEqual([s["exit_status"] for s in group["lint_steps"]], [None, None])
+        report = self.repo.run_verify("report", "--run", record["run_id"])
+        self.assertEqual(report.returncode, 1)
+        self.assertIn("uv_missing", report.stdout)
+
+    def test_lint_run_rejects_success_with_only_one_step_and_recovers(self):
+        # 只替换合成仓库的子执行器。先取正常记录，再让子进程漏报 format 且退出 0。
+        args = ("run", "lint", "--no-reuse", "--json")
+        baseline = self.repo.run_verify(*args)
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        group = json.loads(baseline.stdout)["groups"][0]
+        partial = {"lint_setup": group["lint_setup"], "lint_steps": group["lint_steps"][:1]}
+        original = (self.repo.path / "verify.py").read_text(encoding="utf-8")
+        self.repo.write("entry.py", original)
+        try:
+            self.repo.write(
+                "verify.py",
+                """import sys
+from pathlib import Path
+import entry
+
+if sys.argv[1:] == ["_lint-runner"]:
+    print(%r)
+    print("2/2 通过")
+    print(%r)
+    sys.exit(0)
+entry.VERIFY_PY = Path(__file__).resolve()
+sys.exit(entry.main())
+"""
+                % (group["lint_steps"][0]["diagnostic"]["section"], "AE-LINT: " + json.dumps(partial)),
+            )
+            failed = self.repo.run_verify(*args)
+            self.assertEqual(failed.returncode, 1, failed.stderr)
+            record = json.loads(failed.stdout)
+            self.assertEqual(record["groups"][0]["outcome"], "error")
+            self.assertFalse(record["result"]["usable_as_evidence"])
+            self.assertIn("AE-LINT-EXEC-01", record["groups"][0]["note"])
+            registry = self.repo.artifact_dir / "runs" / record["run_id"] / "children.json"
+            self.assertEqual(json.loads(registry.read_text(encoding="utf-8"))[0]["exit_status"], 0)
+            report = self.repo.run_verify("report", "--run", record["run_id"])
+            self.assertEqual(report.returncode, 1)
+        finally:
+            self.repo.write("verify.py", original)
+            (self.repo.path / "entry.py").unlink()
+        restored = self.repo.run_verify(*args)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertTrue(json.loads(restored.stdout)["result"]["usable_as_evidence"])
+
+    def test_lint_retries_only_cache_permission_failure_once(self):
+        args = ("run", "--group", "lint", "--no-reuse", "--json")
+        recovered = self.repo.run_verify(*args, extra_env={"SYNTH_UV_CACHE": "once", "UV_CACHE_DIR": "denied"})
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        group = json.loads(recovered.stdout)["groups"][0]
+        self.assertEqual([a["exit_status"] for a in group["lint_setup"]], [2, 0])
+        self.assertEqual(group["lint_setup"][0]["reason"], "cache_denied")
+        self.assertEqual([s["exit_status"] for s in group["lint_steps"]], [0, 0])
+        other = self.repo.run_verify(*args, extra_env={"SYNTH_UV_CACHE": "other"})
+        self.assertEqual(other.returncode, 1)
+        group = json.loads(other.stdout)["groups"][0]
+        self.assertEqual([a["exit_status"] for a in group["lint_setup"]], [2])
+        self.assertEqual(group["counts"]["total"], 0)
+        error = self.repo.run_verify(*args, extra_env={"SYNTH_RUFF_ERROR": "check", "SYNTH_RUFF_FORMAT_FAILED": "1"})
+        self.assertEqual(error.returncode, 1)
+        group = json.loads(error.stdout)["groups"][0]
+        self.assertEqual(len(group["lint_setup"]), 1)
+        self.assertEqual(group["outcome"], "error")
+        self.assertEqual([s["status"] for s in group["lint_steps"]], ["error", "failed"])
+        self.assertEqual(group["counts"], {"total": 2, "passed": 0, "failed": 1})
+
+    def test_lint_rejects_false_tool_success_and_version_drift(self):
+        for fake in ("fake_success", "wrong_version"):
+            with self.subTest(fake=fake):
+                p = self.repo.run_verify(
+                    "run", "--group", "lint", "--no-reuse", "--json", extra_env={"SYNTH_UV_CACHE": fake}
+                )
+                self.assertEqual(p.returncode, 1, p.stdout)
+                group = json.loads(p.stdout)["groups"][0]
+                self.assertEqual([a["reason"] for a in group["lint_setup"]], ["invalid_environment"])
+                self.assertEqual(group["counts"]["total"], 0)
+
+    def test_lint_report_rejects_missing_steps_and_cannot_reuse(self):
+        args = ("run", "--group", "lint", "--phase", "development", "--json")
+        first = self.repo.run_verify(*args)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        for fault in ("missing_format", "wrong_count", "altered_exit"):
+            with self.subTest(fault=fault):
+                record = json.loads(first.stdout)
+                group = record["groups"][0]
+                if fault == "missing_format":
+                    group["lint_steps"].pop()
+                elif fault == "wrong_count":
+                    group["counts"]["total"] = 1
+                else:
+                    group["lint_steps"][0]["exit_status"] = 1
+                self.repo.write(".verify/runs/%s/record.json" % record["run_id"], json.dumps(record))
+                report = self.repo.run_verify("report", "--run", record["run_id"], "--json")
+                self.assertEqual(report.returncode, 1)
+                self.assertFalse(json.loads(report.stdout)["result"]["usable_as_evidence"])
+        fresh = self.repo.run_verify(*args)
+        self.assertEqual(fresh.returncode, 0)
+        self.assertEqual(json.loads(fresh.stdout)["groups"][0]["outcome"], "passed")
+
+    def test_lint_history_separates_legacy_gaps_and_actual_attempts(self):
+        args = ("run", "--group", "lint", "--no-reuse", "--json")
+        legacy = json.loads(self.repo.run_verify(*args).stdout)
+        legacy["wrapper_version"] = legacy["wrapper"]["version"] = 2
+        legacy["groups"][0].pop("lint_steps")
+        legacy["groups"][0].pop("lint_setup")
+        path = self.repo.write(".verify/runs/%s/record.json" % legacy["run_id"], json.dumps(legacy))
+        original = path.read_bytes()
+        report = self.repo.run_verify("report", "--run", legacy["run_id"])
+        self.assertEqual(report.returncode, 0, report.stdout)
+        self.assertIn("分步结果未知", report.stdout)
+        old = self.repo.run_verify("report", "--efficiency", "--json")
+        stats = json.loads(old.stdout)["metrics"]["lint_steps"]
+        for counts in stats.values():
+            self.assertEqual(counts["unknown"], 1)
+            self.assertIsNone(counts["failed"])
+            self.assertIsNone(counts["executed"])
+            self.assertIsNone(counts["execution_rate"])
+            self.assertIsNone(counts["execution_seconds"])
+        self.assertIn("无法统计", self.repo.run_verify("report", "--efficiency").stdout)
+        for env in ({"SYNTH_UV_CACHE": "denied"}, {"SYNTH_RUFF_CHECK_FAILED": "1"}):
+            self.assertEqual(self.repo.run_verify(*args, extra_env=env).returncode, 1)
+        history = self.repo.run_verify("report", "--efficiency", "--json")
+        self.assertEqual(history.returncode, 0, history.stdout)
+        stats = json.loads(history.stdout)["metrics"]["lint_steps"]
+        self.assertEqual(
+            {k: stats["check"][k] for k in ("executed", "failed", "passed", "error", "blocked", "unknown")},
+            {"executed": 1, "failed": 1, "passed": 0, "error": 0, "blocked": 1, "unknown": 1},
+        )
+        self.assertEqual(stats["format"]["passed"], 1)
+        self.assertEqual(stats["format"]["failed"], 0)
+        for counts in stats.values():
+            self.assertEqual(counts["execution_rate"], 0.5)
+            self.assertGreaterEqual(counts["execution_seconds"], 0)
+        self.assertEqual(path.read_bytes(), original)
+        with (self.repo.artifact_dir / "index.jsonl").open("a", encoding="utf-8") as index:
+            index.write(json.dumps({"run_id": "missing-sample"}) + "\n")
+        missing = self.repo.run_verify("report", "--efficiency", "--json")
+        self.assertEqual(missing.returncode, 1)
+        self.assertTrue(any("运行目录缺失" in gap["reason"] for gap in json.loads(missing.stdout)["gaps"]))
+
+    def test_lint_timeout_and_mixed_failure_preserve_actual_steps(self):
+        import contextlib
+        import io
+        from unittest import mock
+        import verify
+
+        cache_denied = subprocess.CompletedProcess(
+            [], 2, stderr=b"error: Failed to initialize cache at <cache>\nPermission denied (os error 13)"
+        )
+        setup = subprocess.CompletedProcess([], 0, stdout=json.dumps([verify.RUFF_VERSION, str(ROOT / "ruff")]))
+        scenarios = [
+            ([cache_denied, subprocess.TimeoutExpired("uv", 15)], ["blocked", "blocked"], [None, None]),
+            ([setup, subprocess.CompletedProcess([], 1), FileNotFoundError()], ["failed", "blocked"], [1, None]),
+        ]
+        for effects, statuses, codes in scenarios:
+            output = io.StringIO()
+            with (
+                self.subTest(statuses=statuses),
+                mock.patch.object(verify.subprocess, "run", side_effect=effects) as launch,
+                contextlib.redirect_stdout(output),
+                contextlib.redirect_stderr(output),
+            ):
+                self.assertEqual(verify.cmd_lint_runner([]), 1)
+                self.assertEqual(launch.call_count, len(effects))
+                result = verify.lint_evidence(output.getvalue())
+                self.assertEqual([s["status"] for s in result["lint_steps"]], statuses)
+                self.assertEqual([s["exit_status"] for s in result["lint_steps"]], codes)
+                if effects[0] is cache_denied:
+                    self.assertEqual(launch.call_args.kwargs["timeout"], 15)
+                    self.assertEqual(result["lint_setup"][1]["reason"], "setup_timeout")
+
     def test_lint_runner_launches_resolved_windows_uv_cmd(self):
         import unittest.mock as mock
         import verify
 
         shim = r"C:\synth tools\uv.cmd"
+        ruff = str(ROOT / "ruff.exe")
+        setup = subprocess.CompletedProcess([], 0, stdout=json.dumps([verify.RUFF_VERSION, ruff]))
+        ok = subprocess.CompletedProcess([], 0)
         with (
             mock.patch.object(verify.os, "name", "nt"),
             mock.patch.object(verify.shutil, "which", return_value=shim),
-            mock.patch.object(verify.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as launch,
+            mock.patch.object(verify.subprocess, "run", side_effect=[setup, ok, ok]) as launch,
         ):
             self.assertEqual(verify.cmd_lint_runner([]), 0)
-        self.assertEqual(len(launch.call_args_list), 2)
         self.assertEqual(
-            launch.call_args_list[0].args[0],
-            [shim, "tool", "run", "--from", "ruff==" + verify.RUFF_VERSION, "ruff", "check", "."],
-        )
-        self.assertEqual(
-            launch.call_args_list[1].args[0],
-            [shim, "tool", "run", "--from", "ruff==" + verify.RUFF_VERSION, "ruff", "format", "--check", "."],
+            [call.args[0] for call in launch.call_args_list],
+            [
+                [
+                    shim,
+                    "tool",
+                    "run",
+                    "--from",
+                    "ruff==" + verify.RUFF_VERSION,
+                    "python",
+                    "-I",
+                    "-c",
+                    verify.RUFF_PROBE,
+                ],
+                [ruff, "check", "."],
+                [ruff, "format", "--check", "."],
+            ],
         )
 
     def test_lint_group_run_records_contract_for_pass_and_fail_paths(self):
@@ -1701,11 +2208,24 @@ class LintGroupTests(VerifyEntryTestCase):
                 self.assertEqual(group["granularity"], "group")
                 self.assertIsNone(group["scenarios"], "非浏览器组不留场景字段")
                 self.assertEqual(group["counts"], expected_counts)
+                self.assertEqual(len(group["lint_setup"]), 1)
+                self.assertEqual(
+                    [(s["name"], s["exit_status"]) for s in group["lint_steps"]],
+                    [
+                        ("check", int(extra_env.get("SYNTH_RUFF_CHECK_FAILED", 0))),
+                        ("format", int(extra_env.get("SYNTH_RUFF_FORMAT_FAILED", 0))),
+                    ],
+                )
+                self.assertTrue(all(s["seconds"] >= 0 for s in group["lint_steps"]))
                 self.assertEqual(record["result"]["counts"]["checks"], 2)
                 self.assertEqual(record["result"]["usable_as_evidence"], expected_usable)
                 log = (self.repo.artifact_dir / "runs" / self.repo.latest_run_id() / "lint.log").read_text(
                     encoding="utf-8"
                 )
+                for step in group["lint_steps"]:
+                    self.assertIs(step["started"], True)
+                    self.assertEqual(step["diagnostic"]["log"], "lint.log")
+                    self.assertIn(step["diagnostic"]["section"], log)
                 for fragment in expected_in:
                     self.assertIn(fragment, log, f"{label} 日志应包含 {fragment!r}")
                 for fragment in expected_not_in:
@@ -1724,9 +2244,15 @@ class LintGroupTests(VerifyEntryTestCase):
                 }
             ),
         )
-        plan = self.repo.run_verify("plan", "--group", "lint", "--json")
+        plan = self.repo.run_verify("plan", "--group", "lint", "--phase", "development", "--json")
         self.assertEqual(plan.returncode, 0, plan.stderr)
-        self.assertEqual(json.loads(plan.stdout)["selected"], ["unit", "serve-check", "browser", "lint"])
+        planned = json.loads(plan.stdout)
+        self.assertEqual(planned["selected"], ["unit", "serve-check", "browser", "lint"])
+        self.assertGreaterEqual(planned["plan_seconds"], 0)
+        self.assertTrue(planned["selection"]["policy_guard"]["active"])
+        text = self.repo.run_verify("plan", "--group", "lint", "--phase", "development")
+        self.assertIn("PR review", text.stdout)
+        self.assertFalse((self.repo.artifact_dir / "runs").exists())
         result = self.repo.run_verify("run", "--group", "lint", "--json", extra_env={"SYNTH_RUFF_FAILED": "1"})
         self.assertEqual(result.returncode, 1, result.stderr)
         outcomes = {group["name"]: group["outcome"] for group in json.loads(result.stdout)["groups"]}
@@ -2294,6 +2820,48 @@ class ReportTests(VerifyEntryTestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return read_record(self.repo.artifact_dir, self.repo.latest_run_id())
 
+    @unittest.skipIf(os.name == "nt", "正式作业运行在 Linux Bash")
+    def test_ci_job_rejects_passed_groups_with_invalid_inputs(self):
+        import textwrap
+
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8").split("  lint:\n")[0]
+        gate = next(step for step in ci.split("      - name: ") if "--gate ci " in step)
+        shell = textwrap.dedent(gate.split("run: |\n", 1)[1]).replace("${{ matrix.python-version }}", "3.12")
+        record = self.prepare("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        path = self.repo.artifact_dir / "runs" / record["run_id"] / "record.json"
+        self.assertTrue(all(row["outcome"] == "passed" for row in record["groups"]))
+        env = dict(self.repo.git_env, GITHUB_STEP_SUMMARY=str(Path(self.temp.name) / "summary"))
+        env.pop("AE_VERIFY_DIR", None)
+        for valid in (True, False):
+            record["result"]["usable_as_evidence"] = valid
+            record["input"]["covers_final_input"] = valid
+            path.write_text(json.dumps(record), encoding="utf-8")
+            step = subprocess.run(["bash", "-e", "-c", shell], env=env, cwd=self.repo.path, capture_output=True)
+            self.assertEqual(step.returncode, int(not valid), step.stderr)
+        self.assertNotIn("continue-on-error: true", gate)
+        self.assertNotIn("--efficiency", gate)
+
+    def test_report_rejects_other_groups_logs_and_malformed_nested_fields(self):
+        record = self.prepare("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        path = self.repo.artifact_dir / "runs" / record["run_id"] / "record.json"
+        for key in ("logs", "input", "result", "commit", "context"):
+            with self.subTest(key=key):
+                broken = json.loads(json.dumps(record))
+                if key == "logs":
+                    logs = broken["evidence"]["logs"]
+                    logs[0] = dict(logs[1], group="unit")
+                else:
+                    broken[key] = ["invalid"]
+                path.write_text(json.dumps(broken), encoding="utf-8")
+                report = self.repo.run_verify("report", "--latest", "--json", "--gate", "ci")
+                self.assertNotIn("Traceback", report.stderr)
+                self.assertEqual(report.returncode, 1)
+                degraded = json.loads(report.stdout)
+                self.assertFalse(degraded["result"]["usable_as_evidence"])
+                self.assertIn("unit.log" if key == "logs" else key, " ".join(degraded["report_validation"]["problems"]))
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(self.repo.run_verify("report", "--latest", "--gate", "ci").returncode, 0)
+
     def test_report_reads_the_record_without_running_tests(self):
         self.unit(UNIT_MARKER)
         self.repo.commit_all("合成标记")
@@ -2315,6 +2883,110 @@ class ReportTests(VerifyEntryTestCase):
         p = self.repo.run_verify("report", "--run", record["run_id"], "--json")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(json.loads(p.stdout)["run_id"], record["run_id"])
+
+    def test_report_rechecks_related_lock_for_effective_selectors(self):
+        self.repo.write("tests/test_ae_cli.py", UNIT_PASS)
+        self.repo.commit_all("合成需持锁的相关单元")
+        record = self.prepare("run", "unit-related", "tests/test_synth.py", "test_ae_cli.AlphaTests.test_alpha_ok")
+        group = record["groups"][0]
+        self.assertEqual(group["resources"], ["host-state"])
+        self.assertEqual(self.repo.run_verify("report", "--latest").returncode, 0)
+        group["resources"] = []
+        group["lock"] = {"resources": [], "wait_seconds": 0, "held_seconds": 0}
+        path = self.repo.write(".verify/runs/%s/record.json" % record["run_id"], json.dumps(record))
+        damaged = path.read_bytes()
+        report = self.repo.run_verify("report", "--latest", "--json")
+        self.assertEqual(report.returncode, 1)
+        checked = json.loads(report.stdout)
+        self.assertFalse(checked["result"]["usable_as_evidence"])
+        self.assertIn("锁", " ".join(checked["report_validation"]["problems"]))
+        self.assertEqual(path.read_bytes(), damaged)
+
+    def test_report_rejects_inconsistent_unit_exit_without_rewriting_old_records(self):
+        for args in (("unit",), ("unit-related", "tests/test_synth.py")):
+            record = self.prepare("run", *args)
+            path = self.repo.artifact_dir / "runs" / record["run_id"] / "record.json"
+            self.assertEqual(self.repo.run_verify("report", "--latest").returncode, 0)
+            for status in (7, None, False):
+                with self.subTest(group=args[0], status=status):
+                    record["groups"][0]["exit_status"] = status
+                    path.write_text(json.dumps(record), encoding="utf-8")
+                    report = self.repo.run_verify("report", "--latest", "--json")
+                    self.assertEqual(report.returncode, 1)
+                    self.assertFalse(json.loads(report.stdout)["result"]["usable_as_evidence"])
+            record["wrapper_version"] = record["wrapper"]["version"] = 2
+            del record["groups"][0]["exit_status"]
+            del record["groups"][0]["lock"]
+            del record["context"]["selectors_effective"]
+            path.write_text(json.dumps(record), encoding="utf-8")
+            original = path.read_bytes()
+            self.assertEqual(self.repo.run_verify("report", "--latest").returncode, 0)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_current_gate_checks_phase_scope_expiry_and_commit_without_rewriting_history(self):
+        self.repo.write("tests/e2e_scenarios.py", E2E_SCENARIOS_STUB)
+        self.repo.write("tests/e2e_browser.py", BROWSER_SCENARIO_STUB.replace('"partial"', '"full"'))
+        self.repo.commit_all("合成全量浏览器")
+
+        def gate(run_id, expected, phase="pr"):
+            result = self.repo.run_verify("report", "--run", run_id, "--gate", phase, "--json")
+            self.assertEqual(result.returncode, expected, result.stderr)
+            current = json.loads(result.stdout)
+            self.assertEqual(current["result"]["usable_as_evidence"], expected == 0)
+            self.assertEqual(current["report_validation"]["gate"], phase)
+            self.assertEqual(bool(current["report_validation"]["problems"]), expected != 0)
+
+        partial = self.prepare("run", "serve-check", "--phase", "pr")
+        gate(partial["run_id"], 1)
+        ci = self.prepare("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        gate(ci["run_id"], 0, "ci")
+        gate(ci["run_id"], 1)
+        gate(ci["run_id"], 1, "ci-lint")
+        lint = self.prepare("run", "lint", "--phase", "ci")
+        gate(lint["run_id"], 0, "ci-lint")
+        gate(lint["run_id"], 1, "ci")
+        full = self.prepare("run", "all", "--phase", "pr")
+        rid = full["run_id"]
+        gate(rid, 0)
+        path = self.repo.artifact_dir / "runs" / rid / "record.json"
+        raw = path.read_bytes()
+        for damage in ("missing", "skipped", "scenarios", "expired", "fingerprint"):
+            with self.subTest(damage=damage):
+                record = json.loads(raw)
+                if damage == "missing":
+                    record["groups"].pop()
+                elif damage == "skipped":
+                    for case in record["groups"][0]["cases"]:
+                        case["status"] = "skipped"
+                elif damage == "scenarios":
+                    record["groups"][-1]["scenarios"].pop()
+                elif damage == "fingerprint":
+                    record["input"]["at_end"]["fingerprint"] = None
+                else:
+                    record["ended_at"] = "2020-01-01T00:00:00+00:00"
+                path.write_text(json.dumps(record), encoding="utf-8")
+                gate(rid, 1)
+        path.write_bytes(raw)
+        gate(rid, 0)
+        self.repo.write("README.md", "# 下一提交\n")
+        gate(rid, 1)
+        self.repo.commit_all("合成后续提交")
+        gate(rid, 1)
+        self.assertEqual(self.repo.run_verify("report", "--run", rid).returncode, 0)
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_pr_gate_rejects_contradictory_browser_counts_despite_success_summary(self):
+        self.repo.write("tests/e2e_scenarios.py", E2E_SCENARIOS_STUB)
+        browser = BROWSER_SCENARIO_STUB.replace('"partial"', '"full"')
+        self.repo.write(
+            "tests/e2e_browser.py",
+            browser.replace('print("AE-SCENARIOS:', 'records[0]["checks"]["failed"] = 1\nprint("AE-SCENARIOS:'),
+        )
+        self.repo.commit_all("合成浏览器摘要与场景计数冲突")
+        self.prepare("run", "all", "--phase", "pr")
+        report = self.repo.run_verify("report", "--latest", "--gate", "pr", "--json")
+        self.assertEqual(report.returncode, 1)
+        self.assertIn("浏览器", "".join(json.loads(report.stdout)["report_validation"]["problems"]))
 
     def test_report_of_a_failed_run_is_not_a_success(self):
         self.unit(UNIT_PASS.replace("self.assertEqual(1 + 1, 2)", "self.assertEqual(1 + 1, 3)"))
@@ -3420,6 +4092,68 @@ class SelectionBuiltinMapTests(unittest.TestCase):
         problems = vs.validate_builtin_map(repo_root=ROOT)
         self.assertEqual(problems, [], "内置映射的选择器与场景必须在真实仓库里全部可解析")
 
+    def test_text_verification_changes_trigger_strategy_fallback(self):
+        repo = self.builtin_repo("verify-text-strategy-")
+        for name in ("verify_fix", "verify_text", "verify_text_config", "verify_text_policy", "verify_text_web"):
+            repo.write(name + ".py", "# synthetic execution change\n")
+        result = repo.run_verify("plan", "--phase", "development", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        selection = json.loads(result.stdout)["selection"]
+        self.assertEqual(selection["unknown_paths"], [])
+        self.assertEqual(selection["fallback"]["kind"], "strategy_change")
+        self.assertEqual(selection["suggested"]["groups"], ["unit"])
+
+    def test_build_and_revision_changes_select_related_contracts(self):
+        for name, expected in (
+            ("build_viewer", ("build_integrity", "section_requirements", "report_freshness")),
+            ("report_check", ("build_integrity", "report_freshness")),
+            ("match", ("report_freshness", "skill_discovery")),
+        ):
+            with self.subTest(source=name):
+                repo = self.builtin_repo("verify-report-selection-")
+                repo.write(f"skill/annotation-everything/scripts/{name}.py", "# synthetic report change\n")
+                result = repo.run_verify("plan", "--phase", "development", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                selection = json.loads(result.stdout)["selection"]
+                self.assertIsNone(selection["fallback"])
+                proposed = selection["suggested"]
+                for suite in expected:
+                    self.assertIn(f"tests/test_{suite}.py", proposed["selectors_effective"])
+                if name != "match":
+                    self.assertTrue(proposed["serve_check"])
+                    self.assertIn("report-verdict-loop", proposed["scenarios"])
+
+    def test_word_pane_is_a_shared_skill_resource(self):
+        repo = self.builtin_repo("verify-word-pane-")
+        repo.write("skill/annotation-everything/word-taskpane/index.html", "<p>sample</p>")
+        result = repo.run_verify("plan", "--phase", "pr", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        selection = json.loads(result.stdout)["selection"]
+        self.assertEqual(selection["fallback"]["kind"], "shared_resource")
+        self.assertEqual(selection["suggested"]["groups"], ["all"])
+
+    def test_manifest_distinguishes_mapped_new_suites_without_relaxing_fallback(self):
+        repo = self.builtin_repo("verify-new-suites-")
+        mapped = "tests/test_build_integrity.py"
+        unmapped = "tests/test_new_area.py"
+        (repo.path / mapped).unlink()
+        repo.commit_all("合成仓库尚无构建校验")
+        repo.write(mapped, UNIT_PASS)
+        for paths in ([mapped], [mapped, unmapped]):
+            with self.subTest(paths=paths):
+                if unmapped in paths:
+                    repo.write(unmapped, UNIT_PASS)
+                result = repo.run_verify("plan", "--phase", "development", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                selection = json.loads(result.stdout)["selection"]
+                self.assertEqual(selection["fallback"]["kind"], "incomplete_manifest")
+                self.assertEqual(selection["suggested"]["groups"], ["unit"])
+                manifest = selection["manifest_check"]
+                self.assertEqual(manifest["new_tests"], paths)
+                missing = [issue for issue in manifest["problems"] if "未纳入" in issue]
+                self.assertNotIn(mapped, " ".join(missing))
+                self.assertEqual(unmapped in " ".join(missing), unmapped in paths)
+
     def test_video_sources_and_fixtures_select_all_video_tests_and_playback(self):
         repo = self.builtin_repo("verify-video-review-")
         paths = [
@@ -3458,6 +4192,39 @@ class SelectionBuiltinMapTests(unittest.TestCase):
                 self.assertIn(selection["fallback"]["kind"], ("unknown_path", "guarded_doc"))
                 self.assertEqual({item["path"] for item in selection["doc_exempt"]} & set(paths), set())
                 self.assertTrue(selection["suggested"]["runs_tests"])
+
+    def test_svg_asset_requires_the_unit_gate(self):
+        repo = self.builtin_repo("verify-svg-scope-")
+        repo.write("docs/assets/banner.zh.svg", "<svg/>")
+        result = repo.run_verify("plan", "--group", "all", "--phase", "pr", "--json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["applicable"], ["unit", "serve-check", "browser"])
+        self.assertFalse(plan["selection"]["doc_exempt"])
+
+    def test_document_plan_matches_actual_scope_and_report_with_or_without_forcing(self):
+        repo = self.builtin_repo("verify-doc-pr-scope-")
+        repo.write("README.md", "# 合成说明\n")
+        repo.write("docs/assets/screenshot.png", "synthetic")
+        for extra in ([], ["--no-reuse"]):
+            with self.subTest(extra=extra):
+                args = ["--group", "all", "--group", "lint", "--phase", "pr", "--json", *extra]
+                proposal = repo.run_verify("plan", *args)
+                self.assertEqual(proposal.returncode, 0, proposal.stderr)
+                plan = json.loads(proposal.stdout)
+                executed = repo.run_verify("run", *args)
+                self.assertEqual(executed.returncode, 0, executed.stderr)
+                record = json.loads(executed.stdout)
+                report = repo.run_verify("report", "--latest", "--json")
+                self.assertEqual(report.returncode, 0, report.stderr)
+                checked = json.loads(report.stdout)
+                expected = ["unit", "serve-check", "browser", "lint"] if extra else ["lint"]
+                self.assertEqual(plan["applicable"], expected)
+                self.assertEqual(plan["not_applicable"], [] if extra else ["unit", "serve-check", "browser"])
+                for actual in (record, checked):
+                    self.assertEqual(plan["selection"], actual["context"]["selection"])
+                    self.assertEqual(plan["input"]["fingerprint"], actual["input"]["fingerprint"])
+                    self.assertEqual(expected, actual["shadow"]["executed_groups"])
 
     def test_document_only_pr_records_a_gate_without_executing_product_tests(self):
         for readme in DOC_FIXTURES["readmes"]:
@@ -3502,7 +4269,15 @@ class SelectionBuiltinMapTests(unittest.TestCase):
                 self.assertEqual(summary["comparison_groups"], [])
 
     def test_pr_gate_executes_all_groups_for_every_non_document_change(self):
+        mixed = {
+            "glossary": DOC_FIXTURES["term_document"],
+            "adr": DOC_FIXTURES["decision_document"],
+            "skill": "skill/annotation-everything/SKILL.md",
+            "fixture": "fixtures/sample/synthetic.md",
+            "workflow": ".github/workflows/synthetic.yml",
+        }
         for change in (
+            *mixed,
             "mapped-code",
             "guarded-doc",
             "untracked",
@@ -3516,7 +4291,9 @@ class SelectionBuiltinMapTests(unittest.TestCase):
                 repo.commit_all("合成改名前基线")
                 baseline = repo.git("rev-parse", "HEAD").stdout.strip()
                 repo.write("README.md", "# 合成说明\n混合改动。\n")
-                if change == "mapped-code":
+                if change in mixed:
+                    repo.write(mixed[change], "# 合成变动\n")
+                elif change == "mapped-code":
                     repo.write("ae.py", "# 合成 CLI 改动\n")
                     repo.git("add", "ae.py")
                 elif change == "guarded-doc":
@@ -3563,6 +4340,23 @@ class SelectionBuiltinMapTests(unittest.TestCase):
                 record = json.loads(result.stdout)
                 self.assertEqual(record["shadow"]["executed_groups"], ["unit", "serve-check", "browser"])
                 self.assertEqual([group["outcome"] for group in record["groups"]], ["passed"] * 3)
+
+    def test_current_gate_rechecks_doc_exemption_against_base_and_guard(self):
+        repo = self.builtin_repo("verify-gate-doc-")
+        repo.git("branch", "-M", "main")
+        repo.git("checkout", "-b", "synthetic-doc")
+        repo.write("README.md", "# 合成说明\n")
+        repo.commit_all("合成文档")
+        run = repo.run_verify("run", "all", "--phase", "pr", "--json")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["shadow"]["executed_groups"], [])
+        args = ("report", "--latest", "--gate", "pr")
+        self.assertEqual(repo.run_verify(*args).returncode, 0)
+        guard = repo.artifact_dir / "efficiency" / "selection-guard.json"
+        guard.write_text("损坏的守卫", encoding="utf-8")
+        self.assertEqual(repo.run_verify(*args).returncode, 1)
+        guard.unlink()
+        self.assertEqual(repo.run_verify(*args).returncode, 0)
 
     def test_report_rejects_document_exemption_with_a_non_document_path(self):
         repo = self.builtin_repo("verify-doc-pr-invalid-")
@@ -3631,6 +4425,9 @@ class SelectionBuiltinMapTests(unittest.TestCase):
             (("context", "selection"), [1]),
             (("context", "selection", "policy_guard"), "broken"),
             (("context", "selection", "available"), 1),
+            (("context", "selection", "baseline"), {}),
+            (("context", "selection", "strategy_version"), None),
+            (("context", "selection", "changes", "modified"), ["docs/assets/../synthetic.py"]),
             (("context", "selection", "changes", "renamed"), [{}]),
             (("context", "selection", "changes", "renamed"), ["broken"]),
             (("context", "selection", "changes", "staged"), [{}]),
@@ -3738,9 +4535,9 @@ if touch:
 total = int(os.environ.get("SYNTH_SERVE_TOTAL", "3"))
 failed = int(os.environ.get("SYNTH_SERVE_FAILED", "0"))
 for index in range(total - failed):
-    print("通过  合成自检项 %d" % index)
+    print("PASS  合成自检项 %d" % index)
 for index in range(failed):
-    print("失败  合成自检项 %d" % (total - failed + index))
+    print("FAIL  合成自检项 %d" % (total - failed + index))
 print("\\n%d/%d 通过" % (total - failed, total))
 sys.exit(1 if failed else 0)
 """
@@ -3900,6 +4697,19 @@ class EvidenceReuseTests(VerifyEntryTestCase):
 
     # -- 输入与环境变化 -------------------------------------------------------
 
+    def test_reference_to_record_with_malformed_input_is_invalid(self):
+        self.assertEqual(self.verify("run", "serve-check", "--phase", "development").returncode, 0)
+        source = self.repo.artifact_dir / "runs" / self.repo.latest_run_id() / "record.json"
+        self.assertEqual(self.verify("run", "serve-check", "--phase", "review").returncode, 0)
+        self.assertEqual(self.record()["groups"][0]["outcome"], "reused")
+        record = json.loads(source.read_bytes())
+        record["input"] = [1]
+        source.write_text(json.dumps(record), encoding="utf-8")
+        result = self.verify("report", "--latest", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("input", " ".join(json.loads(result.stdout)["report_validation"]["problems"]))
+
     def test_single_byte_change_forces_rerun(self):
         self.verify("run", "--group", "serve-check", "--phase", "development")
         # 改动对象是非文档有效输入（README 属于文档允许列表，见文档无关等价用例）
@@ -4002,15 +4812,21 @@ class EvidenceReuseTests(VerifyEntryTestCase):
         self.assertEqual(self.trace(self.serve_touch), 2)
 
     def test_session_identity_is_hashed_in_the_record(self):
-        secret = "synthetic-private-chat-identity"
+        secret = os.urandom(24).hex()
         p = self.verify(
             "run", "--group", "serve-check", "--phase", "development", extra_env={"AE_VERIFY_SESSION": secret}
         )
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 0)
         record = self.record()
         self.assertEqual(record["context"]["session"]["source"], "AE_VERIFY_SESSION")
         self.assertTrue(record["context"]["session"]["id"].startswith("sha256:"))
-        self.assertNotIn(secret, json.dumps(record))
+        # 泄漏回归的诊断也不应带上标记、日志正文或来源路径。
+        report = self.verify("report", "--latest", "--json")
+        self.assertEqual(report.returncode, 0)
+        self.assertFalse(secret in p.stdout + p.stderr + report.stdout + report.stderr)
+        for path in self.repo.path.rglob("*"):
+            if path.is_file():
+                self.assertFalse(secret.encode() in path.read_bytes(), "验证输出或合成仓库残留会话标记")
 
     def test_doc_change_with_code_change_reruns(self):
         """文档之外还有任何有效输入变化时无法证明无关，回退重新验证。"""
@@ -4211,6 +5027,40 @@ class EvidenceReuseTests(VerifyEntryTestCase):
         self.assertIn("策略版本不同", item["reason"])
         self.assertEqual(self.trace(self.serve_touch), 2)
 
+    def test_broken_unit_details_cannot_extend_coverage_or_back_a_reference(self):
+        args = ["run", "unit-related", "tests/test_synth.py"]
+        self.assertEqual(self.verify(*args, "--phase", "development").returncode, 0)
+        source = self.repo.artifact_dir / "runs" / self.repo.latest_run_id()
+        self.assertEqual(self.verify(*args, "--phase", "review").returncode, 0)
+        self.assertEqual(self.trace(self.unit_touch), 1)
+        reference_id = self.repo.latest_run_id()
+        details = source / "unit-related.cases.json"
+        saved = details.read_bytes()
+        for damage in ("scope", "empty", "missing"):
+            with self.subTest(damage=damage):
+                payload = json.loads(saved)
+                if damage == "missing":
+                    details.unlink()
+                else:
+                    payload["targets" if damage == "scope" else "cases"] = []
+                    details.write_text(json.dumps(payload), encoding="utf-8")
+                report = self.verify("report", "--run", reference_id, "--json")
+                details.write_bytes(saved)
+                self.assertEqual(report.returncode, 1, report.stderr)
+                self.assertFalse(json.loads(report.stdout)["result"]["usable_as_evidence"])
+        self.assertEqual(self.verify("report", "--run", reference_id).returncode, 0)
+        details.unlink()
+        self.assertEqual(self.verify(*args, "--phase", "review").returncode, 0)
+        self.assertEqual(self.trace(self.unit_touch), 2)
+
+    def test_missing_baselines_do_not_match_each_other(self):
+        args = ["run", "--group", "serve-check", "--baseline", "missing-synthetic-ref"]
+        self.assertEqual(self.verify(*args, "--phase", "development").returncode, 0)
+        self.repo.write("README.md", "# 合成说明\n")
+        self.assertEqual(self.verify(*args, "--phase", "review").returncode, 0)
+        self.assertEqual(self.trace(self.serve_touch), 2)
+        self.assertIn("基线", self.decision(self.record(), "serve-check")["reason"])
+
     def test_scope_not_covered_reruns(self):
         self.repo.write("tests/test_extra.py", UNIT_TOUCH)
         self.repo.commit_all("新增合成模块")
@@ -4342,7 +5192,7 @@ class EvidenceReuseTests(VerifyEntryTestCase):
         second = self.repo.latest_run_id()
         source_path = self.repo.artifact_dir / "runs" / first / "record.json"
         original = source_path.read_text(encoding="utf-8")
-        for change in ("freshness", "environment", "session", "scope", "policy"):
+        for change in ("freshness", "environment", "session", "scope", "policy", "snapshot", "host-state"):
             with self.subTest(change=change):
                 payload = json.loads(original)
                 if change == "freshness":
@@ -4355,6 +5205,10 @@ class EvidenceReuseTests(VerifyEntryTestCase):
                     payload["context"]["session"] = {"id": "synthetic-other-session"}
                 elif change == "scope":
                     payload["context"]["selectors_effective"] = ["tests/test_synth.py"]
+                elif change == "snapshot":
+                    payload["input"]["at_start"]["fingerprint"] = "sha256:" + "0" * 64
+                elif change == "host-state":
+                    payload["groups"][0]["resources"] = ["host-state"]
                 else:
                     payload["reuse"]["policy_version"] = 0
                 source_path.write_text(json.dumps(payload), encoding="utf-8")

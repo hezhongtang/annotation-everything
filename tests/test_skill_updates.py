@@ -204,6 +204,34 @@ class SkillUpdateTests(unittest.TestCase):
         self.assertIn("do not match", result.stderr)
         self.assertEqual((self.copy / "release-marker.txt").read_text(encoding="utf-8"), "0.9.0")
 
+    def check_missing_runtime(self, name):
+        before = (self.copy / ".install-record.json").read_bytes()
+        source = self.repo / "skill" / SKILL / "scripts" / name
+        script = source.read_bytes()
+        source.unlink()
+        self.publish("0.10.0")
+        result = self.run_command(self.copy / "scripts" / "update.py", "auto", "--locale", "en")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("do not match", result.stderr)
+        self.assertEqual((self.copy / ".install-record.json").read_bytes(), before)
+        self.assertEqual((self.copy / "scripts" / name).read_bytes(), script)
+
+    @_POSIX_AUTO_UPDATE
+    def test_auto_rejects_incomplete_notes_runtime(self):
+        self.check_missing_runtime("report_freshness.py")
+
+    @_POSIX_AUTO_UPDATE
+    def test_auto_rejects_missing_viewer_template(self):
+        self.check_missing_runtime("viewer_template.html")
+
+    @_POSIX_AUTO_UPDATE
+    def test_auto_rejects_missing_skill_scanner(self):
+        self.check_missing_runtime("skill_sources.py")
+
+    @_POSIX_AUTO_UPDATE
+    def test_auto_rejects_missing_listener(self):
+        self.check_missing_runtime("listener.py")
+
     @_POSIX_AUTO_UPDATE
     def test_auto_rejects_a_release_missing_a_module_update_imports(self):
         self.git("-C", str(self.repo), "rm", "--quiet", f"skill/{SKILL}/scripts/fsutil.py")

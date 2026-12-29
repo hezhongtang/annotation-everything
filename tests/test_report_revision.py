@@ -29,6 +29,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 os.environ.pop("AE_LOCALE", None)  # 语言由各用例显式给定
 
+from tests.report_inputs import bind_verified_inputs, synthetic_views  # noqa: E402
 import report_check as rc  # noqa: E402
 
 RECORD_SCHEMA = "ae-report-record/1"
@@ -105,7 +106,7 @@ def visual_evidence(pages: list | None = None, *, status: str = "pass") -> list[
 def full_pages(*, checked: bool = True, issues: list | None = None) -> list[dict]:
     entries = []
     for n in (1, 2, 3):
-        entry = {"page": n, "checked": checked, "viewport": "1280x720"}
+        entry = {"page": n, "checked": checked, "viewport": "1280x720", "views": synthetic_views()}
         if issues:
             entry["issues"] = issues
         entries.append(entry)
@@ -219,6 +220,7 @@ def write_case(d: Path, *, report: str = REPORT, script: str | None = SCRIPT, re
     if record is not None:
         paths["record"] = d / "report-record.json"
         paths["record"].write_bytes((json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        bind_verified_inputs(paths)
     return paths
 
 
@@ -263,7 +265,7 @@ class RevisionEntryTests(unittest.TestCase):
         self.assertEqual(code, 0)
         item = check_by_id(payload, "record.revision")
         self.assertEqual(item["status"], "not_applicable")
-        self.assertTrue(payload["verdict"]["deliverable"], "旧记录的可交付判定不受新检查影响")
+        self.assertTrue(payload["verdict"]["deliverable"], "无改稿但有当前输入依据的记录保持可交付")
 
     def test_revision_declaration_passes(self):
         """改稿维护声明齐备：检查通过，不影响其他检查与可交付判定。"""
@@ -466,7 +468,9 @@ class RevisionUpdateFlowTests(unittest.TestCase):
                 rechecked=["content.numbers-charts", "content.cross-page", "content.script-consistency"],
             ),
         )
+        previous = json.loads(paths["record"].read_bytes())["verifiedInputs"]
         paths["record"].write_bytes((json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        bind_verified_inputs(paths, previous=previous)
         code, payload, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
         self.assertTrue(payload["verdict"]["deliverable"], "受影响项重新核验、未受影响证据保留后可交付恢复")
         self.assertTrue(payload["record"]["fresh"])
@@ -540,7 +544,9 @@ class RevisionUpdateFlowTests(unittest.TestCase):
                 rechecked=["content.numbers-charts", "content.cross-page", "content.script-consistency"],
             ),
         )
+        previous = json.loads(paths["record"].read_bytes())["verifiedInputs"]
         paths["record"].write_bytes((json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        bind_verified_inputs(paths, previous=previous)
         code, payload, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
         self.assertTrue(payload["verdict"]["deliverable"], "受影响的引用、计算与检查结果更新后核验恢复")
         self.assertEqual(check_by_id(payload, "record.calculations")["status"], "pass")
@@ -602,7 +608,9 @@ class RevisionUpdateFlowTests(unittest.TestCase):
             },
             revision=revision(basis="页序调整，内容未变；引用按稳定页面键保持", rechecked=["structure.flow"]),
         )
+        previous = json.loads(paths["record"].read_bytes())["verifiedInputs"]
         paths["record"].write_bytes((json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        bind_verified_inputs(paths, previous=previous)
         code, payload, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
         refs_item = check_by_id(payload, "record.pageRefs")
         self.assertEqual(refs_item["status"], "pass", "稳定页面键在重排后保持记录引用关联")
@@ -640,7 +648,9 @@ class RevisionUpdateFlowTests(unittest.TestCase):
                 basis="材料更新收入数字，报告与讲稿同步改", rechecked=["content.numbers-charts", "content.cross-page"]
             ),
         )
+        previous = json.loads(paths["record"].read_bytes())["verifiedInputs"]
         paths["record"].write_bytes((json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        bind_verified_inputs(paths, previous=previous)
         code, payload, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
         self.assertTrue(payload["verdict"]["deliverable"], "来源重新核验后判定恢复")
 

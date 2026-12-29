@@ -444,19 +444,18 @@ class AeUpgradeTests(unittest.TestCase):
         import ae
 
         self.addCleanup(ae.set_locale, ae.current_locale())
-        real_write_record = ae.write_record
+        real_replace = ae.os.replace
 
-        def corrupt_write_record(dst, repo, links=None):
-            path = real_write_record(dst, repo, links)
-            if ".ae-upgrade-stage-" in str(dst):
-                (dst / "SKILL.md").unlink()
-            return path
+        def corrupt_after_swap(src, dst):
+            real_replace(src, dst)
+            if ".ae-upgrade-stage-" in str(src) and Path(src).name == "annotation-everything":
+                (Path(dst) / "SKILL.md").unlink()
 
         with (
             unittest.mock.patch.dict(os.environ, self.env),
             unittest.mock.patch.object(ae, "__file__", str(self.repo / "ae.py")),
             unittest.mock.patch.object(ae, "list_processes", return_value=[]),
-            unittest.mock.patch.object(ae, "write_record", side_effect=corrupt_write_record),
+            unittest.mock.patch.object(ae.os, "replace", side_effect=corrupt_after_swap),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):

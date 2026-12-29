@@ -222,6 +222,23 @@ class CheckCatalogTests(unittest.TestCase):
         self._write("en.json", {"locale": "en", "messages": {"a": "Page {page}"}})
         self.assertEqual(i18n.check_catalogs(root=self.root), [])
 
+    def test_multiple_problems_keep_order_and_reread_updated_placeholders(self):
+        self._write("zh-CN.json", {"locale": "zh-CN", "messages": {"z": "尾", "a": "第 {page} 页"}})
+        self._write("en.json", {"locale": "en", "messages": {"z": "{count} items", "a": "{count} pages"}})
+        self.assertEqual(
+            i18n.check_catalogs(root=self.root),
+            [
+                "a 的占位符不一致：zh-CN 是 ['page']，en 是 ['count']",
+                "z 的占位符不一致：zh-CN 是 []，en 是 ['count']",
+                "en 的计数消息 a 缺少 a.one 分支",
+                "en 的计数消息 a 缺少 a.other 分支",
+                "en 的计数消息 z 缺少 z.one 分支",
+                "en 的计数消息 z 缺少 z.other 分支",
+            ],
+        )
+        self._write("en.json", {"locale": "en", "messages": {"z": "End", "a": "Page {page}"}})
+        self.assertEqual(i18n.check_catalogs(root=self.root), [])
+
     def test_wrong_locale_tag_is_reported(self):
         self._write("zh-CN.json", {"locale": "en", "messages": {"a": "甲"}})
         self._write("en.json", {"locale": "en", "messages": {"a": "A"}})

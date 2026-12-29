@@ -12,13 +12,19 @@ Closes #
 
 <!-- 逐条说明实现状态；依赖全量验证的标记「待 PR review 验证」，有证据支持后再在 issue 里勾选。未满足的列在这里并说明原因。 -->
 
+<!-- #265 子任务按 docs/verify/onboarding.md 的「质量门禁子任务的实施标准」填写。其余 PR 删除此段。 -->
+<!-- 矩阵行 / 场景、缺陷及检查位置、预期允许或阻断的动作。维持项可引用有效覆盖。 -->
+<!-- 新增或改动规则逐项附改前复现、反例命中、正例或合法边界、还原复查，以及适用的缺证场景和副作用。列出命令、同版本证据、耗时、误报与例外、未测项和补验人。 -->
+
 ## 开发阶段快速检查
 
 <!-- 完成适用的快速检查即可开 PR；纯协作文档、README 与本模板改动的单元测试标记「不适用」。类型检查仍未配置；超时、锁等待、环境阻塞与未执行项都如实填写，不能记作通过。 -->
 
 - 快速相关单元测试：<!-- 命令、范围与结果；优先点名用例 / 类，单次反馈目标 60 秒。慢项与选测全量回退移交 PR review。 -->
-- Lint：<!-- 锁定版本 Ruff（ruff==0.17.5）；先用 `python3 verify.py plan --group lint --phase development` 核对「本次将执行」。效率守卫加入产品测试时，记录待验范围并移交 PR review。仅列出 `lint` 时运行 `python3 verify.py run --group lint --phase development`（全仓只读，复现命令 `python3 verify.py _lint-runner` 依次执行 `ruff check .` 和 `ruff format --check .`，两步均执行、任一失败返回 `1`）；写入式 `--fix` 限于本次改动文件。记录 run ID 与结果。 -->
-- 格式检查：<!-- 同上 `python3 verify.py run --group lint --phase development` 中的 `ruff format --check .` 结果；日常写入式 `ruff format` 限于本次改动文件。 -->
+- Lint 计划与证据（AE-LINT-EXEC-01）<!-- `python3 verify.py plan --group lint --phase development` 只列 lint 时运行 `python3 verify.py run --group lint --phase development`。扩项则移交完整计划、原因和补验责任。记录提交、输入指纹、run ID、计划 / 工具准备 / 等待耗时。 -->
+- 全仓静态检查 <!-- Ruff 0.17.5，`ruff check .` 的状态、原始退出码和耗时。 -->
+- 全仓格式检查 <!-- `ruff format --check .` 的状态、原始退出码和耗时。主动修复仅限本次独占、安全且能证明等价的内容，附写入范围与二次复查。 -->
+- 恢复与待验 <!-- 记录首次原因、至多一次自动恢复及结果、待验范围和补验人。附 `report --run <ID>` 与 `lint.log`。未启动、证据未知或仅旧提交通过均保持待验。 -->
 - 空白检查：<!-- `git diff --check`（单列为空白检查，不等同于 Lint 或格式化）。 -->
 - [ ] 改了 skill：已运行 `python3 ae.py install`
 - [ ] 按 AGENTS.md「README 维护」检查过中英两份 README
@@ -30,7 +36,10 @@ Closes #
 - 待验证范围 / 已知阻塞：
 - [ ] 全量代码审查（非小改动包含独立审查）
 - [ ] PR 门禁：`python3 verify.py run --group all --phase pr --pr <编号>`（符合内置文档允许列表的纯文档 PR 记录产品测试 `not_applicable`、由 CI 兜底；其余 PR 实际执行完整单元 + 服务安全自检 + 完整浏览器，不能引用快速检查替代）
-- [ ] 最新提交的 CI 全部通过（查看 Linux Python 3.12 产品测试 `单元测试与服务安全自检（Python 3.12）` 与独立的 `Lint 静态检查` 两项结果），审查问题已修复并验证
+- 正式 CI 运行 ID / 尝试号、PR 源 SHA 与实际检出 SHA、`protect-main` 生效项 <!-- 按 docs/verify/github-checks.md 回读。缺失、失败、取消或仅旧提交通过均待补验，试行单列。 -->
+- [ ] 最新提交的产品 CI `单元测试与服务安全自检（Python 3.12）` 通过
+- [ ] 同一提交的独立 CI `Lint 静态检查` 两步通过，附 `verify-lint` 摘要
+- [ ] 审查问题已在原分支修复并重新验证，`review` 补测单列
 - [ ] 附 run ID、输入指纹 / 提交、环境、实际范围与 `report --run <ID>` 证据链；按需补充效率报告的缺口和未达标项
 
 <!-- 未完成审查或验证时保持上述项未勾选，issue 随通过门禁后的合并自动关闭。 -->
