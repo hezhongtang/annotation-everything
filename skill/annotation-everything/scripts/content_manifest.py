@@ -8,6 +8,27 @@ from pathlib import Path
 import stat
 
 
+# 自动更新与手动升级共用的最低运行条件。
+REQUIRED_FILES = (
+    "scripts/serve.py",
+    "SKILL.md",
+    "scripts/update.py",
+    "scripts/content_manifest.py",
+    "scripts/i18n.py",
+    "scripts/ledger.py",
+    "scripts/fsutil.py",
+    "scripts/review_overview.py",
+    "scripts/review_stop.py",
+    "scripts/review_save.py",
+    "locales/zh-CN.json",
+    "locales/en.json",
+)
+
+
+def missing_required(root: Path) -> list[str]:
+    return [name for name in REQUIRED_FILES if not (root / name).is_file()]
+
+
 def snapshot(root: Path) -> dict:
     result = {".": ["dir", stat.S_IMODE(root.stat().st_mode)]}
 

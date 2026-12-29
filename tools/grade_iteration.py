@@ -5,6 +5,7 @@
 
 每个 run 目录写 grading.json（字段 text / passed / evidence，供 skill-creator 的 viewer 与汇总脚本使用）。
 manual.json 格式：{"<断言原文>": {"passed": true, "evidence": "..."}}
+execution.json 记录执行方的执行状态与证据，未提供时只能确认产物是否存在。
 """
 
 from __future__ import annotations
@@ -36,7 +37,8 @@ def notes_of(out: Path) -> list[dict]:
         d = json.loads(f.read_text(encoding="utf-8"))
     except ValueError:
         return []
-    return d.get("notes", d) if isinstance(d, (dict, list)) else []
+    notes = d.get("notes") if isinstance(d, dict) else d
+    return notes if isinstance(notes, list) and all(isinstance(n, dict) for n in notes) else []
 
 
 def auto(case: str, out: Path, original: Path) -> dict[str, tuple[bool, str]]:
@@ -116,42 +118,106 @@ def auto(case: str, out: Path, original: Path) -> dict[str, tuple[bool, str]]:
     return r
 
 
+def grade_assertion(text: str, automatic, manual: dict) -> dict:
+    """人工判定优先。缺证和无效判分都不算已判失败，更不能把字符串 "false" 当作通过。"""
+    method, status, evidence = "manual", "pending", "待判分"
+    if text in manual:
+        item = manual[text]
+        note = item.get("evidence") if isinstance(item, dict) else None
+        if isinstance(note, str) and note.strip():
+            if item.get("status") == "unavailable":
+                status, evidence = "unavailable", note
+            elif "status" not in item and type(item.get("passed")) is bool:
+                status, evidence = ("pass" if item["passed"] else "fail"), "[人工] " + note
+    elif automatic is not None:
+        passed, note = automatic
+        method, status, evidence = "auto", ("pass" if passed else "fail"), "[自动] " + note
+    return {"text": text, "passed": status == "pass", "evidence": evidence, "method": method, "status": status}
+
+
+def execution_of(run: Path, has_outputs: bool) -> dict:
+    path = run / "execution.json"
+    if not path.exists():
+        if has_outputs:
+            return {"status": "outputs_only", "evidence": "仅核对已有产物，缺少本轮执行记录"}
+        return {"status": "not_run", "evidence": "无执行记录和输出，待运行或补证"}
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        record = None
+    if isinstance(record, dict) and record.get("status") in ("executed", "unavailable", "not_run"):
+        if isinstance(record.get("evidence"), str) and record["evidence"].strip():
+            return record
+    return {"status": "unavailable", "evidence": "请核对 execution.json 的状态和执行依据"}
+
+
+def grade_outputs(case: str, run: Path, assertions: list[str]) -> list[dict]:
+    got = auto(case, run / "outputs", EVALS / case / "files")
+    # 断言顺序可能改变。按本轮原文与对应编号的判分标准匹配，未知断言留给判分人。
+    automatic = {}
+    for rubric in (EVALS / case / "graders").glob("*.md"):
+        key = rubric.name.split("-", 1)[0]
+        if key in got:
+            text = rubric.read_text(encoding="utf-8").split("---\n", 2)[-1].strip()
+            automatic[text] = got[key]
+    path = run / "manual.json"
+    manual = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(manual, dict):
+        raise ValueError("manual.json")
+    return [grade_assertion(text, automatic.get(text.strip()), manual) for text in assertions]
+
+
+def grade_run(case: str, run: Path, assertions: list[str]) -> dict:
+    has_outputs = any(p.is_file() for p in (run / "outputs").rglob("*"))
+    execution = execution_of(run, has_outputs)
+    reason, status = execution["evidence"], execution["status"]
+    if status in ("executed", "outputs_only"):
+        if not has_outputs:
+            reason, status = "缺少 outputs，待补交本轮输出", "unavailable"
+        else:
+            try:
+                exps = grade_outputs(case, run, assertions)
+            except (ValueError, OSError, TypeError) as exc:
+                reason, status = f"无法判分（{type(exc).__name__}），请核对本轮输出与判分文件", "unavailable"
+    if status in ("not_run", "unavailable"):
+        exps = [
+            {"text": text, "passed": False, "evidence": reason, "method": "none", "status": status}
+            for text in assertions
+        ]
+    passed = sum(e["passed"] for e in exps)
+    return {
+        "execution": execution,
+        "expectations": exps,
+        "summary": {
+            "passed": passed,
+            "failed": sum(e["status"] == "fail" for e in exps),
+            "pending": sum(e["status"] == "pending" for e in exps),
+            "unavailable": sum(e["status"] == "unavailable" for e in exps),
+            "not_run": sum(e["status"] == "not_run" for e in exps),
+            "total": len(exps),
+            "pass_rate": round(passed / len(exps), 2) if exps else 0,
+        },
+    }
+
+
 def main() -> int:
     it = Path(sys.argv[1])
-    for case_dir in sorted(p for p in it.iterdir() if (p / "eval_metadata.json").exists()):
+    cases = sorted(p for p in it.iterdir() if (p / "eval_metadata.json").is_file())
+    if not cases:
+        print("not_run 无 eval_metadata.json，待提供本轮评测范围")
+    for case_dir in cases:
         meta = json.loads((case_dir / "eval_metadata.json").read_text(encoding="utf-8"))
-        original = EVALS / case_dir.name / "files"
-        for run in sorted(p for p in case_dir.iterdir() if (p / "outputs").is_dir()):
-            got = auto(case_dir.name, run / "outputs", original)
-            manual = (
-                json.loads((run / "manual.json").read_text(encoding="utf-8")) if (run / "manual.json").exists() else {}
-            )
-            exps = []
-            for k, text in enumerate(meta["assertions"], 1):
-                key = f"{k:02d}"
-                if text in manual:  # 人工判定优先（自动规则对另一种合理做法可能不公平）
-                    passed, ev = bool(manual[text]["passed"]), "[人工] " + manual[text]["evidence"]
-                elif key in got:
-                    passed, ev = got[key]
-                    ev = "[自动] " + ev
-                else:
-                    passed, ev = False, "未判定"
-                exps.append({"text": text, "passed": passed, "evidence": ev})
-            n = sum(e["passed"] for e in exps)
-            grading = {
-                "expectations": exps,
-                "summary": {
-                    "passed": n,
-                    "failed": len(exps) - n,
-                    "total": len(exps),
-                    "pass_rate": round(n / len(exps), 2) if exps else 0,
-                },
-            }
+        markers = ("execution.json", "outputs", "grading.json", "manual.json")
+        runs = sorted(p for p in case_dir.iterdir() if p.is_dir() and any((p / name).exists() for name in markers))
+        if not runs:
+            print(f"{case_dir.name} not_run 待执行评测或提供运行目录")
+        for run in runs:
+            grading = grade_run(case_dir.name, run, meta["assertions"])
             (run / "grading.json").write_text(json.dumps(grading, ensure_ascii=False, indent=2), encoding="utf-8")
-            print(
-                f"{case_dir.name}/{run.name}: {n}/{len(exps)}"
-                + "".join(f"\n   {'✓' if e['passed'] else '✗'} {e['text'][:40]}… {e['evidence'][:110]}" for e in exps)
-            )
+            summary = grading["summary"]
+            print(f"{case_dir.name}/{run.name} {grading['execution']['status']} {summary['passed']}/{summary['total']}")
+            for e in grading["expectations"]:
+                print(f"   {e['status']} {e['text'][:40]}… {e['evidence'][:110]}")
     return 0
 
 
