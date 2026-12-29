@@ -3863,6 +3863,68 @@ class SelectionBuiltinMapTests(unittest.TestCase):
         problems = vs.validate_builtin_map(repo_root=ROOT)
         self.assertEqual(problems, [], "内置映射的选择器与场景必须在真实仓库里全部可解析")
 
+    def test_text_verification_changes_trigger_strategy_fallback(self):
+        repo = self.builtin_repo("verify-text-strategy-")
+        for name in ("verify_fix", "verify_text", "verify_text_config", "verify_text_policy", "verify_text_web"):
+            repo.write(name + ".py", "# synthetic execution change\n")
+        result = repo.run_verify("plan", "--phase", "development", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        selection = json.loads(result.stdout)["selection"]
+        self.assertEqual(selection["unknown_paths"], [])
+        self.assertEqual(selection["fallback"]["kind"], "strategy_change")
+        self.assertEqual(selection["suggested"]["groups"], ["unit"])
+
+    def test_build_and_revision_changes_select_related_contracts(self):
+        for name, expected in (
+            ("build_viewer", ("build_integrity", "section_requirements", "report_freshness")),
+            ("report_check", ("build_integrity", "report_freshness")),
+            ("match", ("report_freshness", "skill_discovery")),
+        ):
+            with self.subTest(source=name):
+                repo = self.builtin_repo("verify-report-selection-")
+                repo.write(f"skill/annotation-everything/scripts/{name}.py", "# synthetic report change\n")
+                result = repo.run_verify("plan", "--phase", "development", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                selection = json.loads(result.stdout)["selection"]
+                self.assertIsNone(selection["fallback"])
+                proposed = selection["suggested"]
+                for suite in expected:
+                    self.assertIn(f"tests/test_{suite}.py", proposed["selectors_effective"])
+                if name != "match":
+                    self.assertTrue(proposed["serve_check"])
+                    self.assertIn("report-verdict-loop", proposed["scenarios"])
+
+    def test_word_pane_is_a_shared_skill_resource(self):
+        repo = self.builtin_repo("verify-word-pane-")
+        repo.write("skill/annotation-everything/word-taskpane/index.html", "<p>sample</p>")
+        result = repo.run_verify("plan", "--phase", "pr", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        selection = json.loads(result.stdout)["selection"]
+        self.assertEqual(selection["fallback"]["kind"], "shared_resource")
+        self.assertEqual(selection["suggested"]["groups"], ["all"])
+
+    def test_manifest_distinguishes_mapped_new_suites_without_relaxing_fallback(self):
+        repo = self.builtin_repo("verify-new-suites-")
+        mapped = "tests/test_build_integrity.py"
+        unmapped = "tests/test_new_area.py"
+        (repo.path / mapped).unlink()
+        repo.commit_all("合成仓库尚无构建校验")
+        repo.write(mapped, UNIT_PASS)
+        for paths in ([mapped], [mapped, unmapped]):
+            with self.subTest(paths=paths):
+                if unmapped in paths:
+                    repo.write(unmapped, UNIT_PASS)
+                result = repo.run_verify("plan", "--phase", "development", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                selection = json.loads(result.stdout)["selection"]
+                self.assertEqual(selection["fallback"]["kind"], "incomplete_manifest")
+                self.assertEqual(selection["suggested"]["groups"], ["unit"])
+                manifest = selection["manifest_check"]
+                self.assertEqual(manifest["new_tests"], paths)
+                missing = [issue for issue in manifest["problems"] if "未纳入" in issue]
+                self.assertNotIn(mapped, " ".join(missing))
+                self.assertEqual(unmapped in " ".join(missing), unmapped in paths)
+
     def test_video_sources_and_fixtures_select_all_video_tests_and_playback(self):
         repo = self.builtin_repo("verify-video-review-")
         paths = [

@@ -52,11 +52,11 @@ cat .verify/runs/<run ID>/shadow.json
 | `input_unavailable` | git 快照或有效输入读不出来 |
 | `bad_baseline` | 基线缺失或解析不了（含显式 `--baseline` 写错） |
 | `broken_rules` | 映射结构损坏、场景 ID 不在注册表、覆盖映射解析失败 |
-| `incomplete_manifest` | 映射选择器指向不存在的测试文件、场景注册表缺失、全局契约模块缺失、新增 / 删除 / 重命名的测试未纳入映射 |
+| `incomplete_manifest` | 映射选择器指向不存在的测试文件、场景注册表缺失、全局契约模块缺失、测试新增（含已纳入映射）、删除或重命名 |
 | `unknown_path` | 路径不在任何规则或允许列表（含改名伪装进允许列表、未提交的新文件） |
-| `strategy_change` | `verify.py` / `verify_selection.py` / `verify_evidence.py` / `verify_report.py` / `verify_parallel.py` / `host_isolation.py` / `.github/` / `tools/` / `pyproject.toml` 自身变化：映射边界不可信 |
+| `strategy_change` | `verify.py` / `verify_selection.py` / `verify_evidence.py` / `verify_report.py` / `verify_parallel.py` / `verify_fix.py` / `verify_text.py` 及其配置、策略、Web 模块 / `host_isolation.py` / `.github/` / `tools/` / `pyproject.toml` 自身变化：映射边界不可信 |
 | `infrastructure_change` | `tests/` 下非测试文件的新增、删除、重命名或修改 |
-| `shared_resource` | fixture、技能指引与评估资源：影响面不可静态判定，不能按扩展名放行 |
+| `shared_resource` | fixture、技能指引、Word 窗格与评估资源：影响面不可静态判定，不能按扩展名放行 |
 | `guarded_doc` | 不在允许列表内的说明文档 |
 | `no_changes` | 相对基线没有差异：不解释成「不用测」，保守按完整检查 |
 
@@ -95,10 +95,11 @@ cat .verify/runs/<run ID>/shadow.json
 
 策略 v19–v20（issue #191）新增 `video-review` 规则并覆盖视频共享边界：`video_review.py` / `video_source.py` / `video_engines.py` / `fixtures/video/` 以及承载视频状态机、接口、投递、对照页与词典的 `notes.py` / `notes_store.py` / `serve.py` / `viewer_template.html` / `build_viewer.py` / `wakeup.py` / `i18n.py` / `locales/` 共同映射到全部 `tests/test_video_*.py`、`video-review` 浏览器场景与 `serve-check`。与既有规则取并集，不缩小完整 PR 门禁。
 
+策略 v25（#265）把文本试行和修复模块列为执行配置，Word 窗格按共享资源处理。构建、核验及引文定位的建议增加对应的构建完整性、板块与核验记录测试。新增测试按是否已纳入映射分列，均回退完整检查。`tests/report_inputs.py` 等测试辅助文件仍按基础设施回退。文档豁免范围不变。
 
 ## 文档允许列表核实
 
-选测策略 v24（#267）与复用策略 v4 共用同一匹配逻辑。只接受规范的仓库相对路径，目录名中的空段、`.` 或 `..` 会取消豁免。当前允许列表只含双语 README 和头图、截图所在目录。核实覆盖根目录的 `ae.py`、`verify*.py`、`host_isolation.py`，以及 `tests/`、`tools/`、`.github/` 和 `skill/annotation-everything/scripts/` 下的程序。技能指引、运行协议、安装资源、词典、fixture 和其他 `docs/` 文档继续按原规则处理。
+自选测策略 v24（#267）起，选测与复用策略 v4 共用同一匹配逻辑。只接受规范的仓库相对路径，目录名中的空段、`.` 或 `..` 会取消豁免。当前允许列表只含双语 README 和头图、截图所在目录。核实覆盖根目录的 `ae.py`、`verify*.py`、`host_isolation.py`，以及 `tests/`、`tools/`、`.github/` 和 `skill/annotation-everything/scripts/` 下的程序。技能指引、运行协议、安装资源、词典、fixture 和其他 `docs/` 文档继续按原规则处理。
 
 策略 v11（#117）曾豁免 `GLOSSARY.md` 与 `docs/adr/`。策略 v16（#162）起，`tests/test_overview_docs.py` 读取 `GLOSSARY.md` 并遍历 `docs/adr/`（总览首页文档契约），按「开始消费文档内容时应先撤销豁免，不能用契约例外掩盖新依赖」的规则，这两条从允许列表撤销：它们的差异不再豁免产品测试，其契约测试由常规选测覆盖。
 

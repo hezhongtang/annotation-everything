@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Optional
 
 SCHEMA = "ae-verify-selection/1"
-STRATEGY_VERSION = 24
+STRATEGY_VERSION = 25
 
 # 覆盖映射的环境变量（只记「用了覆盖」这个事实，路径不进记录）
 OVERRIDE_ENV = "AE_SELECTION_MAP"
@@ -48,7 +48,7 @@ FALLBACK_KINDS = (
     "input_unavailable",  # git 快照或有效输入读不出来
     "bad_baseline",  # 基线缺失或解析不了
     "broken_rules",  # 映射表缺失字段、引用不存在的场景等
-    "incomplete_manifest",  # 测试清单不完整 / 新增、删除、重命名的测试未纳入映射
+    "incomplete_manifest",  # 测试清单不完整，或测试新增、删除、重命名
     "unknown_path",  # 未分类路径（含改名伪装、未提交的新文件）
     "strategy_change",  # 验证入口、策略或 CI 配置自身变化，映射边界不可信
     "infrastructure_change",  # 测试基础设施（浏览器 / 服务入口、辅助文件）变化
@@ -127,7 +127,6 @@ SELECTION_RULES = (
             "skill/annotation-everything/scripts/ledger.py",
             "skill/annotation-everything/scripts/report_check.py",
             "skill/annotation-everything/scripts/report_freshness.py",
-            "tests/report_inputs.py",
             "skill/annotation-everything/scripts/fsutil.py",
         ),
         selectors=(
@@ -139,6 +138,7 @@ SELECTION_RULES = (
             "tests/test_export_format.py",
             "tests/test_skill_discovery.py",
             "tests/test_review_page_skills_i18n.py",
+            "tests/test_build_integrity.py",
             "tests/test_report_check.py",
             "tests/test_report_generation_resources.py",
             "tests/test_report_reading.py",
@@ -182,6 +182,9 @@ SELECTION_RULES = (
             "tests/test_aux_cli_i18n.py",
             "tests/test_notes_exchange_i18n.py",
             "tests/test_report_alignment.py",
+            "tests/test_build_integrity.py",
+            "tests/test_section_requirements.py",
+            "tests/test_report_freshness.py",
             "tests/test_docx_review.py",
             "tests/test_docx_anchor.py",
         ),
@@ -327,9 +330,10 @@ SELECTION_RULES = (
             "tests/test_review_page_i18n.py",
             "tests/test_review_page_skills_i18n.py",
             "tests/test_skill_discovery.py",
+            "tests/test_report_freshness.py",
         ),
         scenarios=("skill-search", "skill-recommendations", "skill-i18n"),
-        why="页面匹配与技能发现逻辑",
+        why="页面匹配、改稿引文定位与技能发现逻辑",
     ),
     SelectionRule(
         rid="dict",
@@ -373,9 +377,10 @@ SELECTION_RULES = (
             "skill/annotation-everything/SKILL.md",
             "skill/annotation-everything/references/",
             "skill/annotation-everything/evals/",
+            "skill/annotation-everything/word-taskpane/",
         ),
         fallback="shared_resource",
-        why="技能指引、协议说明与评估资源影响行为面广，不能按扩展名放行",
+        why="技能指引、协议说明、评估资源与 Word 窗格影响行为面广，不能按扩展名放行",
     ),
     SelectionRule(
         rid="fixtures",
@@ -391,6 +396,11 @@ SELECTION_RULES = (
             "verify_evidence.py",
             "verify_report.py",
             "verify_parallel.py",
+            "verify_fix.py",
+            "verify_text.py",
+            "verify_text_config.py",
+            "verify_text_policy.py",
+            "verify_text_web.py",
             "host_isolation.py",
             ".github/",
             "tools/",
@@ -831,7 +841,7 @@ def _classify(repo: Path, changes: dict, strategy: dict, scenario_ids: Optional[
 def _manifest_problems(
     repo: Path, strategy: dict, classified: dict, scenario_ids: Optional[tuple], declared_scenarios: set
 ) -> list:
-    """测试清单完整性：映射声明的选择器与场景必须可解析，测试增删改名必须纳入映射。"""
+    """测试清单完整性：映射声明的选择器与场景必须可解析，测试增删改名均保守回退。"""
     problems = []
     for rule in strategy["rules"]:
         for selector in rule.selectors:
@@ -845,8 +855,13 @@ def _manifest_problems(
             for scenario in sorted(declared_scenarios):
                 if scenario != ALL_SCENARIOS and scenario not in known:
                     problems.append("规则引用了不存在的浏览器场景：%s" % scenario)
-    if classified["manifest"]["new_tests"]:
-        problems.append("新增或改名进来的测试未纳入任何映射规则：%s" % "、".join(classified["manifest"]["new_tests"]))
+    new_tests = set(classified["manifest"]["new_tests"])
+    if new_tests:
+        selectors = {selector for rule in strategy["rules"] for selector in rule.selectors}
+        if new_tests & selectors:
+            problems.append("测试清单变化（新增，已纳入映射）：%s" % "、".join(sorted(new_tests & selectors)))
+        if new_tests - selectors:
+            problems.append("新增或改名进来的测试未纳入任何映射规则：%s" % "、".join(sorted(new_tests - selectors)))
     if classified["manifest"]["deleted_tests"]:
         problems.append("测试清单变化（删除）：%s" % "、".join(classified["manifest"]["deleted_tests"]))
     if classified["manifest"]["renamed_tests"]:
