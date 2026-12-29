@@ -286,16 +286,26 @@ def scan(root: Path, *, specialists=True) -> dict:
                 report(path, name, "专项模块加载失败，核对开发工具版本后重跑", severity="blocked")
             continue
         started = time.perf_counter()
+        # 批处理只解析已读入的文本，另传允许引用的跟踪资源名，二进制内容仍不读。
+        try:
+            check = module.check
+            if hasattr(module, "prepare"):
+                resources = set(files) | {p for p, r in by_path.items() if r["kind"] == "binary"}
+                check = module.prepare(files, resources, root, steps) or check
+        except Exception:
+            check = None
         checked = 0
         failed = 0
         for path, text in files.items():
             kind = by_path[path]["kind"]
-            if kind not in applicable:
+            if kind not in applicable and path not in getattr(module, "EXTRA_PATHS", ()):
                 continue
             mark = time.perf_counter()
             try:
+                if check is None:
+                    raise RuntimeError("专项准备失败")
                 blocked = False
-                for issue in module.check(path, text, files, root):
+                for issue in check(path, text, files, root):
                     report(path, version=module.VERSION, **issue)
                     blocked = blocked or issue.get("severity") == "blocked"
                 checked += int(not blocked)
@@ -354,9 +364,9 @@ def _basic(kind, text):
         except ET.ParseError as e:
             yield _issue("xml.parse", "修复 XML 标签或命名空间", e.position[0])
     if kind in ("json", "jsonl"):
-        for line, item in enumerate(text.splitlines() if kind == "jsonl" else [text], 1):
+        for line, item in enumerate(text.removesuffix("\n").split("\n") if kind == "jsonl" else [text], 1):
             try:
-                json.loads(item)
+                json.loads(item, object_pairs_hook=list, parse_float=str)
             except json.JSONDecodeError as e:
                 yield _issue("json.parse", "修复结构，事件按原有顺序逐行核实", line + e.lineno - 1)
 

@@ -320,7 +320,7 @@ def _atomic_write(path: Path, text: str) -> None:
 def append_private(path: Path, line: str) -> None:
     """追加一行；文件不存在时以 0600 新建。"""
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+    with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as fh:
         fh.write(line if line.endswith("\n") else line + "\n")
 
 
