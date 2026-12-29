@@ -12285,8 +12285,17 @@ def analysis_smoke_checks(browser, tmp: Path):
         page.locator('#analysisBody [data-key^="Q:"][data-kind="accept"]').click()
         page.wait_for_selector("#analysisBody .analysis-answers")
         page.click("#handBtn")
-        page.wait_for_function("() => analysisCurrentRound(analysisState)?.status==='submitted'")
-        ok("waiting 1" in page.inner_text("#analysisQueue"), "分析队列独立显示等待轮次")
+        # POST 先更新当前轮次，随后 GET 才回读队列。等两者对应再核对实际显示。
+        page.wait_for_function(
+            """() => {
+                const round = analysisCurrentRound(analysisState);
+                return round?.seq === 2 && round.status === 'submitted' && analysisQueue.submitted === 1;
+            }"""
+        )
+        ok(
+            page.is_visible("#analysisQueue") and "waiting 1" in page.inner_text("#analysisQueue"),
+            "分析队列独立显示等待轮次",
+        )
         claimed = cli("claim", str(review), "--events", "analysis", "--round", "2", "--by", "Synthetic")
         cli(
             "analysis-writeback",
