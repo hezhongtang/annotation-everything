@@ -24,6 +24,7 @@ os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 _test_user = tempfile.mkdtemp(prefix="ae-test-user-")
 os.environ.setdefault("HOME", _test_user)
 os.environ.setdefault("USERPROFILE", _test_user)
+import build_viewer
 import docx_edit as de
 import docx_review as dr
 import make_sample as ms
@@ -576,18 +577,44 @@ class WritebackTests(unittest.TestCase):
         self.assertEqual(next((self.review / ".snapshots").rglob("*.docx")).read_bytes(), self.original)
 
     def test_binary_snapshot_and_page_diff_work_after_writeback(self):
-        self.document()
+        self.document(para("甲乙丙") + para("甲乙丙", "0000000B"))
+        args = [str(self.review), "--no-scan-skills", "--locale", "zh-CN"]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(build_viewer.main(["--report", str(self.source), "--out", *args]), 0)
+        selected = self.note()
+        pending = self.note(after="未选", n=1, pid="0000000B")
         notes_cli.snapshot(self.review, {"seq": 1, "target": "review"}, "base")
-        self.replace()
+        result = de.writeback(self.review, ids=[selected])
+        self.assertEqual(result["ids"], [selected])
+        self.assertEqual(Path(result["backup"]).read_bytes(), self.original)
+        written = self.source.read_bytes()
+        self.assertEqual([p.text for p in de.parse_document(member(written))], ["甲新丙", "甲乙丙"])
         notes_cli.snapshot(self.review, {"seq": 1, "target": "review"}, "draft")
         snap = self.review / ".snapshots/batch-1/base/report"
         self.assertEqual(snap.read_bytes(), self.original)
+        self.assertEqual((self.review / ".snapshots/batch-1/draft/report").read_bytes(), written)
         out = io.StringIO()
         with redirect_stdout(out):
             result = notes_cli.diff_cmd(self.review, 1, "draft", None, "zh-CN")
         self.assertEqual(result, 0)
         self.assertIn("甲乙丙", out.getvalue())
         self.assertIn("甲新丙", out.getvalue())
+        self.assertNotIn("未选", out.getvalue())
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(build_viewer.main(["--rebuild", *args]), 0)
+        manifest = json.loads((self.review / "review.json").read_text(encoding="utf-8"))
+        fp = hashlib.sha256(written).hexdigest()
+        self.assertEqual(manifest["docx"]["fingerprint"], fp)
+        self.assertEqual(manifest["docx"]["pagination"], "estimated")
+        notes = {n["id"]: n for n in store.load(self.review)["notes"]}
+        self.assertTrue(notes[selected]["docx"]["changed"])
+        self.assertEqual(notes[selected]["docx"]["fp"], self.fp)
+        self.assertEqual(notes[pending]["docx"]["fp"], fp)
+        self.assertEqual([notes[n]["status"] for n in (selected, pending)], ["open", "open"])
+        with self.assertRaises(de.SelectionError) as caught:
+            de.writeback(self.review, ids=[pending, selected])
+        self.assertEqual([(e.item, e.code) for e in caught.exception.errors], [(selected, "anchor")])
+        self.assertEqual(self.source.read_bytes(), written)
 
     def test_cli_locales_dry_run_and_tracking_warning(self):
         self.document(extra={"word/settings.xml": f'<w:settings xmlns:w="{dr.W_NS}"><w:trackRevisions/></w:settings>'})

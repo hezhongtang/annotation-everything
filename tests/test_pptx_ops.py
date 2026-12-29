@@ -571,6 +571,21 @@ class PptxOpsTests(unittest.TestCase):
         xml = member(self.source.read_bytes(), "ppt/slides/slide10.xml")
         self.assertIn(b'<a:off x="914400" y="914400"/>', xml, "安全目标的字节同样不写入")
 
+    def test_style_and_geometry_recheck_the_source_after_preview(self):
+        self.build()
+        move = self.op(geometry(x=0.2), id="move")
+        bold = self.op(text_style(bold=True), aspect="style", elem_id="4", id="bold")
+        picture = self.op(fill_style(color="FF8800"), aspect="style", slide_n=2, elem_id="11", id="picture")
+        errors = self.assert_refused("readonlyStyle", [move, bold, picture])
+        self.assertEqual([e.item for e in errors], ["picture"])
+        self.assertEqual(self.writeback([move, bold], dry_run=True)["ids"], ["move", "bold"])
+        self.original += b"external change"
+        self.source.write_bytes(self.original)
+        for ops in ([move], [bold], [move, bold]):
+            with self.subTest(ids=[op["id"] for op in ops]):
+                self.assert_refused("fingerprint", ops)
+        self.assertFalse((self.review / ".snapshots").exists())
+
     def test_multi_element_group_writes_each_target(self):
         self.build()
         one = self.op(geometry(x=0.2, y=0.2), id="one")

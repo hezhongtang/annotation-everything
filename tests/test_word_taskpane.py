@@ -71,6 +71,9 @@ class TaskpaneInteractionTests(unittest.TestCase):
     def test_manual_edit_between_items_interrupts_the_batch_and_preserves_remaining_suggestions(self):
         self.exercise_pane("manual")
 
+    def test_partial_batch_keeps_confirmed_uncertain_and_unexecuted_rows_on_reopen(self):
+        self.exercise_pane("partial")
+
     def test_overlapping_or_unreadable_threads_keep_suggestions_pending_and_separate_ranges_can_be_edited(self):
         self.exercise_pane()
 
