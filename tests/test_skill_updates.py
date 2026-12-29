@@ -221,6 +221,14 @@ class SkillUpdateTests(unittest.TestCase):
         self.check_missing_runtime("report_freshness.py")
 
     @_POSIX_AUTO_UPDATE
+    def test_auto_rejects_missing_viewer_template(self):
+        self.check_missing_runtime("viewer_template.html")
+
+    @_POSIX_AUTO_UPDATE
+    def test_auto_rejects_missing_skill_scanner(self):
+        self.check_missing_runtime("skill_sources.py")
+
+    @_POSIX_AUTO_UPDATE
     def test_auto_rejects_missing_listener(self):
         self.check_missing_runtime("listener.py")
 

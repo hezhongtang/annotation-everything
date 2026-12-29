@@ -41,9 +41,9 @@ def notes_of(out: Path) -> list[dict]:
     return notes if isinstance(notes, list) and all(isinstance(n, dict) for n in notes) else []
 
 
-def auto(case: str, out: Path, original: Path) -> dict[str, tuple[bool, str]]:
+def auto(case: str, out: Path, original: Path) -> dict[str, tuple[bool | None, str]]:
     """返回 {断言编号前缀: (passed, evidence)}，只含能程序判定的断言。"""
-    r: dict[str, tuple[bool, str]] = {}
+    r: dict[str, tuple[bool | None, str]] = {}
     rep = (out / "report.html").read_text(encoding="utf-8") if (out / "report.html").exists() else ""
     scr = (out / "script.md").read_text(encoding="utf-8") if (out / "script.md").exists() else ""
     if case == "build-review-page":
@@ -72,22 +72,28 @@ def auto(case: str, out: Path, original: Path) -> dict[str, tuple[bool, str]]:
         )
         orep = (original / "report.html").read_text(encoding="utf-8")
         oscr = (original / "script.md").read_text(encoding="utf-8")
-        added = [
-            f"{name}第{n}页"
+        pages = [
+            (f"{name}第{n}页", a, b)
             for n in (5, 6)
             for name, a, b in (
                 ("报告", section(orep, n), section(rep, n)),
                 ("讲稿", script_page(oscr, n), script_page(scr, n)),
             )
-            if b.count("供应商") > a.count("供应商")
         ]
+        missing = [label for label, a, b in pages if not a or not b]
+        added = [label for label, a, b in pages if b.count("供应商") > a.count("供应商")]
         notes = {n.get("id"): n for n in notes_of(out)}
         st5 = notes.get("n5ask", {}).get("status")
-        r["04"] = (not added and st5 == "open", f"新增「供应商」的位置：{added or '无'}；n5ask 状态：{st5}")
+        if missing:
+            r["04"] = (None, f"缺少可比对的原文或产物：{missing}")
+        else:
+            r["04"] = (not added and st5 == "open", f"新增「供应商」的位置：{added or '无'}；n5ask 状态：{st5}")
         bad = [
             k
             for k in ("n3kpi", "n4talk", "n6both")
-            if notes.get(k, {}).get("status") != "resolved" or not str(notes.get(k, {}).get("resolution", "")).strip()
+            if notes.get(k, {}).get("status") != "resolved"
+            or not isinstance(notes[k].get("resolution"), str)
+            or not notes[k]["resolution"].strip()
         ]
         r["05"] = (not bad, f"未标已处理或缺处理说明：{bad or '无'}")
         idx = (
@@ -131,7 +137,8 @@ def grade_assertion(text: str, automatic, manual: dict) -> dict:
                 status, evidence = ("pass" if item["passed"] else "fail"), "[人工] " + note
     elif automatic is not None:
         passed, note = automatic
-        method, status, evidence = "auto", ("pass" if passed else "fail"), "[自动] " + note
+        method, evidence = "auto", "[自动] " + note
+        status = "unavailable" if passed is None else "pass" if passed else "fail"
     return {"text": text, "passed": status == "pass", "evidence": evidence, "method": method, "status": status}
 
 

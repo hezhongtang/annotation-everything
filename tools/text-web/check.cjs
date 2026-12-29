@@ -99,10 +99,19 @@ for (const [index, [file, kind, , text]] of fragments.entries()) {
     report(category + "syntax", error.loc.line);
     continue;
   }
+  // Babel can keep a type declaration as the sole global for a name also used at runtime.
+  const runtimeGlobals = Object.create(null);
   traverse(ast, {
     Program(p) {
       for (const key of Object.keys(p.scope.bindings)) shared.add(key);
-      p.stop();
+      if (!tsx) p.stop();
+    },
+    "Identifier|JSXIdentifier"(p) {
+      const {name} = p.node;
+      if (!p.scope.hasGlobal(name) || p.scope.getBinding(name)) return;
+      if (!p.isReferencedIdentifier() && !p.isBindingIdentifier()) return;
+      if (p.findParent(q => q.isTSType() || q.isTSInterfaceDeclaration() || q.isTSTypeAliasDeclaration())) return;
+      runtimeGlobals[name] = p.node;
     }
   });
   programs.push(() => {
@@ -124,7 +133,7 @@ for (const [index, [file, kind, , text]] of fragments.entries()) {
           checkImport(p.node.arguments[0]);
       },
       Program(p) {
-        for (const [name, ref] of Object.entries(p.scope.globals)) {
+        for (const [name, ref] of Object.entries(tsx ? runtimeGlobals : p.scope.globals)) {
           if (!Object.hasOwn(allowed, name) && !shared.has(name)) report(category + "undefined", ref.loc.start.line);
         }
       },

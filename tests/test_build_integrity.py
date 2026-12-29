@@ -73,6 +73,20 @@ class BuildIntegrityTests(unittest.TestCase):
             self.assertEqual(self.index.read_bytes(), REPORT.encode())
             self.assertFalse(self.manifest.exists())
 
+    def test_unrelated_sources_field_does_not_authorize_replacing_both_files(self):
+        self.out.mkdir()
+        self.index.write_text("Unrelated document", encoding="utf-8")
+        for unrelated in ([], {"other": "notes"}, {"report": "unrelated.html"}):
+            with self.subTest(sources=unrelated):
+                self.manifest.write_text(json.dumps({"sources": unrelated}), encoding="utf-8")
+                before = self.pair()
+                with self.assertRaises(build_viewer.BuildError):
+                    self.build()
+                self.assertEqual(before, self.pair())
+        legacy = {"reviewId": "a" * 16, "sources": {"report": "../source.html"}}
+        self.manifest.write_text(json.dumps(legacy), encoding="utf-8")
+        self.assertEqual(self.build(rebuild=True)["reviewId"], legacy["reviewId"])
+
     def test_invalid_navigation_lists_origins_and_never_repairs_ranges(self):
         link = '<a href="#page-beta" data-range-start="beta" data-range-end="alpha">Backwards</a>'
         broken = REPORT.replace("One", link)
@@ -123,6 +137,30 @@ class BuildIntegrityTests(unittest.TestCase):
         (inside / "present.png").write_bytes(b"synthetic")
         self.assertEqual(assets()["status"], "pass")
 
+    def test_imported_styles_must_be_packaged_before_delivery(self):
+        sheet = self.base / "theme.css"
+        demo = """/* @import 'ignored.css'; */ .sample::before { content: "@import 'example.css';" }"""
+        link = '<link rel="stylesheet" href="theme.css">'
+        for rule in ("@import 'missing.css';", '@IMPORT /* theme */"missing.css";', "@import url(missing.css);"):
+            with self.subTest(rule=rule):
+                for inline in (False, True):
+                    sheet.write_text(rule + demo, encoding="utf-8")
+                    head = f"<style>{rule}{demo}</style>" if inline else link
+                    self.report.write_text(head + REPORT, encoding="utf-8")
+                    warnings = " ".join(self.build()["warnings"])
+                    self.assertIn("missing.css", warnings)
+                    self.assertNotIn("ignored.css", warnings)
+                    self.assertNotIn("example.css", warnings)
+                    result = report_check.check_report(self.report, locale="zh-CN")
+                    assets = next(row for row in result["checks"] if row["id"] == "report.assets")
+                    self.assertEqual(assets["status"], "fail")
+                    self.assertIn("@import", assets["detail"])
+                    self.assertFalse(result["verdict"]["programPassed"])
+        sheet.write_text(demo + ".page { background: white; }", encoding="utf-8")
+        self.report.write_text(link + REPORT, encoding="utf-8")
+        self.assertFalse(self.build(rebuild=True)["warnings"])
+        self.assertTrue(report_check.check_report(self.report)["verdict"]["programPassed"])
+
     def test_untrusted_notes_require_confirmation_without_moving_other_notes(self):
         unstable = REPORT.replace(' data-key="alpha"', "")
         self.report.write_text(unstable, encoding="utf-8")
@@ -142,6 +180,21 @@ class BuildIntegrityTests(unittest.TestCase):
             self.assertFalse(safe.get("orphan"))
         notes_store.update(self.out, note["id"], {"page": 2, "key": "beta", "orphan": False})
         self.assertFalse(self.build(rebuild=True)["remap"]["orphans"])
+
+    def test_unchanged_pages_without_stable_keys_still_check_the_saved_key(self):
+        html = REPORT.replace('data-key="alpha"', 'id="page-first"').replace(' data-key="beta"', "")
+        self.report.write_text(html, encoding="utf-8")
+        self.build()
+        _, same = notes_store.add(self.out, {"page": 1, "key": "first", "text": "Same content and id"})
+        _, other = notes_store.add(self.out, {"page": 2, "key": "p1", "text": "Wrong page"})
+        result = self.build(rebuild=True)
+        self.assertEqual([row["id"] for row in result["remap"]["orphans"]], [other["id"]])
+        notes = {row["id"]: row for row in notes_store.load(self.out)["notes"]}
+        self.assertFalse(notes[same["id"]].get("orphan"))
+        self.assertTrue(notes[other["id"]]["orphan"])
+        self.assertEqual((notes[other["id"]]["page"], notes[other["id"]]["key"]), (2, "p1"))
+        self.report.write_text(html.replace("One", "Edited"), encoding="utf-8")
+        self.assertEqual(len(self.build(rebuild=True)["remap"]["orphans"]), 2)
 
     def test_saved_positional_key_conflicting_with_stable_old_page_requires_confirmation(self):
         self.build()

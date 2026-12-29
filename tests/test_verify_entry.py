@@ -405,6 +405,21 @@ def check(path,text,files,root):
         self.assertEqual(result["complete"], expected == 0)
         return result
 
+    def test_trial_counts_markdown_python_fences_for_ruff_format_only(self):
+        self.prepare_trial()
+        self.repo.write("docs/guide.md", "~~~Python\nx= 1\n~~~\n\n```` py\ny= 2\n````\n")
+        self.repo.write("docs/example.md", "~~~~md\n```python\nx= 1\n```\n~~~~\n")
+        self.repo.write("docs/regular.md", "```python\nx= 3\n```\n")
+        self.repo.git("add", "docs")
+        report = self.trial(0)
+        steps = {r["step"]: r for r in report["steps"] if r["tool"] == "ruff"}
+        count = report["coverage"]["python"]["executed"]
+        self.assertEqual(steps["check"]["files"], count)
+        self.assertEqual(steps["format"]["files"], count + 2)
+        rows = {row["path"]: row["fragments"] for row in report["files"] if row.get("kind") == "markdown"}
+        self.assertEqual(rows["docs/guide.md"], [{"kind": "python", "line": 1}, {"kind": "python", "line": 5}])
+        self.assertEqual(rows["docs/example.md"], [])
+
     def test_trial_needs_the_modules_it_registers(self):
         self.prepare_trial()
         self.repo.write("page.html", "<p>example</p>\n")
@@ -804,6 +819,18 @@ class OutcomeTests(VerifyEntryTestCase):
         self.assertEqual(record["result"]["counts"]["cases"], 0)
         self.assertFalse(record["result"]["usable_as_evidence"])
 
+    def test_unit_shutdown_failure_after_passing_cases_invalidates_ci(self):
+        self.unit(UNIT_PASS + "\nimport atexit, os\natexit.register(os._exit, 7)\n")
+        self.repo.commit_all("合成单元用例全部通过但进程退出失败")
+        p, record = self.outcome_of("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        group = record["groups"][0]
+        self.assertGreater(group["counts"]["passed"], 0)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(group["outcome"], "error")
+        self.assertEqual(group["exit_status"], 7)
+        self.assertFalse(record["result"]["usable_as_evidence"])
+        self.assertEqual(self.repo.run_verify("report", "--latest", "--gate", "ci").returncode, 1)
+
     def test_child_that_escapes_the_runner_is_not_a_pass(self):
         self.unit(UNIT_HARD_EXIT)
         self.repo.commit_all("合成硬退出")
@@ -1134,6 +1161,34 @@ class IsolationLockTests(VerifyEntryTestCase):
         self.assertTrue(record["environment"]["isolation"]["mechanism"])
         self.assertIn("锁等待", p.stdout, "报告文本要呈现锁等待")
         self.assertEqual(holder.wait(timeout=15), 0)
+
+    def test_passed_group_requires_matching_lock_evidence(self):
+        result = self.repo.run_verify("run", "--group", "browser", extra_env=self.lock_env())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        path = self.repo.artifact_dir / "runs" / self.repo.latest_run_id() / "record.json"
+        original = path.read_bytes()
+        for damage in ("missing", "resources", "wait", "held", "short"):
+            with self.subTest(damage=damage):
+                record = json.loads(original)
+                group = record["groups"][0]
+                if damage == "missing":
+                    del group["lock"]
+                elif damage == "resources":
+                    group["lock"]["resources"] = []
+                elif damage == "wait":
+                    group["lock"]["wait_seconds"] = -1
+                elif damage == "held":
+                    del group["lock"]["held_seconds"]
+                else:
+                    group["lock"]["held_seconds"] = 0
+                path.write_text(json.dumps(record), encoding="utf-8")
+                report = self.repo.run_verify("report", "--latest", "--json")
+                self.assertEqual(report.returncode, 1)
+                checked = json.loads(report.stdout)
+                self.assertFalse(checked["result"]["usable_as_evidence"])
+                self.assertIn("锁", " ".join(checked["report_validation"]["problems"]))
+        path.write_bytes(original)
+        self.assertEqual(self.repo.run_verify("report", "--latest").returncode, 0)
 
     def test_lock_wait_timeout_is_failure_and_external_holder_survives(self):
         holder = self.start_holder(hold=2.0)
@@ -1823,6 +1878,26 @@ class LintGroupTests(VerifyEntryTestCase):
         self.assertEqual(report.returncode, 1)
         self.assertIn("Ruff 未启动", report.stdout)
         self.assertNotIn("有用例失败", report.stdout)
+
+    def test_ci_lint_summary_keeps_verified_failures_and_rejects_damaged_steps(self):
+        cases = (
+            ({"SYNTH_RUFF_CHECK_FAILED": "1"}, "failed", "passed"),
+            ({"SYNTH_RUFF_FORMAT_FAILED": "1"}, "passed", "failed"),
+            ({"SYNTH_UV_CACHE": "denied"}, "blocked", "blocked"),
+        )
+        for env, check, fmt in cases:
+            with self.subTest(env=env):
+                run = self.repo.run_verify("run", "lint", "--phase", "ci", extra_env=env)
+                self.assertEqual(run.returncode, 1)
+                command = ("report", "--latest", "--gate", "ci-lint")
+                report = self.repo.run_verify(*command)
+                self.assertEqual(report.returncode, 1)
+                self.assertIn("Ruff check · " + check, report.stdout)
+                self.assertIn("Ruff format · " + fmt, report.stdout)
+                if check == "blocked":
+                    self.assertIn("工具准备 2 · cache_denied", report.stdout)
+                self.repo.write(".verify/runs/%s/lint.log" % self.repo.latest_run_id(), "broken")
+                self.assertIn("Ruff 分步结果未知", self.repo.run_verify(*command).stdout)
 
     def test_lint_missing_uv_preserves_both_blocked_steps(self):
         p = self.repo.run_verify("run", "lint", "--no-reuse", "--json", extra_env={"PATH": self.temp.name})
@@ -2806,6 +2881,45 @@ class ReportTests(VerifyEntryTestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(json.loads(p.stdout)["run_id"], record["run_id"])
 
+    def test_report_rechecks_related_lock_for_effective_selectors(self):
+        self.repo.write("tests/test_ae_cli.py", UNIT_PASS)
+        self.repo.commit_all("合成需持锁的相关单元")
+        record = self.prepare("run", "unit-related", "tests/test_synth.py", "test_ae_cli.AlphaTests.test_alpha_ok")
+        group = record["groups"][0]
+        self.assertEqual(group["resources"], ["host-state"])
+        self.assertEqual(self.repo.run_verify("report", "--latest").returncode, 0)
+        group["resources"] = []
+        group["lock"] = {"resources": [], "wait_seconds": 0, "held_seconds": 0}
+        path = self.repo.write(".verify/runs/%s/record.json" % record["run_id"], json.dumps(record))
+        damaged = path.read_bytes()
+        report = self.repo.run_verify("report", "--latest", "--json")
+        self.assertEqual(report.returncode, 1)
+        checked = json.loads(report.stdout)
+        self.assertFalse(checked["result"]["usable_as_evidence"])
+        self.assertIn("锁", " ".join(checked["report_validation"]["problems"]))
+        self.assertEqual(path.read_bytes(), damaged)
+
+    def test_report_rejects_inconsistent_unit_exit_without_rewriting_old_records(self):
+        for args in (("unit",), ("unit-related", "tests/test_synth.py")):
+            record = self.prepare("run", *args)
+            path = self.repo.artifact_dir / "runs" / record["run_id"] / "record.json"
+            self.assertEqual(self.repo.run_verify("report", "--latest").returncode, 0)
+            for status in (7, None, False):
+                with self.subTest(group=args[0], status=status):
+                    record["groups"][0]["exit_status"] = status
+                    path.write_text(json.dumps(record), encoding="utf-8")
+                    report = self.repo.run_verify("report", "--latest", "--json")
+                    self.assertEqual(report.returncode, 1)
+                    self.assertFalse(json.loads(report.stdout)["result"]["usable_as_evidence"])
+            record["wrapper_version"] = record["wrapper"]["version"] = 2
+            del record["groups"][0]["exit_status"]
+            del record["groups"][0]["lock"]
+            del record["context"]["selectors_effective"]
+            path.write_text(json.dumps(record), encoding="utf-8")
+            original = path.read_bytes()
+            self.assertEqual(self.repo.run_verify("report", "--latest").returncode, 0)
+            self.assertEqual(path.read_bytes(), original)
+
     def test_current_gate_checks_phase_scope_expiry_and_commit_without_rewriting_history(self):
         self.repo.write("tests/e2e_scenarios.py", E2E_SCENARIOS_STUB)
         self.repo.write("tests/e2e_browser.py", BROWSER_SCENARIO_STUB.replace('"partial"', '"full"'))
@@ -2857,6 +2971,19 @@ class ReportTests(VerifyEntryTestCase):
         gate(rid, 1)
         self.assertEqual(self.repo.run_verify("report", "--run", rid).returncode, 0)
         self.assertEqual(path.read_bytes(), raw)
+
+    def test_pr_gate_rejects_contradictory_browser_counts_despite_success_summary(self):
+        self.repo.write("tests/e2e_scenarios.py", E2E_SCENARIOS_STUB)
+        browser = BROWSER_SCENARIO_STUB.replace('"partial"', '"full"')
+        self.repo.write(
+            "tests/e2e_browser.py",
+            browser.replace('print("AE-SCENARIOS:', 'records[0]["checks"]["failed"] = 1\nprint("AE-SCENARIOS:'),
+        )
+        self.repo.commit_all("合成浏览器摘要与场景计数冲突")
+        self.prepare("run", "all", "--phase", "pr")
+        report = self.repo.run_verify("report", "--latest", "--gate", "pr", "--json")
+        self.assertEqual(report.returncode, 1)
+        self.assertIn("浏览器", "".join(json.loads(report.stdout)["report_validation"]["problems"]))
 
     def test_report_of_a_failed_run_is_not_a_success(self):
         self.unit(UNIT_PASS.replace("self.assertEqual(1 + 1, 2)", "self.assertEqual(1 + 1, 3)"))

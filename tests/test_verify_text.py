@@ -153,6 +153,34 @@ class RuntimeImportsTests(unittest.TestCase):
         )
         self.assertTrue(all(issue["rule"] == "python.stdlib" for _, issue in bad))
 
+    def test_import_aliases_and_named_literal_arguments(self):
+        source = (
+            "from importlib import import_module as load\n"
+            "from builtins import __import__ as fetch\n"
+            "import importlib as tools\n"
+            "load('json')\n"
+            "fetch(name='os')\n"
+            "tools.import_module(name='pathlib')\n"
+            "load('outside.mod')\n"
+            "fetch('third_party')\n"
+            "tools.import_module(name='external')\n"
+            "__import__(name='unsupported')\n"
+            "def inner(load):\n"
+            "    load('local argument')\n"
+            "def nested():\n"
+            "    from importlib import import_module as inside\n"
+            "    inside('not_installed')\n"
+            "def unrelated(inside):\n"
+            "    inside('other argument')\n"
+            "def parse():\n"
+            "    from json import loads as load\n"
+            "    load('null')\n"
+        )
+        self.assertEqual(
+            [(item["rule"], item["line"]) for _, item in verify_text.runtime_issues({"ae.py": source})],
+            [("python.stdlib", line) for line in (7, 8, 9, 10, 15)],
+        )
+
     def test_shipped_runtime_obeys_existing_dependency_contract(self):
         root = Path(__file__).resolve().parents[1]
         paths = [root / "ae.py", *(root / "skill/annotation-everything/scripts").rglob("*.py")]

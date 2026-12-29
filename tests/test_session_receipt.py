@@ -188,6 +188,26 @@ class SessionReceiptTests(unittest.TestCase):
         self.assertEqual((taken["state"], taken["receipt"]), ("processing", "confirmed"))
         self.assertTrue(serve.review_row("3" * 16, {"dir": str(self.review), "port": None})["receiptConfirmed"])
 
+    def test_duplicate_dispatch_checks_the_recorded_ack_without_replaying(self):
+        binding = self.write_desktop_binding()
+        store.handoff_submit(self.review, "Synthetic retry")
+        self.record_delivery(
+            binding, "accepted", messageId="msg-1", reviewId=binding["reviewId"], threadId=binding["threadId"]
+        )
+        wakeup.acknowledge(self.review, "handoff", 1, "msg-1", binding["threadId"])
+        self.assertEqual(wakeup.deliver(self.review, "handoff", 1)["state"], "received")
+        self.record_delivery(binding, "received", receivedAt=None)
+        path = self.review / wakeup.DELIVERY_FILE
+        damaged = path.read_bytes()
+        self.assertEqual(wakeup.deliver(self.review, "handoff", 1)["state"], "unconfirmed")
+        self.assertEqual(path.read_bytes(), damaged)
+        self.record_delivery(binding, "received", reviewId="4" * 16)
+        mismatched = path.read_bytes()
+        with self.assertRaises(ValueError):
+            wakeup.deliver(self.review, "handoff", 1)
+        self.assertEqual(path.read_bytes(), mismatched)
+        self.assertEqual(self.batch()["status"], "pending")
+
     def test_desktop_receipt_requires_the_matching_delivery_and_chat_ack(self):
         binding = self.write_desktop_binding()
         store.handoff_submit(self.review, "Synthetic desktop proof")
@@ -200,6 +220,9 @@ class SessionReceiptTests(unittest.TestCase):
         for name, target, changes in (
             ("stage", f"{binding['bindingId']}:review:1", {}),
             ("review", key, {"reviewId": "4" * 16}),
+            ("missing chat", key, {"reviewId": binding["reviewId"]}),
+            ("missing review", key, {"threadId": binding["threadId"]}),
+            ("invalid state", key, {"state": "processing"}),
             ("chat", key, {"threadId": "22222222-2222-4222-8222-222222222223"}),
             ("batch", key, {"seq": 2}),
             ("event", key, {"event": "review"}),
@@ -213,7 +236,7 @@ class SessionReceiptTests(unittest.TestCase):
                 path.write_text(json.dumps(stale), encoding="utf-8")
                 status = wakeup.public_status(self.review)
                 self.assertEqual(status["receiver"]["state"], "unconfirmed")
-                self.assertNotEqual(status["state"], "received")
+                self.assertNotIn(status["state"], ("received", "processing"))
                 if name in ("missing ack", "invalid ack"):
                     # Only a fresh acknowledgement from the original chat recovers this exact message.
                     wakeup.acknowledge(self.review, "handoff", 1, "msg-1", binding["threadId"])

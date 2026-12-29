@@ -80,6 +80,34 @@ class TextPolicyTests(unittest.TestCase):
         self.assertEqual(assess(self.scan(), self.baseline, replace(full, stage="trial"))["status"], "trial")
         self.assertEqual(assess(self.scan(), self.baseline, replace(full, evidence={}))["stage"], "trial")
 
+    def test_later_basic_defects_in_the_same_file_block_an_approved_rule(self):
+        from verify_text_policy import Rule, gate
+
+        evidence = dict(
+            defect="新增冲突",
+            bad="双处",
+            good="单处存量",
+            boundary="移行",
+            review="已核实",
+            fix="消除新增",
+            first_seconds=0,
+            seconds=1,
+        )
+        for name, defect in (("conflict", b"<<<<<<< current"), ("control", b"\x00"), ("eol", b"\r")):
+            with self.subTest(name=name):
+                self.source.write_bytes(defect + b"\n")
+                self.baseline.write_bytes(json.dumps(self.scan()).encode())
+                digest = hashlib.sha256(self.baseline.read_bytes()).hexdigest()
+                rule = Rule("text." + name, "text", "1", digest, stage="new", evidence=evidence)
+                self.source.write_bytes(defect + b"\nplain\n" + defect + b"\n")
+                report = self.scan()
+                result = gate(report, self.baseline, [rule])
+                self.assertEqual(result["exit_code"], 1)
+                self.assertEqual([row["line"] for row in report["issues"]], [1, 3])
+                self.assertEqual(len(result["decisions"][0]["new"]), 1)
+                self.source.write_bytes(b"plain\n" + defect + b"\n")
+                self.assertEqual(gate(self.scan(), self.baseline, [rule])["exit_code"], 0)
+
     def test_multiplicities_and_independent_versions(self):
         from verify_text_policy import Rule, assess
 

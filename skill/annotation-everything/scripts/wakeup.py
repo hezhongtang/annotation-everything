@@ -610,14 +610,17 @@ def deliver(review, event, seq, *, expected_binding=_ANY_BINDING):
             return {"state": "skipped", "reason": "word-receiver-changed"}
         if not target or target.get("status") != expected:
             return {"state": "skipped", "reason": "batch-not-awaiting-receipt"}
-        previous = _deliveries(review)["items"].get(key, {})
-        if (
-            previous.get("state") in ("accepted", "received", "unconfirmed")
-            and previous.get("cancelState") != "confirmed"
-        ):
-            return previous
-        if previous.get("state") == "sending":
-            return _record(review, key, {"state": "unconfirmed", "errorCode": "interrupted-after-dispatch"})
+        history = _deliveries(review)["items"]
+        previous = history.get(key, {})
+        if not isinstance(previous, dict):
+            raise ValueError("invalid-delivery-history")
+        if key in history and previous.get("cancelState") != "confirmed":
+            if not _matches_delivery(key, previous, binding):
+                raise ValueError("invalid-delivery-history")
+            if previous.get("state") in ("accepted", "received", "unconfirmed"):
+                return _delivery_evidence(previous)
+            if previous.get("state") == "sending":
+                return _record(review, key, {"state": "unconfirmed", "errorCode": "interrupted-after-dispatch"})
         attempt = int(previous.get("deliveryAttempt", 1)) + 1 if previous else 1
         message_id = str(
             uuid.uuid5(
@@ -762,8 +765,11 @@ def _matches_delivery(key, item, binding):
     event, seq = item.get("event"), item.get("seq")
     return (
         item.get("bindingId") == binding["bindingId"]
-        and item.get("reviewId", binding["reviewId"]) == binding["reviewId"]
-        and item.get("threadId", binding["threadId"]) == binding["threadId"]
+        and (
+            ("reviewId" not in item and "threadId" not in item)
+            or (item.get("reviewId") == binding["reviewId"] and item.get("threadId") == binding["threadId"])
+        )
+        and item.get("state") in ("connecting", "sending", "accepted", "received", "unconfirmed", "failed")
         and isinstance(event, str)
         and event in DELIVERY_EVENTS
         and type(seq) is int

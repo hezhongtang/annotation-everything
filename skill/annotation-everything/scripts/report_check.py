@@ -68,6 +68,7 @@ KNOWN_RECORD_CHECKS = {
 # 讲稿关联的检查项（#73 适用性规则）：没有讲稿时这些项不计入覆盖总数，
 # 也不要求声明；声明了 pass 就是虚假的已检查，按程序检查失败暴露。
 SCRIPT_SCOPED_CHECKS = ("content.script-consistency", "structure.length")
+SCRIPT_REQUESTED = ("true", "yes", "是", "需要")
 # 记录 method.kind 的封闭取值（#74 决策 14）：实际生成方法必须声明类别与名称；
 # 外部方法还须写实际调用依据（invocation）——扫描到候选或名字出现不算已采用。
 METHOD_KINDS = ("builtin", "external")
@@ -145,6 +146,7 @@ class Checks:
     def __init__(self, locale: str):
         self.locale = locale
         self.warnings: list[str] = []
+        self.reading: dict | None = None
         self.items: dict[str, dict] = {
             cid: {"id": cid, "status": "not_applicable", "code": None, "detail": ""} for cid in self.ORDER
         }
@@ -329,6 +331,9 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
             supported=RECORD_SCHEMA,
         )
         return None, False
+    # 只按已知版本读取材料登记。其他字段损坏也不能抹去全部材料不可读的初稿阻断依据。
+    if isinstance(record.get("sources"), list):
+        c.reading = check_reading(record, c)
     missing = [f for f in REQUIRED_RECORD_FIELDS if f not in record]
     if missing:
         c.set("record.structure", "fail", code="record.field-missing", fields="、".join(missing))
@@ -362,6 +367,10 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
     ):
         if not isinstance(record[field], want):
             type_errors.append(field)
+    if isinstance(record["openItems"], list):
+        for i, item in enumerate(record["openItems"]):
+            if not isinstance(item, dict) or not _text(item.get("item")) or type(item.get("blocking")) is not bool:
+                type_errors.append(f"openItems[{i}]{{item,blocking}}")
     if isinstance(record["sources"], list) and any(
         isinstance(source, dict) and (not isinstance(source.get("path"), str) or "\0" in source["path"])
         for source in record["sources"]
@@ -430,12 +439,8 @@ def script_declared_but_missing(record: dict | None, script_present: bool) -> bo
     if record is None or script_present:
         return False
     links = record["links"]
-    requested = record["request"].get("script")
-    return (
-        requested is True
-        or str(requested).strip().lower() in ("yes", "是", "需要")
-        or bool(links.get("script") or links["sha256"].get("script"))
-    )
+    choice = str(record["request"].get("script")).strip().lower()
+    return choice in SCRIPT_REQUESTED or bool(links.get("script") or links["sha256"].get("script"))
 
 
 def check_page_refs(record: dict | None, pages: list[dict], c: Checks) -> bool:
@@ -591,9 +596,7 @@ def valid_ref(r: object) -> bool:
     """refs[] 条目：path + locator 必填，quote / found 可选但类型要对。"""
     if not isinstance(r, dict):
         return False
-    if not isinstance(r.get("path"), str) or not r["path"]:
-        return False
-    if not isinstance(r.get("locator"), str) or not r["locator"]:
+    if not _text(r.get("path")) or not _text(r.get("locator")):
         return False
     if "found" in r and not isinstance(r["found"], bool):
         return False
@@ -614,7 +617,8 @@ def analyze_claims(record: dict) -> dict:
         "missing_evidence": [],
     }
     sources = {s.get("path"): s for s in record["sources"] if isinstance(s, dict)}
-    for f in record["findings"]:
+    unreadable = {s["path"] for s in record["sources"] if isinstance(s, dict) and s.get("status") == "unreadable"}
+    for i, f in enumerate(record["findings"]):
         if not isinstance(f, dict):
             continue
         claim = claim_label(f)
@@ -627,10 +631,11 @@ def analyze_claims(record: dict) -> dict:
             info["bad"].append(claim)
             continue
         cited = f.get("sources") or []
-        basis = f.get("basis")
-        if not refs or not cited or not isinstance(basis, str) or not basis.strip():
-            info["missing_evidence"].append(claim)
-        if isinstance(refs, list) and any(r["path"] not in cited or r["path"] not in sources for r in refs):
+        if not refs or not cited or not _text(f.get("basis")) or not _text(f.get("claim")) or not f.get("pages"):
+            info["missing_evidence"].append(f"findings[{i}] · {claim}")
+        if unreadable.intersection(cited) or any(
+            r["path"] not in cited or r["path"] not in sources for r in refs or []
+        ):
             info["unlocatable" if support == "supported" else "unfound_ref"].append(claim)
         if support is None:
             info["missing_support"].append(claim)
@@ -1594,6 +1599,7 @@ def check_record_deliverables(record: dict, base_dir: Path, c: Checks, pages: li
     def fail(code, part, detail="", slide=None):
         key = {
             "required": "Required",
+            "duplicate": "Duplicate",
             "bad": "Bad",
             "missing": "Missing",
             "stale": "Stale",
@@ -1652,6 +1658,7 @@ def check_record_deliverables(record: dict, base_dir: Path, c: Checks, pages: li
                 "state": "missing",
             }
         )
+    required_paths = {}
     for index, item in enumerate(items):
         start = len(problems)
         label = f"deliverables[{index}]"
@@ -1703,6 +1710,12 @@ def check_record_deliverables(record: dict, base_dir: Path, c: Checks, pages: li
             info["state"] = "missing"
             continue
         try:
+            if required:
+                stat = path.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                if identity in required_paths:
+                    fail("duplicate", f"{file_name} ↔ {required_paths[identity]}")
+                    continue
             package = pptx_check.check_deck(path, locale=c.locale)
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, pptx_check.CheckInputError) as exc:
             fail("package", file_name, str(exc))
@@ -1798,6 +1811,8 @@ def check_record_deliverables(record: dict, base_dir: Path, c: Checks, pages: li
         if statuses["file"] != "pass" or statuses["consistency"] != "pass":
             actions.append(t(c.locale, "check.deck.rebuild"))
         if len(problems) == start and not actions and not info["openIssues"]:
+            if required:
+                required_paths[identity] = file_name
             info.update(state="ready", deliverable=True, resume="")
         elif actions:
             info["resume"] = " ".join(actions + [_text(item.get("resume"))]).strip()
@@ -1894,16 +1909,16 @@ def _posix_norm(source: str, target: str) -> str:
 
 
 _NUMBER_TOKEN = re.compile(
-    r"[+-]?(?:[0-9]+(?:[0-9,，]*[0-9])?(?:\.[0-9]+)?|\.[0-9]+)"
-    r"(?:[eE][+-]?[0-9]+)?"
+    r"[+−-]?(?:[0-9]+(?:[0-9,，]*[0-9])?(?:\.[0-9]+)?|\.[0-9]+)"
+    r"(?:[eE][+−-]?[0-9]+)?"
 )
 
 
 def _numeric_tokens(text: str) -> set[str]:
     """抽取文本里的数字令牌，归一化成可比较的 Decimal 文本（12 与 12.0 相等）。"""
     tokens: set[str] = set()
-    for match in _NUMBER_TOKEN.finditer(text.replace("，", ",").replace("−", "-")):
-        raw = match.group(0).replace(",", "")
+    for match in _NUMBER_TOKEN.finditer(text):
+        raw = match.group(0).replace("，", "").replace(",", "").replace("−", "-")
         try:
             tokens.add(str(Decimal(raw).normalize()))
         except (InvalidOperation, ValueError):
@@ -2060,11 +2075,7 @@ def summarize(
     if deliverable:
         deliverable = all(coverage[k] == "covered" for k in ("content", "structure", "visual"))
         if deliverable:
-            blocking = [
-                x.get("item")
-                for x in record["openItems"]
-                if isinstance(x, dict) and x.get("blocking") is True and isinstance(x.get("item"), str)
-            ]
+            blocking = [x["item"] for x in record["openItems"] if x["blocking"]]
             if blocking:
                 deliverable = False
                 reasons.append(t(checks.locale, "check.reason.blocking", items="；".join(blocking)))
@@ -2147,7 +2158,7 @@ def summarize(
         if not _text(req.get("length")) and not length_info:
             gaps.append("length")
         choice = str(req.get("script")).lower().strip()
-        if choice not in (("true", "yes", "是", "需要") if script_present else ("false", "no", "否", "不需要")):
+        if choice not in (SCRIPT_REQUESTED if script_present else ("false", "no", "否", "不需要")):
             gaps.append("script")
         method = record["method"]
         specified = _text(method.get("requested"))
@@ -2225,8 +2236,8 @@ def summarize(
             "openItems": {"n": 0, "blocking": 0}
             if record is None
             else {
-                "n": sum(1 for x in record["openItems"] if isinstance(x, dict)),
-                "blocking": sum(1 for x in record["openItems"] if isinstance(x, dict) and x.get("blocking") is True),
+                "n": len(record["openItems"]),
+                "blocking": sum(x["blocking"] for x in record["openItems"]),
             },
             "scopes": scopes,
             "checklist": checklist,
@@ -2322,7 +2333,6 @@ def check_report(
     claims_info = None
     calc_pending: list[str] = []
     source_stale = False
-    reading = None
     revision = None
     alignment = None
     length_info = None
@@ -2341,7 +2351,6 @@ def check_report(
         if script_text is None and not script_declared_but_missing(record, False):
             applicable.difference_update(SCRIPT_SCOPED_CHECKS)
         check_record_checks(record, c, script_present=script_text is not None)
-        reading = check_reading(record, c)
         check_visual_views(record, pages, c)
         length_info = check_record_length(record, pages, c)
         revision = check_record_revision(record, c)
@@ -2370,7 +2379,7 @@ def check_report(
         claims_info=claims_info,
         calc_pending=calc_pending,
         source_stale=source_stale,
-        reading=reading,
+        reading=c.reading,
         script_present=script_text is not None,
         revision=revision,
         alignment=alignment,
@@ -2406,6 +2415,8 @@ def review_verification(report, script, locale):
     if path is None:
         failures.append("record.missing")
     missing = [name for name, value in inputs["sources"].items() if not value]
+    # 能计算文件摘要不代表材料已经读全。未读范围不影响核心结论时仍可独立审阅。
+    unread = [row["path"] for row in (result["reading"] or {}).get("unread", [])]
     pending = [entry["scope"] for entry in (data["revision"] or {}).get("pending", [])]
     return {
         "status": "current" if result["verdict"]["deliverable"] else "pending",
@@ -2414,11 +2425,12 @@ def review_verification(report, script, locale):
         "current": inputs["fingerprint"],
         "reportPages": list(inputs["pages"]),
         "scriptPages": list(inputs["pages"]) if inputs["script"] else [],
-        "inputGaps": missing
+        "inputGaps": list(dict.fromkeys(missing + unread))
         + [
             x
             for x in failures
             if x.startswith(("report.", "script.", "record.broken", "record.field-", "record.bad-", "record.version-"))
+            or x in ("record.source-bad", "record.source-field", "record.source-status", "record.source-missing")
         ],
         "issues": failures + missing,
         "pages": impact.get("pages", []),

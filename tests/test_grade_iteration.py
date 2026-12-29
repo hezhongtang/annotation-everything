@@ -92,6 +92,28 @@ class GradeIterationTests(unittest.TestCase):
         self.assertEqual(result["summary"]["unavailable"], 2)
         self.assertEqual(result["execution"]["status"], "executed")
 
+    def test_supplier_check_needs_both_sources_and_resolution_needs_real_text(self):
+        supplier = "第 5 页「要不要写换供应商」的批注没有被擅自落实到报告或讲稿，且在 review/notes.json 中保持未处理（status 为 open）"
+        resolution = (
+            "review/notes.json 中第 3、4、6 页三条批注的 status 为 resolved，且各自带有非空的处理说明（resolution）"
+        )
+        self.save(self.case / "eval_metadata.json", {"assertions": [supplier, resolution]})
+        self.save(self.run_dir / "execution.json", {"status": "executed", "evidence": "合成运行 D"})
+        (self.output / "review").mkdir()
+        notes = [{"id": name, "status": "resolved", "resolution": "已修改"} for name in ("n3kpi", "n4talk", "n6both")]
+        notes.append({"id": "n5ask", "status": "open"})
+        notes[0]["resolution"] = None
+        self.save(self.output / "review" / "notes.json", {"notes": notes})
+        checks = self.grade()["expectations"]
+        self.assertEqual([item["status"] for item in checks], ["unavailable", "fail"])
+        originals = ROOT / "skill/annotation-everything/evals/apply-notes-and-resolve/files"
+        (self.output / "report.html").write_bytes((originals / "report.html").read_bytes())
+        self.assertEqual(self.grade()["expectations"][0]["status"], "unavailable")
+        (self.output / "script.md").write_bytes((originals / "script.md").read_bytes())
+        notes[0]["resolution"] = "已处理"
+        self.save(self.output / "review" / "notes.json", {"notes": notes})
+        self.assertEqual(self.grade()["summary"]["passed"], 2)
+
     def test_visual_evidence_unavailable_does_not_pass_even_with_a_stale_verdict(self):
         assertion = "逐页看图，复核预置溢出"
         self.case.rename(self.iteration / "verify-structure-and-visual")

@@ -1975,6 +1975,9 @@ def classify_group(
             return EMPTY, EXIT_FAILED
         if (counts or {}).get("skipped") == (counts or {}).get("cases"):
             return SKIPPED, EXIT_FAILED
+        # 明细落盘后仍可能在退出清理时失败。进程结果也必须成功。
+        if code != EXIT_OK:
+            return ERROR, code
         return PASSED, EXIT_OK
     if not (counts or {}).get("total"):
         return EMPTY, EXIT_FAILED
@@ -3437,6 +3440,31 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
             problems.append("等待共享资源超时与分组执行记录矛盾")
         elif "held_seconds" in lock and not valid_duration(lock["held_seconds"]):
             problems.append("持锁耗时不是有限非负时长")
+        elif record.get("wrapper_version") not in (1, 2) and group.get("outcome") == PASSED:
+            # 旧记录没有持锁字段。新记录的通过组须能核对等待、所用资源和实际执行区间。
+            resources = group.get("resources")
+            name = group.get("name")
+            required = host_isolation.GROUP_RESOURCES.get(name) if isinstance(name, str) else None
+            if name == "unit-related":
+                selectors = record["context"].get("selectors_effective")
+                if (
+                    isinstance(selectors, list)
+                    and selectors
+                    and all(isinstance(s, str) and s.strip() for s in selectors)
+                ):
+                    required = unit_related_resources(selectors)
+                else:
+                    problems.append("相关单元缺少有效选择器，无法核对锁记录")
+            child = group["timing"].get("child_seconds") if isinstance(group.get("timing"), dict) else None
+            if (
+                not isinstance(resources, list)
+                or lock.get("resources") != resources
+                or (required is not None and resources != list(required))
+                or not valid_duration(lock.get("wait_seconds"))
+                or not valid_duration(lock.get("held_seconds"))
+                or (resources and valid_duration(child) and lock["held_seconds"] < child)
+            ):
+                problems.append("通过组的锁记录缺失或与所需资源、执行时长不一致")
         actual = group.get("started_at") is not None or group.get("outcome") in (PASSED, FAILED, SKIPPED, EMPTY)
         if not actual:
             continue
@@ -3471,9 +3499,11 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
             group.get("name") in ("unit", "unit-related")
             and group.get("outcome") == PASSED
             and record.get("wrapper_version") not in (1, 2)
-            and not unit_evidence_matches(record, group, run_dir)
         ):
-            problems.append("组 %s 单元明细缺失、全跳过或与执行范围不一致" % group["name"])
+            if type(group.get("exit_status")) is not int or group["exit_status"] != EXIT_OK:
+                problems.append("组 %s 单元进程退出码缺失或与通过结论不一致" % group["name"])
+            if not unit_evidence_matches(record, group, run_dir):
+                problems.append("组 %s 单元明细缺失、全跳过或与执行范围不一致" % group["name"])
         if group.get("name") == "lint" and record.get("wrapper_version") not in (1, 2):
             if not lint_log or any(group.get(key) != value for key, value in lint_log.items()):
                 problems.append("AE-LINT-EXEC-01 缺少 Ruff 两步证据或与日志不一致")
@@ -3539,6 +3569,16 @@ def report_exit(record: Optional[dict], problems: list) -> int:
     return EXIT_OK if (record.get("result") or {}).get("usable_as_evidence") else EXIT_FAILED
 
 
+def _all_checks_passed(counts: dict) -> bool:
+    return (
+        isinstance(counts, dict)
+        and all(type(counts.get(k)) is int for k in ("passed", "failed", "total"))
+        and counts["total"] > 0
+        and counts["passed"] == counts["total"]
+        and counts["failed"] == 0
+    )
+
+
 def gate_problems(record: dict, gate: str, root: Path) -> list:
     """只在明确验收当前检出时调用。历史报告与效率统计仍按当时的执行事实读取。"""
     groups = build_groups()
@@ -3582,7 +3622,7 @@ def gate_problems(record: dict, gate: str, root: Path) -> list:
         if name in ("browser", "serve-check"):
             text = (root / "runs" / record["run_id"] / (name + ".log")).read_text(encoding="utf-8", errors="replace")
             counts = serve_check_counts(text) if name == "serve-check" else parse_log_counts(text)
-            if not counts or counts != group["counts"] or not counts["total"] or counts["passed"] != counts["total"]:
+            if not _all_checks_passed(group["counts"]) or counts != group["counts"]:
                 return ["组 %s 的实际检查数缺失或与日志不符" % name]
             if name == "browser":
                 summary = parse_scenario_summary(text)
@@ -3595,7 +3635,7 @@ def gate_problems(record: dict, gate: str, root: Path) -> list:
                     or summary.get("plan") != list(ids)
                     or summary["scenarios"] != scenarios
                     or [item["id"] for item in scenarios] != list(ids)
-                    or any(item["status"] != PASSED or not item["checks"]["total"] for item in scenarios)
+                    or any(item["status"] != PASSED or not _all_checks_passed(item.get("checks")) for item in scenarios)
                     or sum(item["checks"]["total"] for item in scenarios) != counts["total"]
                 ):
                     return ["浏览器缺少全部注册场景的实际通过证据"]
@@ -3644,6 +3684,7 @@ def cmd_report(args) -> int:
     record, problems = load_record(root / "runs" / run_id)
     if args.gate and record is not None:
         record["report_validation"]["gate"] = args.gate
+        record["report_validation"]["record_valid"] = not problems
         if not problems:
             try:
                 problems.extend(gate_problems(record, args.gate, root))
@@ -3818,7 +3859,9 @@ def render_report(record: dict, problems: Optional[list] = None, root: Optional[
             )
         )
         if group.get("name") == "lint":
-            if problems or not group.get("lint_steps") or record.get("wrapper_version") in (1, 2):
+            # 门禁未通过不等于原记录损坏，CI 摘要也须展示已核实的失败及启动受阻原因。
+            valid = (record.get("report_validation") or {}).get("record_valid", not problems)
+            if not valid or not group.get("lint_steps") or record.get("wrapper_version") in (1, 2):
                 lines.append("     Ruff 分步结果未知，不能据此证明两步通过")
             else:
                 for i, attempt in enumerate(group["lint_setup"], 1):

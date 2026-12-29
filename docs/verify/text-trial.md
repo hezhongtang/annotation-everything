@@ -13,8 +13,8 @@ python3 verify.py report --run <ID>
 ## 怎样判断结果
 
 - 退出 0 表示试行按适用范围完成。检查 `issues` 中的 `error`、`warning`、`format` 和有意保留的 `exception`。告警需按位置复核。未注册类型、读取失败、工具异常或无有效输入时覆盖未完成，查 `files[].reason`、`protection`、`steps` 和 `blocked`。恢复检出、编码、uv 缓存或锁定工具后按同一版本重跑。超时、中断和入口错误沿用 verify.py 的退出码。
-- `coverage` 逐类列出总量、基础规则实际执行数 `basic_executed`、所选检查均已执行的文件数 `executed`、各级问题、保护数、未完成文件数与耗时。基础规则核对 UTF-8、控制字符、冲突标记、行尾及末尾 LF。编码出错和符号链接不读作正常文本。内嵌 HTML、CSS、JavaScript 和 Python 围栏在所属文件的 `fragments` 标注行号，不重复计文件。二进制、强制跟踪的忽略路径、生成目录和材料隔离项单列。隔离项不留路径和内容。开发检出仍仅允许合成资料。
-- Python 和标为 python 的 Markdown 围栏交给锁定的 Ruff 0.17.5。共用锁定环境解析和项目配置，限定受控路径，两步都尝试，批量耗时归入 Python。正式 Lint 的全仓命令与 E402 例外照旧。AE 入口和技能运行脚本另查静态导入及字面量动态导入，允许标准库和随技能交付的模块。完整单元中的 `RuntimeImportsTests` 守住既有约束。计算生成的导入名称须人工复核。未引入类型检查器或新运行依赖。
+- `coverage` 逐类列出总量、基础规则实际执行数 `basic_executed`、所选检查均已执行的文件数 `executed`、各级问题、保护数、未完成文件数与耗时。基础规则核对 UTF-8、控制字符、冲突标记、行尾及末尾 LF。编码出错和符号链接不读作正常文本。内嵌 HTML、CSS、JavaScript 和 Python 围栏在所属文件的 `fragments` 标注行号，不重复计文件。二进制、强制跟踪的忽略路径、生成目录和材料隔离项单列。隔离目录和敏感文件名忽略大小写，隔离项不留路径和内容。开发检出仍仅允许合成资料。
+- Python 文件由 Ruff 0.17.5 依次执行静态和格式检查。带 Python 围栏的 Markdown 文件仅计入 Ruff 格式检查，支持反引号、波浪线和 `python`、`python3`、`py` 标记。共用锁定环境和项目配置，限定受控路径，批量耗时归入 Python。正式 Lint 的全仓命令与 E402 例外照旧。AE 入口和技能运行脚本另查静态导入及字面量动态导入，允许标准库和随技能交付的模块。完整单元中的 `RuntimeImportsTests` 守住既有约束。计算生成的导入名称须人工复核。未引入类型检查器或新运行依赖。
 - JSON、JSONL、XML 和 SVG 另作结构解析。许可与副本、逐字输出、既有生成快照按 [受保护字节清单](../../fixtures/verify-text-bytes.json) 对照。工作树与已知 HEAD 原文不一致时标记首个差异行，缺少原文时定位文件。整库试行还按清单反查缺项。已移出索引、已隔离、不可读分别报 `protected.missing`、`protected.excluded`、`protected.unreadable`，覆盖保持未完成。隔离项只定位到清单，保留路径与内容隔离。变更应由对应生成或许可同步流程完成，核实差异后单独审查清单更新。复核既有契约用 `tests.test_license.LicenseFilesTests` 与 `tests.test_core.ShowBaselineTests`。
 - 专项模块 `verify_text_web.py`、`verify_text_config.py` 在受控开发工具目录注册。模块给出 `VERSION`、`KINDS`，按文件调用 `check(path, text, files, root)` 返回诊断迭代器。每项包含 `rule`、`line`、`severity`、脱敏的 `message`，可附 `fragment`。缺模块、脱离跟踪、符号链接或工具未运行时，按应检查的范围报告 `blocked`。文件分类和 Web 专项分发都忽略扩展名的大小写。显式选测只核对选中的工具。只有 `tools` 和 `steps` 记载的专项才有执行证据。
 

@@ -97,6 +97,17 @@ if sys.argv[1] == "format":
         self.assertEqual(self.git("ls-files", "-s"), index)
         self.assertEqual(set(report["whitespace"]), {"staged", "unstaged", "baseline", "untracked"})
 
+    def test_case_variants_do_not_expose_or_rewrite_isolated_materials(self):
+        names = ["Materials/original.py", "Demo-Workspace/raw.py", "Fixtures/negative.py"]
+        for name in names:
+            self.put(name, b"x=1\n")
+        report = self.fix(*names)
+        self.assertNotIn("original.py", json.dumps(report))
+        self.assertNotIn("raw.py", json.dumps(report))
+        self.assertEqual([row["status"] for row in report["targets"]], ["skipped"] * len(names))
+        for name in names:
+            self.assertEqual((self.root / name).read_bytes(), b"x=1\n")
+
     def test_dirty_start_unverified_semantics_links_and_ci_never_write(self):
         path = self.put("own.py", b"x=1\n")
         self.original["own.py"] = b"dirty = True\n"

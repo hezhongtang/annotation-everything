@@ -226,6 +226,7 @@ def prepare(files, resources, root, steps):
     docs = {}
     versions(files, results, root)
     directories = {posixpath.dirname(name) for name in resources}
+    directories.add(".")  # normpath 将 ./ 和子目录中指向仓库根的 ../ 归一成 .
     for path, text in files.items():
         if format_preview(path, text) != text:
             results[path].append(

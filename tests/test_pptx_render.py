@@ -93,8 +93,10 @@ def fake_pdftoppm(source: Path, pages: int = 2) -> Path:
 import sys
 from pathlib import Path
 
-if sys.argv[1:] in (["-v"], ["--version"]):
-    print("pdftoppm version 24.08.0")
+if sys.argv[1:] == ["-v"]:
+    print("pdftoppm version 24.08.0", file=sys.stderr)
+elif sys.argv[1:] == ["--version"]:
+    sys.exit("I/O Error: cannot open --version")
 else:
     for page in range(1, {pages + 1}):
         Path(f"{{sys.argv[-1]}}-{{page:02d}}.png").write_bytes({FAKE_PNG!r})
@@ -144,6 +146,8 @@ class PptxRenderTests(unittest.TestCase):
         self.assertEqual(manifest["status"], "ok")
         self.assertEqual(manifest["renderer"]["soffice"]["version"], "24.8.4.2")
         self.assertEqual(manifest["renderer"]["pdftoppm"]["version"], "24.08.0")
+        self.assertEqual(manifest["tool"], "LibreOffice soffice")
+        self.assertEqual(manifest["version"], manifest["renderer"]["soffice"]["version"])
         self.assertEqual([p["page"] for p in manifest["pages"]], [1, 2])
         self.assertEqual(manifest["pptxSha256"], __import__("hashlib").sha256(deck.read_bytes()).hexdigest())
         for entry in manifest["pages"]:
@@ -205,6 +209,29 @@ class PptxRenderTests(unittest.TestCase):
 
         self.assertEqual(manifest["status"], "failed")
         self.assertEqual(manifest["pages"], [])
+
+    def test_failed_converter_cannot_publish_a_partial_pdf(self):
+        script = write_python_tool(
+            self.bin_dir,
+            "soffice-partial",
+            """import sys
+from pathlib import Path
+if "--version" in sys.argv:
+    sys.exit("error 9.99")
+Path(sys.argv[sys.argv.index("--outdir") + 1], "deck.pdf").write_bytes(b"%PDF-1.4 partial")
+sys.exit(7)
+""",
+        )
+        self._set_env(soffice=script, pdftoppm=fake_pdftoppm(self.bin_dir))
+        directory = self.root / "pages"
+        directory.mkdir()
+        first = directory / "page-01.png"
+        first.write_bytes(b"previous")
+        manifest = pr_render.render_deck(self._deck(), directory)
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["pages"], [])
+        self.assertEqual(first.read_bytes(), b"previous")
+        self.assertEqual(manifest["renderer"]["soffice"]["version"], "")
 
     def test_cli_contract(self):
         """CLI：--json 输出清单；工具缺失退出 1。"""

@@ -200,15 +200,25 @@ class CheckFunctionTests(unittest.TestCase):
         serve = other / ae.SERVE_PY
         serve.write_text(serve.read_text(encoding="utf-8").replace(old, "99.1.2"), encoding="utf-8")
         with patch.object(ae, "__file__", str(other / "ae.py")):
-            for name in ("review_stop.py", "notes.py", "listener.py", "report_freshness.py"):
-                required = other / ae.SKILL_SRC / "scripts" / name
+            for name in (
+                "scripts/review_stop.py",
+                "scripts/notes.py",
+                "scripts/listener.py",
+                "scripts/report_freshness.py",
+                "scripts/viewer_template.html",
+                "scripts/skill_sources.py",
+                "scripts/pptx_build.py",
+                "scripts/pptx_render.py",
+                "word-taskpane/word-evidence.js",
+            ):
+                required = other / ae.SKILL_SRC / name
                 script = required.read_bytes()
                 required.unlink()
                 error = self.run_maintenance("upgrade", expected=1)
                 for value in (old, "99.1.2", required.name, str(self.copy)):
                     self.assertIn(value, error)
                 self.assertEqual((self.copy / ae.RECORD_NAME).read_bytes(), before)
-                self.assertEqual((self.copy / "scripts" / required.name).read_bytes(), script)
+                self.assertEqual((self.copy / name).read_bytes(), script)
                 self.assertFalse(required.exists())
                 required.write_bytes(script)
             self.run_maintenance("upgrade")

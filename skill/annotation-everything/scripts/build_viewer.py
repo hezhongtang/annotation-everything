@@ -723,6 +723,14 @@ def check_sections(
 
 # ---------- 资源内联 ----------
 ASSET_TYPES = ("image/", "font/", "audio/", "video/")
+CSS_STRING = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+CSS_COMMENT = r"/\*(?:[^*]|\*(?!/))*\*/"
+CSS_RESOURCE = re.compile(
+    rf"""{CSS_COMMENT}|{CSS_STRING}"""
+    rf"""|@import(?:\s|{CSS_COMMENT})*(?P<sheet>{CSS_STRING}|url\([^)]*\))"""
+    r"""|url\(\s*(?P<quote>["']?)(?P<url>.*?)(?P=quote)\s*\)""",
+    re.I | re.S,
+)
 
 
 class Assets:
@@ -859,12 +867,16 @@ class Assets:
 
     def css(self, css: str, base: Path) -> str:
         def rep(m: re.Match) -> str:
-            if m.group(2) is None:
+            if m["sheet"] is not None:
+                # 审阅页不能加载外部样式，@import 也不会随 link 一起内联。
+                self.has_references = True
+                self.skip(diag(self.locale, "build.asset.importCss", ref=m["sheet"][:120]))
+            if m["url"] is None:
                 return m.group(0)
-            got = self.uri(m.group(2), base)
+            got = self.uri(m["url"], base)
             return f"url({got})" if got else m.group(0)
 
-        return re.sub(r"""(?s:/\*.*?\*/)|url\(\s*(["']?)(.*?)\1\s*\)""", rep, css, flags=re.I)
+        return CSS_RESOURCE.sub(rep, css)
 
     def html(self, frag: str, base: Path) -> str:
         def tag(m: re.Match) -> str:
@@ -1089,7 +1101,21 @@ def write_private(path: Path, text: str) -> None:
 
 def check_output(out: Path, previous: dict, sources: tuple, locale: str | None) -> None:
     """只替换这份审阅的派生文件，输出不得与源文件重合。"""
-    known = previous.get("app") == APP or ("sources" in previous and "app" not in previous)
+    import ledger
+
+    # 旧清单可能没有 app。仅有一个同名的 sources 字段不能证明这是审阅目录。
+    legacy_sources = previous.get("sources")
+    known = previous.get("app") == APP or (
+        "app" not in previous
+        and isinstance(legacy_sources, dict)
+        and isinstance(legacy_sources.get("report"), str)
+        and legacy_sources["report"].strip()
+        and (
+            ledger.RID.fullmatch(str(previous.get("reviewId", "")))
+            or isinstance(previous.get("sourcesRel"), dict)
+            or (isinstance(previous.get("pages"), list) and isinstance(previous.get("build"), dict))
+        )
+    )
     for target in (out / "index.html", out / "review.json"):
         if target.is_symlink() or (
             target.exists()
@@ -2001,7 +2027,9 @@ def _build(
             manifest["build"]["unstablePageHashes"] = hashes
         prior = stored_build.get("unstablePageHashes")
         unchanged_unkeyed = {
-            int(n) for n, digest in hashes.items() if isinstance(prior, dict) and prior.get(n) == digest
+            pg["n"]: pg["key"]
+            for pg in pages
+            if not pg["stable"] and isinstance(prior, dict) and prior.get(str(pg["n"])) == hashes[str(pg["n"])]
         }
     verification = None
     if docx_meta is None and pptx_meta is None and video_meta is None:

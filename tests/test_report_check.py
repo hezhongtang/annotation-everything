@@ -432,7 +432,7 @@ class ScriptDeclarationConsistencyTests(unittest.TestCase):
         )
 
     def test_omitted_script_is_still_in_scope_by_path_or_explicit_request(self):
-        for declaration in ("path", "request"):
+        for declaration in ("path", "request", "true"):
             with self.subTest(declaration=declaration):
                 record = self.declared_script_record(with_scoped=False)
                 del record["links"]["sha256"]["script"]
@@ -440,6 +440,8 @@ class ScriptDeclarationConsistencyTests(unittest.TestCase):
                     record["request"].pop("script")
                 else:
                     del record["links"]["script"]
+                    if declaration == "true":
+                        record["request"]["script"] = "True"
                 paths = write_case(tmpdir(), script=None, record=record)
                 code, payload, _, _ = run_check(paths, locale="en", argv_extra=["--json"])
                 self.assertEqual(code, 0)
@@ -611,6 +613,19 @@ class ClaimSupportTests(unittest.TestCase):
         self.assertFalse(payload["verdict"]["deliverable"])
         self.assertTrue(payload["warnings"], "缺支持声明的结论要有待核实警示")
         self.assertIn("待核实", text)
+
+    def test_missing_claim_or_page_mapping_needs_evidence_before_delivery(self):
+        for field in ("claim", "pages"):
+            with self.subTest(field=field):
+                record = compliant_record()
+                del record["findings"][0][field]
+                paths = write_case(tmpdir(), record=record)
+                code, result, _, _ = run_check(paths, locale="en", argv_extra=["--json"])
+                self.assertEqual(code, 0)
+                self.assertTrue(result["verdict"]["draftComplete"])
+                self.assertFalse(result["verdict"]["deliverable"])
+                self.assertTrue(result["record"]["claimEvidence"]["missing_evidence"])
+                self.assertNotEqual(result["coverage"]["structure"], "covered")
 
     def test_unverified_support_caps_content_not_run(self):
         d = tmpdir()
@@ -1028,6 +1043,17 @@ class DeliverableVerdictTests(unittest.TestCase):
         code, payload, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
         self.assertEqual(code, 0)
         self.assertFalse(payload["verdict"]["deliverable"])
+
+    def test_invalid_open_item_cannot_hide_a_blocking_decision(self):
+        for item in ({"blocking": True}, {"item": "待核实", "blocking": "true"}, {"item": "待核实"}):
+            with self.subTest(item=item):
+                paths = write_case(tmpdir(), record=self.passed_record(openItems=[item]))
+                code, result, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
+                self.assertEqual(code, 1)
+                self.assertIn("openItems[0]", check_by_id(result, "record.structure")["detail"])
+                self.assertTrue(result["verdict"]["draftComplete"])
+                self.assertFalse(result["verdict"]["deliverable"])
+                self.assertFalse(result["verdict"]["requestComplete"])
 
     def test_failed_content_check_blocks(self):
         d = tmpdir()

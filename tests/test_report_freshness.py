@@ -298,6 +298,40 @@ class VerificationFlow(unittest.TestCase):
                 self.assertTrue(check["pending"])
                 self.assertFalse(done["stages"][-1]["verification"]["deliverable"])
 
+    def test_full_check_cannot_claim_unread_scope_as_examined(self):
+        import notes_store as store
+
+        snapshot = self.verify_initial()
+        review_id = self.build()["reviewId"]
+        original = dict(self.record["sources"][0])
+        for status in ("unreadable", "partial", "read"):
+            with self.subTest(status=status):
+                source = dict(original)
+                if status != "read":
+                    source.update(status=status, reason="扫描附录无法阅读", impact="无关附录", blocking=False)
+                    source["coverage"] = "仅正文" if status == "partial" else ""
+                self.record["sources"] = [source]
+                self.paths["record"].write_text(json.dumps(self.record), encoding="utf-8")
+                store.handoff_submit(self.review, "核对全部页面和来源", full_check=True)
+                batch = store.handoff_claim(self.review)
+                evidence = {
+                    "reviewId": review_id,
+                    "seq": batch["seq"],
+                    "stage": "draft",
+                    "fingerprint": snapshot["fingerprint"],
+                    "basis": "逐页核对两侧",
+                    "reportPages": ["sum", "rev", "next"],
+                    "scriptPages": ["sum", "rev", "next"],
+                    "pending": [],
+                }
+                done = store.handoff_done(self.review, seq=batch["seq"], summary="已核对", full_check_evidence=evidence)
+                verification = done["stages"][-1]["verification"]
+                check = verification["fullCheck"]
+                self.assertEqual(check["status"], "complete" if status == "read" else "partial")
+                if status != "read":
+                    self.assertFalse(verification["deliverable"])
+                    self.assertIn(source["path"], check["pending"])
+
     def test_damaged_record_never_prevents_review_or_gets_rewritten(self):
         self.verify_initial()
         self.build()

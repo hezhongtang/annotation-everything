@@ -179,6 +179,27 @@ else:
         self.assertEqual(verify_text.classify("script.md")[1], "讲稿")
         self.assertEqual(verify_text.classify("example/graders/demo.md")[1], "判分标准")
 
+    def test_markdown_repository_root_and_outside_links(self):
+        self.put("guide.md", "[根](./)\n[目录](deep/)\n[丢失](missing/)\n")
+        self.put("deep/page.md", "[根](../)\n[上级文件](../guide.md)\n[越界](../../)\n")
+        self.assertEqual(
+            self.issues(),
+            {("markdown.link", "guide.md", 3): "error", ("markdown.link", "deep/page.md", 3): "error"},
+        )
+
+    @unittest.skipUnless(
+        (ROOT / "tools/text-web/node_modules/@babel/parser").exists() and shutil.which("node"),
+        "Web 解析器仅在已安装锁版工具的独立试行环境中可用",
+    )
+    def test_tsx_type_declarations_are_not_runtime_globals(self):
+        self.put("a.tsx", "type Props = {text: string};\nexport const Card = (p: Props) => <p>{p.text}</p>;\n")
+        self.put("b.tsx", "interface Props {text: string}\nexport const Card = (p: Props) => <p>{p.text}</p>;\n")
+        self.put("c.tsx", "type Props = {text: string};\nexport const x = <p>{Props}</p>;\n")
+        self.put("d.tsx", "console.log(Props);\ntype Props = {text: string};\n")
+        self.assertEqual(
+            self.issues(), {("tsx.undefined", "c.tsx", 2): "error", ("tsx.undefined", "d.tsx", 1): "error"}
+        )
+
     def test_bilingual_versions_and_remote_evidence(self):
         serve = "skill/annotation-everything/scripts/serve.py"
         self.put(serve, 'VERSION = "1.0.0"\n')

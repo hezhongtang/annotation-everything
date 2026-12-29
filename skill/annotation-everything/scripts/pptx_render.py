@@ -48,17 +48,17 @@ def _t(loc: str, key: str, **params: object) -> str:
     return i18n.translate(i18n.catalog(loc), key, **params)
 
 
-def _version_of(binary: Path, *, env: dict[str, str] | None = None) -> str:
-    """从 --version 首行解析出数字版本（如 24.8.4.2）；解析不出返回整行。"""
+def _version_of(binary: Path, flag: str, *, env: dict[str, str] | None = None) -> str:
+    """仅记录成功探测到的版本号，避免把错误信息当作工具版本。"""
     try:
-        done = subprocess.run([str(binary), "--version"], capture_output=True, text=True, env=env, timeout=60)
+        done = subprocess.run([str(binary), flag], capture_output=True, text=True, env=env, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     first = (done.stdout or done.stderr).strip().splitlines()
-    if not first:
+    if done.returncode or not first:
         return ""
     matched = re.search(r"\d+(\.\d+)+", first[0])
-    return matched.group(0) if matched else first[0].strip()
+    return matched.group(0) if matched else ""
 
 
 def _probe(env_var: str, name: str, mac_candidates: tuple[str, ...] = ()) -> Path | None:
@@ -103,12 +103,13 @@ def render_deck(path: Path, out_dir: Path, locale: str | None = None) -> dict:
     if soffice is None:
         manifest["diagnosis"].append(_diagnose_missing(loc, "soffice", "AE_SOFFICE"))
     else:
-        version = _version_of(soffice, env=version_env)
+        version = _version_of(soffice, "--version", env=version_env)
+        manifest.update(tool="LibreOffice soffice", version=version)
         manifest["renderer"]["soffice"] = {"name": "LibreOffice", "version": version, "path": soffice.name}
     if pdftoppm is None:
         manifest["diagnosis"].append(_diagnose_missing(loc, "pdftoppm", "AE_PDFTOPPM"))
     else:
-        version = _version_of(pdftoppm, env=version_env)
+        version = _version_of(pdftoppm, "-v", env=version_env)
         manifest["renderer"]["pdftoppm"] = {"name": "poppler pdftoppm", "version": version, "path": pdftoppm.name}
     if soffice is None or pdftoppm is None:
         return manifest
@@ -144,7 +145,7 @@ def render_deck(path: Path, out_dir: Path, locale: str | None = None) -> dict:
             manifest["diagnosis"].append(_t(loc, "pptxrender.reason.timeout"))
             return manifest
         pdf = work / (path.stem + ".pdf")
-        if not pdf.is_file():
+        if done.returncode or not pdf.is_file():
             manifest["status"] = "failed"
             detail = (done.stderr or done.stdout or "").strip().splitlines()
             manifest["diagnosis"].append(

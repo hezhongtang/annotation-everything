@@ -488,6 +488,64 @@ class DeliverablesCheckTests(unittest.TestCase):
                 self.assertFalse(result["verdict"]["deliverable"])
                 self.assertEqual(self.item(result)["deliverable"], gap == "visual")
 
+    def test_unreadable_citation_cannot_support_a_shared_claim(self):
+        other = "materials/appendix.txt"
+        (self.root / "materials").mkdir()
+        (self.root / other).write_text("附录", encoding="utf-8")
+        for cited in (True, False):
+            with self.subTest(cited=cited):
+                record = dict(self.ready_html(), deliverables=[self.deliverable()])
+                record["sources"].append({"path": other, "status": "read", "sha256": sha("附录")})
+                record["sources"][0 if cited else 1].update(
+                    status="unreadable", reason="无读取工具", impact="无影响", blocking=False
+                )
+                result = self.run_check(record)
+                self.assertTrue(result["verdict"]["draftComplete"])
+                self.assertEqual(result["verdict"]["requestComplete"], not cited)
+                self.assertEqual(self.item(result)["deliverable"], not cited)
+                if cited:
+                    self.assertIn("三季度收入", rc.render_summary(result))
+
+    def test_unreadable_source_is_still_cited_when_omitted_from_refs(self):
+        other = "materials/appendix.txt"
+        (self.root / "materials").mkdir()
+        (self.root / other).write_text("附录", encoding="utf-8")
+        record = dict(self.ready_html(), deliverables=[self.deliverable()])
+        appendix = {"path": other, "status": "unreadable", "sha256": sha("附录"), "reason": "无读取工具"}
+        appendix.update(impact="无影响", blocking=False)
+        record["sources"].append(appendix)
+        record["findings"][0]["sources"].append(other)
+        result = self.run_check(record)
+        self.assertTrue(result["verdict"]["draftComplete"])
+        self.assertFalse(result["verdict"]["deliverable"])
+        self.assertFalse(self.item(result)["deliverable"])
+        self.assertFalse(result["verdict"]["requestComplete"])
+        self.assertIn("record.claim-unlocatable", [row["code"] for row in result["checks"]])
+        self.assertIn("三季度收入", rc.render_summary(result))
+
+    def test_blank_locator_cannot_establish_shared_support(self):
+        record = dict(self.ready_html(), deliverables=[self.deliverable()])
+        record["findings"][0]["refs"][0]["locator"] = " \t "
+        result = self.run_check(record)
+        self.assertTrue(result["verdict"]["draftComplete"])
+        self.assertFalse(result["verdict"]["deliverable"])
+        self.assertFalse(self.item(result)["deliverable"])
+        self.assertFalse(result["verdict"]["requestComplete"])
+        self.assertIn("record.claim-bad", [row["code"] for row in result["checks"]])
+
+    def test_invalid_open_item_does_not_conceal_unreadable_materials(self):
+        record = self.ready_html()
+        record["sources"][0].update(status="unreadable", reason="无读取工具")
+        record["openItems"] = [{"blocking": True}]
+        result = self.run_check(record)
+        self.assertFalse(result["verdict"]["draftComplete"])
+        self.assertFalse(result["verdict"]["programPassed"])
+        self.assertFalse(result["verdict"]["deliverable"])
+        self.assertEqual(result["reading"]["unreadable"], 1)
+        checks = {row["id"]: row for row in result["checks"]}
+        self.assertEqual(checks["record.reading"]["code"], "record.reading-blocked")
+        self.assertIn("openItems[0]", checks["record.structure"]["detail"])
+
     def test_legacy_default_and_unnamed_required_decks_cannot_disappear(self):
         named = self.deliverable()
         del named["required"]
@@ -505,6 +563,27 @@ class DeliverablesCheckTests(unittest.TestCase):
                     self.assertIn("record.deliverable-required", self._codes(result))
                 filled = self.run_check(dict(record, deliverables=[self.deliverable()]))
                 self.assertEqual(filled["verdict"]["requestComplete"], len(initial) == 1)
+
+    def test_two_required_slots_need_distinct_deck_files(self):
+        missing = {"kind": "pptx", "file": None, "status": "not_run", "note": "待生成", "resume": "制作"}
+        record = dict(self.ready_html(), deliverables=[missing, missing])
+        record["verifiedInputs"] = self.run_check(record)["record"]["currentInputs"]
+        for row in record["checks"]:
+            row["verifiedFor"] = record["verifiedInputs"]["fingerprint"]
+        os.link(self.deck_path, self.root / "alias.pptx")
+        (self.root / "another.pptx").write_bytes(self.deck_path.read_bytes())
+        for name in ("./deck.pptx", "alias.pptx", "another.pptx"):
+            with self.subTest(file=name):
+                second = self.deliverable(file=name)
+                second["render"]["file"] = Path(name).name
+                result = self.run_check(dict(record, deliverables=[self.deliverable(), second]))
+                self.assertTrue(result["verdict"]["deliverable"])
+                self.assertTrue(result["deliverables"][0]["deliverable"])
+                self.assertEqual(result["verdict"]["requestComplete"], name == "another.pptx")
+                if name != "another.pptx":
+                    self.assertFalse(result["deliverables"][1]["deliverable"])
+                    self.assertIn("record.deliverable-duplicate", self._codes(result))
+                    self.assertIn(name, rc.render_summary(result))
 
     def test_request_keeps_required_deck_until_verified(self):
         record = self.ready_html()
@@ -731,6 +810,23 @@ class DeliverablesCheckTests(unittest.TestCase):
                 result = self.run_check(record)
                 self.assertEqual(self.status(result), "pass", result)
                 self.assertTrue(self.item(result)["deliverable"])
+
+    def test_negative_units_are_compared_with_either_minus_sign(self):
+        claim = "三季度收入同比变化 -12%"
+        self.report = REPORT.replace("三季度收入同比增长 12%", claim)
+        for sign in ("−", "-"):
+            with self.subTest(sign=sign):
+                _, self.deck_sha = self._deck("三季度收入同比变化 " + sign + "12 万元")
+                item = self.deliverable()
+                item["checks"]["consistency"]["findings"][0]["claim"] = claim
+                record = dict(self.ready_html(), deliverables=[item])
+                record["findings"][0]["claim"] = claim
+                record["findings"][0]["calculation"].update(inputs={"a": 100, "b": 88}, expected=-12)
+                result = self.run_check(record)
+                self.assertTrue(result["verdict"]["deliverable"])
+                self.assertFalse(self.item(result)["deliverable"])
+                self.assertIn("record.deliverable-consistency", self._codes(result))
+                self.assertIn("万元", rc.render_summary(result))
 
     def test_opposite_sign_without_calculation_is_rejected(self):
         claim = "三季度收入同比变化 -12%"

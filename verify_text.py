@@ -82,6 +82,8 @@ def classify(path: str) -> tuple[str, str, str]:
     """返回类别、用途、保护原因。空保护原因亦不授予写入权限。"""
     p = PurePosixPath(path)
     name = p.name
+    # 隔离路径在大小写不敏感的文件系统中仍须生效。合成样例的放行保持精确匹配。
+    folded = path.casefold()
     suffix = p.suffix[1:].lower()
     sample = path.startswith(("fixtures/", "tests/fixtures/")) or bool(re.fullmatch(EVAL + r"[^/]+/files/.+", path))
     if (
@@ -89,9 +91,12 @@ def classify(path: str) -> tuple[str, str, str]:
         or ".." in p.parts
         or "\\" in path
         or not path.isprintable()
-        or any(d.endswith("-workspace") or d in EXCLUDED_DIRS and not (sample and d == "materials") for d in p.parts)
-        or name.startswith((".env", ".annotation-"))
-        or (not sample and name in PRIVATE_NAMES)
+        or any(
+            d.endswith("-workspace") or d in EXCLUDED_DIRS and not (sample and d == "materials")
+            for d in PurePosixPath(folded).parts
+        )
+        or name.casefold().startswith((".env", ".annotation-"))
+        or (not sample and name.casefold() in PRIVATE_NAMES)
         or suffix in "pdf doc docx xls xlsx ppt pptx csv tsv key pem mp4 mov".split()
     ):
         return "excluded", "隔离", "生成目录、敏感材料或异常路径，不读内容"
@@ -114,7 +119,11 @@ def classify(path: str) -> tuple[str, str, str]:
         return kind, "对照页模板", "插值及内嵌脚本"
     if kind == "jsonl":
         return kind, "历史事件", "按行保留顺序与字节"
-    if "/files/review/" in path or path.startswith("docs/verify/samples/") or path == "docs/verify/text-baseline.json":
+    if (
+        "/files/review/" in folded
+        or folded.startswith("docs/verify/samples/")
+        or folded == "docs/verify/text-baseline.json"
+    ):
         return kind, "生成快照", "专用流程再生成"
     if "/graders/" in path:
         return kind, "判分标准", "保留判分条件"
@@ -124,7 +133,7 @@ def classify(path: str) -> tuple[str, str, str]:
         return kind, "讲稿", "保留页头和换行"
     if path == EVAL + "verify-structure-and-visual/files/materials/report-draft.html":
         return kind, "预设溢出反例", "保留已知视觉缺陷"
-    if sample:
+    if sample or folded.startswith(("fixtures/", "tests/fixtures/")):
         return kind, "合成样例", "合成输入与反例保留原样"
     if path.startswith(SKILL + "scripts/") or path == "ae.py":
         return kind, "AE 运行脚本", ""
@@ -134,7 +143,7 @@ def classify(path: str) -> tuple[str, str, str]:
         return kind, "Actions", "表达式与脚本"
     if path.startswith(".github/ISSUE_TEMPLATE/"):
         return kind, "issue 表单", "字段与块文本"
-    if path.startswith(EVAL):
+    if folded.startswith(EVAL):
         return kind, "评测", "保留预期行为"
     if "/locales/" in path:
         return kind, "词典", "保留占位符"
@@ -164,8 +173,20 @@ def _fragments(kind, text):
                 "line": text.count("\n", 0, m.start()) + 1,
             }
     elif kind == "markdown":
-        for m in re.finditer(r"(?m)^ {0,3}```(python|js|css|html)\b", text):
-            yield {"kind": KINDS.get(m[1], m[1]), "line": text.count("\n", 0, m.start()) + 1}
+        fence = ""
+        for line, raw in enumerate(text.splitlines(), 1):
+            if fence:
+                if re.fullmatch(r" {0,3}" + re.escape(fence) + re.escape(fence[0]) + r"*\s*", raw):
+                    fence = ""
+                continue
+            match = re.match(r" {0,3}(`{3,}|~{3,})\s*([\w-]*)", raw)
+            if not match:
+                continue
+            fence, tag = match[1], match[2].lower()
+            if tag in ("python", "python3", "py"):
+                yield {"kind": "python", "line": line}
+            elif tag in ("js", "javascript", "css", "html"):
+                yield {"kind": KINDS.get(tag, tag), "line": line}
 
 
 def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
@@ -218,10 +239,13 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
     tools = {"python": platform.python_version(), "text": VERSION}
 
     tool = "text"
+    source_lines = {}
 
     def report(path, rule, message, line=1, severity="error", version=VERSION, fragment=""):
         row = by_path[path]
-        lines = files.get(path, "").split("\n")
+        if path not in source_lines:
+            source_lines[path] = files.get(path, "").split("\n")
+        lines = source_lines[path]
         context = _hash(lines[max(0, min(len(lines), line) - 1)].encode())
         issue = {
             "path": path,
@@ -401,9 +425,11 @@ def _basic(kind, text):
         ("text.control", r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "核对不可见控制字符"),
         ("text.eol", r"\r", "按 .gitattributes 核对换行"),
     ]:
-        match = re.search(pattern, text)
-        if match:
-            yield _issue(rule, message, text.count("\n", 0, match.start()) + 1)
+        line, start = 1, 0
+        for match in re.finditer(pattern, text):
+            line += text.count("\n", start, match.start())
+            start = match.start()
+            yield _issue(rule, message, line)
     if kind in ("xml", "svg"):
         try:
             ET.fromstring(text)
@@ -427,6 +453,10 @@ def _ruff(root, python, report, version):
         ("check", ["check", "--output-format=json"]),
         ("format", ["format", "--check", "--output-format=json"]),
     ):
+        # Ruff 只对 Markdown 里的 Python 围栏提供格式检查，静态步骤跳过这类文件。
+        targets = python if name == "format" else [p for p in python if p.lower().endswith(".py")]
+        if not targets:
+            continue
         started = time.perf_counter()
         code = None
         state = "executed"
@@ -434,7 +464,7 @@ def _ruff(root, python, report, version):
             if ruff is None:
                 raise OSError
             proc = subprocess.run(
-                [ruff, *args, "--no-cache", "--", *python], cwd=root, capture_output=True, timeout=60, encoding="utf-8"
+                [ruff, *args, "--no-cache", "--", *targets], cwd=root, capture_output=True, timeout=60, encoding="utf-8"
             )
             code = proc.returncode
             if code not in (0, 1):
@@ -444,7 +474,7 @@ def _ruff(root, python, report, version):
                 raise ValueError
             for issue in found:
                 path = Path(issue["filename"]).relative_to(root).as_posix()
-                if path not in python:
+                if path not in targets:
                     raise ValueError
                 if name == "check":
                     report(
@@ -458,7 +488,7 @@ def _ruff(root, python, report, version):
                     report(path, "ruff.format", "复查 Ruff 排版差异", issue["location"]["row"], "format", version)
         except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as exc:
             state = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "blocked"
-            for path in python:
+            for path in targets:
                 report(
                     path, "ruff." + name, "核实 uv 缓存、锁定版本和诊断输出后重试", severity="blocked", version=version
                 )
@@ -466,13 +496,59 @@ def _ruff(root, python, report, version):
             {
                 "tool": "ruff",
                 "step": name,
-                "files": len(python) if state == "executed" else 0,
+                "files": len(targets) if state == "executed" else 0,
                 "status": state,
                 "exit_code": code,
                 "seconds": round(time.perf_counter() - started, 6),
             }
         )
     return steps
+
+
+def _literal_imports(tree):
+    """跟踪直接导入的函数别名，不把函数中的局部别名带到别的作用域。"""
+    names = {"import_module", "__import__"}
+    calls = {}
+
+    class Imports(ast.NodeVisitor):
+        def visit_ImportFrom(self, node):
+            for alias in node.names:
+                if not node.level and (node.module, alias.name) in {
+                    ("importlib", "import_module"),
+                    ("builtins", "__import__"),
+                }:
+                    names.add(alias.asname or alias.name)
+                else:
+                    names.discard(alias.asname or alias.name)
+
+        def visit_FunctionDef(self, node):
+            outer = names.copy()
+            self.generic_visit(node)
+            names.clear()
+            names.update(outer)
+
+        visit_AsyncFunctionDef = visit_ClassDef = visit_Lambda = visit_FunctionDef
+
+        def visit_arg(self, node):
+            names.discard(node.arg)
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in names
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("import_module", "__import__")
+            ):
+                target = (
+                    node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+                )
+                if isinstance(target, ast.Constant) and isinstance(target.value, str):
+                    calls[node] = target.value
+            self.generic_visit(node)
+
+    Imports().visit(tree)
+    return calls
 
 
 def runtime_issues(files):
@@ -494,24 +570,14 @@ def runtime_issues(files):
         except (SyntaxError, ValueError) as exc:
             yield path, _issue("python.parse", "先恢复可解析的 Python 脚本", getattr(exc, "lineno", None) or 1)
             continue
+        dynamic = _literal_imports(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom) and node.module:
                 names = [node.module]
-            elif (
-                isinstance(node, ast.Call)
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id in {"__import__", "import_module"}
-                    or isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "import_module"
-                )
-            ):
-                names = [node.args[0].value]
+            elif node in dynamic:
+                names = [dynamic[node]]
             else:
                 continue
             for name in names:
