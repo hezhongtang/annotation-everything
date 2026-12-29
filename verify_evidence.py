@@ -48,7 +48,7 @@ except Exception:  # pragma: no cover - 防御分支：选测层不可用时没�
     verify_selection = None  # type: ignore[assignment]
 
 SCHEMA = "ae-verify-reuse/1"
-POLICY_VERSION = 3
+POLICY_VERSION = 4
 
 # 本地证据的保鲜上限（小时）。这只是本地证据的新鲜度边界，不代表外部状态在
 # 24 小时内稳定。
@@ -108,15 +108,7 @@ def doc_exempt_path(path: str) -> bool:
     文档无关等价判断用同一函数，保证两侧口径一致。选测层不可用时没有可依据的
     允许列表，一律不算豁免（从紧）。
     """
-    if verify_selection is None:
-        return False
-    for entry in verify_selection.DOC_ALLOWLIST:
-        if entry.prefix.endswith("/"):
-            if path.startswith(entry.prefix):
-                return True
-        elif path == entry.prefix:
-            return True
-    return False
+    return verify_selection is not None and verify_selection.allowlist_category(path) is not None
 
 
 def _git_diff_paths(repo: Path, from_head: str, to_head: str) -> tuple:
@@ -274,7 +266,7 @@ def _source_reject_reason(
             current_wrapper,
         ), doc_equivalent
     source_strategy = ((source.get("context") or {}).get("selection") or {}).get("strategy_version")
-    if source_strategy != current_strategy:
+    if current_strategy is None or source_strategy != current_strategy:
         return "run %s 策略版本不同（来源 %s，当前 %s）" % (run_id, source_strategy, current_strategy), doc_equivalent
     if (source.get("reuse") or {}).get("policy_version") != POLICY_VERSION:
         return "run %s 复用策略版本不同（来源 %s，当前 %s）；统一入口 G 之前的记录不参与复用" % (
@@ -290,6 +282,8 @@ def _source_reject_reason(
             "、".join(REUSE_PHASES),
         ), doc_equivalent
     source_baseline = (source_input.get("baseline") or {}).get("commit")
+    if not source_baseline or not baseline_commit:
+        return "run %s 缺少可信基线，无法确认输入范围" % run_id, doc_equivalent
     if source_baseline != baseline_commit:
         ok, why = _baselines_doc_equivalent(repo, source_baseline, baseline_commit)
         if not ok:
@@ -356,6 +350,9 @@ def _decide_group(
             attempts.append(
                 (run_id, "run %s 的 %s 组结论是 %s，不是实际通过的执行" % (run_id, name, group.get("outcome")))
             )
+            continue
+        if group.get("resources") != []:
+            attempts.append((run_id, "run %s 的 %s 组无法排除宿主机状态依赖" % (run_id, name)))
             continue
         if doc_equivalent and (verify_selection is None or name not in verify_selection.PRODUCT_TEST_GROUPS):
             attempts.append((run_id, "run %s 输入指纹不同，%s 组要求完整输入指纹一致" % (run_id, name)))
