@@ -4,13 +4,13 @@
 
 ## 它解决什么问题
 
-以前完整单元、浏览器和服务安全自检都靠人拼命令，结果只有终端里滚过的文本。失败、跳过、超时、信号中断和「输入在跑的过程中被改过」在文本里分不开，也没法跨阶段比较。`verify.py` 把这三件事收到一个入口：`plan` 解释范围，`run` 执行并留下结构化记录，`report` 只读记录。选测建议默认只作影子对照；满足下文 G 项条件的本次工作会话证据可以复用，其他组实际执行。入口不并行化执行，也不删除慢项；`unit-related` 固定附带全局词典一致性契约（见下）。
+以前完整单元、浏览器和服务安全自检都靠人拼命令，结果只有终端里滚过的文本。失败、跳过、超时、信号中断和「输入在跑的过程中被改过」在文本里分不开，也没法跨阶段比较。`verify.py` 把这三件事收到一个入口：`plan` 解释范围，`run` 执行并留下结构化记录，`report` 只读记录。选测建议默认只作影子对照；满足下文 G 项条件的本次工作会话证据可以复用，其他组实际执行。组内按[进程隔离策略](parallel-execution.md)并行执行已确认独立的任务。`unit-related` 固定附带全局词典一致性契约（见下）。
 
 入口放在仓库根目录，和 `ae.py` 并列，而不是并进 `ae.py`：`ae.py` 是发给用户的产品管理命令，输出走中英双语、围绕技能副本和本机台账；验证入口面向仓库检出，技能副本还没装也能验证，输出只要中文。两者生命周期不同，理由见 [docs/adr/0002-unified-verification-entry.md](../adr/0002-unified-verification-entry.md)。
 
 ## 质量门禁子任务的实施标准
 
-[#265 的子任务](https://github.com/hezhongtang/annotation-everything/issues/265)按各自负责的矩阵行和验收场景执行。维持项可复用覆盖当前范围的有效证据，新增或修改的规则按下表说明。只用合成数据，临时故障放在隔离副本，恢复后复查输入和副作用。
+[#265 的子任务](https://github.com/hezhongtang/annotation-everything/issues/265)按[验收索引](quality-matrix.md)查找各自负责的矩阵行、场景和验证入口。维持项可复用覆盖当前范围的有效证据，新增或修改的规则按下表说明。只用合成数据，临时故障放在隔离副本，恢复后复查输入和副作用。
 
 | 在 PR 中交代什么 | 要留下的证据 | #266 的示例 |
 | --- | --- | --- |
@@ -80,6 +80,7 @@ python3 verify.py report --latest           # 读最近一次记录，不启动�
 | `browser` | 完整浏览器 | `uv run --no-project --with playwright python tests/e2e_browser.py` | 按日志摘要 | 场景 | `host-state` |
 | `serve-check` | 服务安全自检 | `python3 skill/annotation-everything/scripts/serve.py check` | 按日志摘要 | 整组 | 无（进程内自检） |
 | `lint` | 代码风格与格式（`ruff check .` + `ruff format --check .`，锁定 `ruff==0.17.5`） | `python3 verify.py _lint-runner` | 按 Ruff 实际启动步数 | 整组及分步 | 无 |
+| `text-trial` | [受控文本只读试行](text-trial.md)，独立于正式 CI 和发布 | `python3 verify_text.py` | 见分类清单 | 各类与各专项 | 无 |
 | `all` | 完整验收 | `unit` → `serve-check` → `browser` 依次执行 | 分别计数 | 分别计时 | 各成员组自持 |
 
 `unit-related` 自动附带的契约：无参数的全词典一致性检查只执行一次，权威位置在 `tests/test_i18n_catalog_contract.py`（issue #51）。完整单元组经 discover 执行它；相关局部组由入口自动带上，独立运行相关模块也不丢全局保护。调用方已显式指定契约模块（含类 / 方法级选择器）时不重复附带；契约模块被删时局部组加载失败报 `error`，不会静默失去保护。各功能模块自己专有的 key、占位符、复数与接线断言仍在各自模块里。

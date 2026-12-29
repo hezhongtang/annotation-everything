@@ -55,7 +55,18 @@ gh pr checks "$pr" --repo "$repo" --required
 
 ## 保护规则的启用与恢复
 
-2026-12-29 启用前只读回查，[protect-main](https://github.com/hezhongtang/annotation-everything/rules/26678458) 为 active，匹配默认分支，要求 PR、仅 squash，禁止删除和非快进更新。状态检查只有表中产品项，`strict_required_status_checks_policy=false`。该时点的 Lint 要求由审查者落实。[protect-release-tags](https://github.com/hezhongtang/annotation-everything/rules/26678471) 为 active，禁止更新、删除和强推 `refs/tags/v*`。在 #281 的 `02dd834b3` 上，`gh pr checks --required` 只列出待完成的产品作业，直接查检查列表则还有已成功的 Lint 和试行。PR 同时为草稿，不能将 `BLOCKED` 单独归因于检查。以下命令只读。
+**历史快照（启用前）**。2026-12-29 只读回查时，[protect-main](https://github.com/hezhongtang/annotation-everything/rules/26678458) 为 active，匹配默认分支，要求 PR、仅 squash，禁止删除和非快进更新。状态检查只有表中产品项，`strict_required_status_checks_policy=false`。该时点的 Lint 要求由审查者落实。[protect-release-tags](https://github.com/hezhongtang/annotation-everything/rules/26678471) 为 active，禁止更新、删除和强推 `refs/tags/v*`。在 #281 的 `02dd834b3` 上，`gh pr checks --required` 只列出待完成的产品作业，直接查检查列表则还有已成功的 Lint 和试行。PR 同时为草稿，不能将 `BLOCKED` 单独归因于检查。
+
+**启用后回读**。2026-12-29 11:43:38（UTC+8）仅追加 `Lint 静态检查`。11:44:09 核实规则集与 `rules/branches/main` 一致，两项正式作业均为必需项，都绑定 GitHub Actions（`15368`）。其余保护、严格模式、权限和 `v*` 标签规则不变。以下为当时的 PR 样本，验收最新提交仍须重新查询。
+
+| PR 源 SHA | 正式 CI（第 1 次） | 启用后 `gh pr checks --required` | 当时状态 |
+| --- | --- | --- | --- |
+| #280 `ea2ae70e3` | [52435459797](https://github.com/hezhongtang/annotation-everything/actions/runs/52435459797) | 产品 success 674 秒、Lint success 13 秒 | CLEAN |
+| #281 `573f31b83` | [52441805961](https://github.com/hezhongtang/annotation-everything/actions/runs/52441805961) | 产品 in_progress、Lint success 8 秒 | 草稿 BLOCKED |
+
+启用前这两份 PR 只列产品项。[#281 试行](https://github.com/hezhongtang/annotation-everything/actions/runs/52441805929)独立成功，用时 32 秒，未列为必需项。#283 的 `15bdc2e3a` 无检查且有合并冲突。两份受阻 PR 都有其他阻断原因，尚待线上样本独立核实必需项缺失、失败、取消或仅旧提交成功时的阻断行为。
+
+以下命令只读。
 
 ```sh
 gh api "repos/$repo/rulesets/26678458"
