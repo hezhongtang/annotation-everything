@@ -5107,6 +5107,7 @@ def remap_pages(
     ambiguous: set[str] | None = None,
     docx: dict[str, Any] | None = None,
     pptx: dict[str, Any] | None = None,
+    unchanged_unkeyed: set[int] | None = None,
 ) -> dict[str, Any]:
     """生成对照页时调用：old_keys 是上一版 review.json 的「页码 → 键」，new_pages 是新版的「键 → 页码」。
 
@@ -5137,6 +5138,26 @@ def remap_pages(
                 changed = _remap_docx(n, docx, new_titles, result) or changed
                 continue
             page = int(n.get("page", 0) or 0)
+            if unchanged_unkeyed is not None:
+                # 旧清单有重键、批注与旧页矛盾，或仅有页码且内容发生变化。不得在下次重建时自动认领。
+                saved = n.get("key")
+                old_key = old_keys.get(page)
+                derived = not saved or re.fullmatch(r"(?:p|page)?[-_]?\d+", str(saved), re.I)
+                if (
+                    n.get("orphan")
+                    or old_key in ambiguous
+                    or (
+                        (derived and not old_key and page not in unchanged_unkeyed)
+                        or (not derived and saved != old_key)
+                    )
+                ):
+                    if not n.get("orphan"):
+                        n["orphan"] = True
+                        changed = True
+                    result["orphans"].append(
+                        {"id": n.get("id"), "page": page, "key": saved, "reason": "uncertain-page"}
+                    )
+                    continue
             if not n.get("key") and page in old_keys:
                 n["key"] = old_keys[page]
                 result["keyed"] += 1

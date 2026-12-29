@@ -18,7 +18,7 @@
   讲稿里可以混用，识别与界面语言无关）；字段中文写 **时长** / **讲法** / **过渡** / **可能被问**，英文写
   **Duration** / **Talking points** / **Transition** / **Likely questions**（冒号全角半角都可以，
   「可能被问」逐行写「问：……答：……」或「Q: … A: …」）。首个页头之前的内容作为「说明」浮层。
-  页头认不出来、页码重复或字段重复时给出当前语言的诊断并退出，不把错输入当成空讲稿。
+  页头认不出来或页码重复时报错退出。字段重复时提示行号并采用最后一次的值。
 
 用法：
   python3 build_viewer.py --report 报告.html [--script 讲稿.md] --out 审阅目录 [--title 标题] [--name 审阅名] [--sections ...]
@@ -31,15 +31,19 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import html
 import json
 import mimetypes
 import os
 import re
 import secrets
+import shutil
 import sys
+import tempfile
 from collections import Counter
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -375,6 +379,13 @@ def find_pages(doc: str, *, locale: str | None = None) -> list[dict]:
     return out
 
 
+def duplicate_keys(pages: list[dict]) -> str:
+    by_key: dict[str, list[int]] = {}
+    for page in pages:
+        by_key.setdefault(page["key"], []).append(page["n"])
+    return ", ".join(f"{key} {numbers}" for key, numbers in by_key.items() if len(numbers) > 1)
+
+
 def stable_key(key: str, explicit: bool = True) -> bool:
     """页面键能不能用来在重排页序后找回原页：由页码生成的（p3、page-3、3）不算。"""
     return explicit and not re.fullmatch(r"(?:p|page)?[-_]?\d+", str(key), re.I)
@@ -395,19 +406,114 @@ def _extract_class_text(fragment: str, cls: str) -> str:
     return strip_tags(fragment[pos:].split("<", 1)[0])
 
 
+class _NavigationLinkParser(HTMLParser):
+    """仅收集实际锚点，忽略注释、原始文本元素和未实例化的模板。"""
+
+    CDATA_CONTENT_ELEMENTS = ("script", "style", "textarea", "title")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[tuple[str, dict[str, str | None]]] = []
+        self.anchors: dict[str, list[str]] = {}
+        self.sections: list[str] = []
+        self.template_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "template":
+            self.template_depth += 1
+        if self.template_depth:
+            return
+        attributes = dict(attrs)
+        if tag == "section":
+            current = self.sections[-1] if self.sections else ""
+            if "page" in (attributes.get("class") or "").split() and attributes.get("data-page"):
+                current = attributes["data-page"].strip()
+            self.sections.append(current)
+        source = self.sections[-1] if self.sections else ""
+        if tag == "a":
+            self.links.append((source, attributes))
+        for anchor in {attributes.get("id"), attributes.get("name") if tag == "a" else None}:
+            if anchor:
+                self.anchors.setdefault(anchor, []).append(source)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "template" and self.template_depth:
+            self.template_depth -= 1
+        elif not self.template_depth and tag == "section" and self.sections:
+            self.sections.pop()
+
+
+def navigation_issues(pages: list[dict], doc: str, locale: str | None) -> list[tuple[str, str]] | None:
+    """返回断链和无效范围，未声明跨页导航时返回 None。页序按原报告，不排序。"""
+    if not pages:
+        return None
+    parser = _NavigationLinkParser()
+    parser.feed(doc)
+    parser.close()
+    numbers = {p["n"]: p["key"] for p in pages}
+    positions = {p["key"]: i for i, p in enumerate(pages)}
+
+    def page_key(number):
+        try:
+            return numbers.get(int(number))
+        except ValueError:
+            return None
+
+    found = False
+    broken, ranges = [], []
+    for source, attrs in parser.links:
+        href = (attrs.get("href") or "").strip()
+        ref = (attrs.get("data-page-ref") or "").strip()
+        fragment = href.lower().startswith("#page-")
+        has_range = "data-range-start" in attrs or "data-range-end" in attrs
+        if not (fragment or has_range or "data-page-ref" in attrs):
+            continue
+        found = True
+        key = page_key(source)
+        origin = (
+            diag(locale, "build.location.page", page=source, pageKey=key)
+            if key
+            else diag(locale, "build.location.document")
+        )
+        target = href[6:].strip() if fragment else None
+        if fragment:
+            anchors = parser.anchors.get(href[1:], [])
+            if target not in positions or len(anchors) != 1 or page_key(anchors[0]) != target:
+                broken.append(f"{origin} → {href}")
+        if "data-page-ref" in attrs and (ref not in positions or (fragment and ref != target)):
+            broken.append(f"{origin} → data-page-ref={ref or '?'}")
+        if has_range:
+            start = (attrs.get("data-range-start") or "").strip()
+            end = (attrs.get("data-range-end") or "").strip()
+            if start not in positions or end not in positions or positions[start] > positions[end]:
+                ranges.append(f"{origin} → {start or '?'}..{end or '?'}")
+    issues = []
+    if broken:
+        issues.append(
+            ("report.nav-broken-link", diag(locale, "check.err.navBrokenLink", refs=", ".join(dict.fromkeys(broken))))
+        )
+    if ranges:
+        issues.append(
+            ("report.nav-bad-range", diag(locale, "check.err.navBadRange", items=", ".join(dict.fromkeys(ranges))))
+        )
+    return issues if found else None
+
+
 def infer_sections(doc: str, sects: list[dict]) -> list[list]:
     """从报告目录推断板块：<a data-range-start data-range-end> 内的 .toc-label / .toc-title。"""
     by_key = {s["key"]: s["n"] for s in sects}
+    order = {s["n"]: i for i, s in enumerate(sects)}
     cands, seen = [], set()
-    for m in re.finditer(r"<a\b([^>]*\bdata-range-start\s*=[^>]*)>(.*?)</a>", doc, re.S):
+    visible = MASKED.sub("", doc)
+    for m in re.finditer(r"<a\b([^>]*\bdata-range-start\s*=[^>]*)>(.*?)</a>", visible, re.S | re.I):
         attrs = attrs_of(m.group(1))
         a, b = by_key.get(attrs.get("data-range-start", "")), by_key.get(attrs.get("data-range-end", ""))
-        if a is None or b is None:
+        if a is None or b is None or order[a] > order[b] or a > b:
             continue
         label_text = _extract_class_text(m.group(2), "toc-label")
         title_text = _extract_class_text(m.group(2), "toc-title")
         name = " ".join(x for x in (label_text, title_text) if x) or strip_tags(m.group(2))[:20]
-        lo, hi = min(a, b), max(a, b)
+        lo, hi = a, b
         if (lo, hi) in seen:
             continue
         seen.add((lo, hi))
@@ -436,8 +542,11 @@ def parse_sections_arg(arg: str, *, locale: str | None = None) -> list[list]:
         m = re.match(r"^(.+?)[:：]\s*(\d+)\s*(?:[-–~]\s*(\d+))?$", part)
         if not m:
             raise BuildError(diag(locale, "build.report.sections", part=repr(part)))
-        a = int(m.group(2))
-        out.append([m.group(1).strip(), a, int(m.group(3) or a)])
+        name, start = m.group(1).strip(), int(m.group(2))
+        end = int(m.group(3) or start)
+        if start > end:
+            raise BuildError(diag(locale, "build.sections.range", index=len(out) + 1, name=name, start=start, end=end))
+        out.append([name, start, end])
     return out
 
 
@@ -624,7 +733,13 @@ class Assets:
     """
 
     def __init__(
-        self, root: Path, *, locale: str | None = None, capture: bool = False, aliases: dict[str, str] | None = None
+        self,
+        root: Path,
+        *,
+        locale: str | None = None,
+        capture: bool = False,
+        probe: bool = False,
+        aliases: dict[str, str] | None = None,
     ) -> None:
         self.locale = locale
         if fsutil.is_unc_or_device_path(root, allow_local_extended=True):
@@ -634,20 +749,39 @@ class Assets:
         self.warnings: list[str] = []
         self.total = 0
         self.capture = capture
+        self.probe = probe
+        self.has_references = False
+        self.page: dict | None = None
+        self.problems: list[str] = []
         self.files: set[Path] = set()
         self.aliases = dict(aliases or {})
+
+    def skip(self, reason: str) -> None:
+        location = (
+            diag(self.locale, "build.location.page", page=self.page["n"], pageKey=self.page["key"])
+            if self.page
+            else diag(self.locale, "build.location.all")
+        )
+        message = diag(self.locale, "build.asset.issue", location=location, reason=reason)
+        if message not in self.problems:
+            self.problems.append(message)
+            self.warn(message)
 
     def local(self, ref: str, base: Path) -> Path | None:
         """解析本地引用；拒绝 UNC/设备路径并拦截超出允许目录的引用。"""
         stripped = ref.strip()
         raw_ref = unquote(stripped.split("#", 1)[0].split("?", 1)[0]).strip()
         if fsutil.is_unc_or_device_path(stripped) or fsutil.is_unc_or_device_path(raw_ref):
-            self.warn(diag(self.locale, "build.asset.external", ref=stripped[:120]))
+            self.skip(diag(self.locale, "build.asset.external", ref=stripped[:120]))
             return None
         candidate = self.root / self.aliases[raw_ref] if raw_ref in self.aliases else base / raw_ref
-        path = candidate.resolve()
+        try:
+            path = candidate.resolve()
+        except (ValueError, OSError, RuntimeError):
+            self.skip(diag(self.locale, "build.asset.missing", ref=ref[:120], base=base))
+            return None
         if not path.is_relative_to(self.root):
-            self.warn(diag(self.locale, "build.asset.outside", ref=ref[:120], root=self.root))
+            self.skip(diag(self.locale, "build.asset.outside", ref=ref[:120], root=self.root))
             return None
         return path
 
@@ -667,13 +801,14 @@ class Assets:
         low = r.lower()
         if not r or low.startswith(("data:", "#", "mailto:", "javascript:", "blob:", "about:")):
             return None
+        self.has_references = True
         raw_ref = unquote(r.split("#", 1)[0].split("?", 1)[0]).strip()
         if (
             low.startswith(("http:", "https:", "//"))
             or fsutil.is_unc_or_device_path(r)
             or fsutil.is_unc_or_device_path(raw_ref)
         ):
-            self.warn(diag(self.locale, "build.asset.external", ref=r[:120]))
+            self.skip(diag(self.locale, "build.asset.external", ref=r[:120]))
             return None
         path = self.local(r, base)
         if path is None:
@@ -682,17 +817,24 @@ class Assets:
             self.include(r, base, path)
             return self.cache[path]
         if not path.is_file():
-            self.warn(diag(self.locale, "build.asset.missing", ref=r[:120], base=base))
+            self.skip(diag(self.locale, "build.asset.missing", ref=r[:120], base=base))
             return None
         mime = EXTRA_MIME.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         if not mime.startswith(ASSET_TYPES):
-            self.warn(diag(self.locale, "build.asset.type", mime=mime, ref=r[:120]))
+            self.skip(diag(self.locale, "build.asset.type", mime=mime, ref=r[:120]))
             return None
         size = path.stat().st_size
         if size > MAX_ASSET:
-            self.warn(diag(self.locale, "build.asset.large", limit=MAX_ASSET // 1024 // 1024, path=path))
+            self.skip(diag(self.locale, "build.asset.large", limit=MAX_ASSET // 1024 // 1024, path=path))
             return None
-        data = f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()
+        try:
+            if self.probe:
+                with path.open("rb"):
+                    return None
+            data = f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()
+        except OSError:
+            self.skip(diag(self.locale, "build.asset.missing", ref=r[:120], base=base))
+            return None
         self.include(r, base, path)
         self.cache[path] = data
         self.total += size
@@ -704,30 +846,54 @@ class Assets:
 
     def css(self, css: str, base: Path) -> str:
         def rep(m: re.Match) -> str:
+            if m.group(2) is None:
+                return m.group(0)
             got = self.uri(m.group(2), base)
-            return f'url("{got}")' if got else m.group(0)
+            return f"url({got})" if got else m.group(0)
 
-        return re.sub(r"""url\(\s*(["']?)(.*?)\1\s*\)""", rep, css)
+        return re.sub(r"""(?s:/\*.*?\*/)|url\(\s*(["']?)(.*?)\1\s*\)""", rep, css, flags=re.I)
 
     def html(self, frag: str, base: Path) -> str:
-        def attr(m: re.Match) -> str:
-            got = self.uri(html.unescape(m.group(3)), base)
-            return f"{m.group(1)}{m.group(2)}{got}{m.group(2)}" if got else m.group(0)
+        def tag(m: re.Match) -> str:
+            raw = m.group()
+            if raw.startswith("<!--") or re.match(r"<(?:script|textarea|template|title)\b", raw, re.I):
+                return raw
+            if re.match(r"<style\b", raw, re.I):
+                return self.css(raw, base)
+            image = bool(re.match(r"<image\b", raw, re.I))
 
-        def srcset(m: re.Match) -> str:
-            parts = []
-            for cand in m.group(3).split(","):
-                bits = cand.strip().split(None, 1)
-                if not bits:
-                    continue
-                got = self.uri(html.unescape(bits[0]), base)
-                parts.append(" ".join([got or bits[0], *bits[1:]]))
-            return f"{m.group(1)}{m.group(2)}{', '.join(parts)}{m.group(2)}"
+            def attr(match: re.Match) -> str:
+                name = match.group(1).lower()
+                value = match.group(match.lastindex)
+                if name == "srcset":
+                    # data: 的逗号属于 URI，不把其中的数据段当成本地路径。
+                    parts = []
+                    for cand in re.split(r",\s+" if "data:" in value.lower() else ",", value):
+                        bits = cand.strip().split(None, 1)
+                        if bits:
+                            got = self.uri(html.unescape(bits[0]), base)
+                            parts.append(" ".join([got or bits[0], *bits[1:]]))
+                    new_value = ", ".join(parts)
+                elif name in ("src", "poster") or (image and name in ("href", "xlink:href")):
+                    new_value = self.uri(html.unescape(value), base)
+                elif name in ("style", "fill", "stroke", "filter", "mask", "clip-path"):
+                    new_value = self.css(value, base)
+                else:
+                    return match.group()
+                if not new_value or new_value == value:
+                    return match.group()
+                pos = match.start(match.lastindex) - match.start()
+                text = match.group()
+                return text[:pos] + new_value + text[pos + len(value) :]
 
-        frag = re.sub(r"""(\s(?:src|poster)\s*=\s*)(["'])(.*?)\2""", attr, frag, flags=re.I)
-        frag = re.sub(r"""(<image\b[^>]*?\s(?:xlink:)?href\s*=\s*)(["'])(.*?)\2""", attr, frag, flags=re.I)
-        frag = re.sub(r"""(\ssrcset\s*=\s*)(["'])(.*?)\2""", srcset, frag, flags=re.I)
-        return self.css(frag, base)
+            return ATTR.sub(attr, raw)
+
+        return re.sub(
+            r"""<!--.*?-->|<(?P<raw>script|style|textarea|template|title)\b[^>]*>.*?</(?P=raw)\s*>|<[a-z][\w:-]*(?:[^<>"']|"[^"]*"|'[^']*')*>""",
+            tag,
+            frag,
+            flags=re.I | re.S,
+        )
 
 
 # ---------- 样式：适配 Shadow DOM ----------
@@ -847,6 +1013,7 @@ def report_parts(doc: str, report: Path, assets: Assets) -> tuple[str, str, list
         a = attrs_of(m.group(0))
         if "stylesheet" not in a.get("rel", "").lower().split() or not a.get("href"):
             continue
+        assets.has_references = True
         href = a["href"].strip()
         raw_href = unquote(href.split("#", 1)[0].split("?", 1)[0]).strip()
         if (
@@ -854,19 +1021,25 @@ def report_parts(doc: str, report: Path, assets: Assets) -> tuple[str, str, list
             or fsutil.is_unc_or_device_path(href)
             or fsutil.is_unc_or_device_path(raw_href)
         ):
-            assets.warn(diag(assets.locale, "build.asset.externalCss", ref=href[:120]))
+            assets.skip(diag(assets.locale, "build.asset.externalCss", ref=href[:120]))
             continue
         f = assets.local(href, base)
         if f is None:
             continue
-        if f.is_file():
-            assets.include(href, base, f)
-            css_parts.append(assets.css(f.read_text(encoding="utf-8", errors="replace"), f.parent))
-        else:
-            assets.warn(diag(assets.locale, "build.asset.missingCss", ref=href))
+        try:
+            if f.is_file():
+                css = f.read_text(encoding="utf-8", errors="replace")
+                assets.include(href, base, f)
+                css_parts.append(assets.css(css, f.parent))
+                continue
+        except OSError:
+            pass
+        assets.skip(diag(assets.locale, "build.asset.missingCss", ref=href))
     sects = find_pages(doc, locale=assets.locale)
     for s in sects:
+        assets.page = s
         s["html"] = assets.html(s["html"], base)
+    assets.page = None
     raw_css = "\n".join(css_parts)
     assets.root_fs = root_font_size(raw_css)
     return (strip_tags(title_m.group(1)) if title_m else ""), shadow_css(raw_css), sects
@@ -896,6 +1069,49 @@ def write_private(path: Path, text: str) -> None:
     import fsutil
 
     fsutil.atomic_write(path, text, prefix="." + path.name + "-", fsync=False)
+
+
+def check_output(out: Path, previous: dict, sources: tuple, locale: str | None) -> None:
+    """只替换这份审阅的派生文件，输出不得与源文件重合。"""
+    known = previous.get("app") == APP or ("sources" in previous and "app" not in previous)
+    for target in (out / "index.html", out / "review.json"):
+        if target.is_symlink() or (
+            target.exists()
+            and (
+                not known
+                or not target.is_file()
+                or any(source is not None and source.is_file() and target.samefile(source) for source in sources)
+            )
+        ):
+            raise BuildError(diag(locale, "build.output.conflict", path=target))
+
+
+def publish_viewer(out: Path, page_html: str, manifest: dict, previous: dict, locale: str | None) -> None:
+    """调用者持有审阅元数据锁。第二次替换失败时用同目录的备份恢复页面。"""
+    index = out / "index.html"
+    try:
+        with tempfile.TemporaryDirectory(dir=out, prefix=".publish-") as folder:
+            backup = Path(folder) / "index.html"
+            if index.exists():
+                if (
+                    previous == {**manifest, "builtAt": previous.get("builtAt")}
+                    and index.read_bytes() == page_html.encode()
+                ):
+                    return
+                shutil.copyfile(index, backup)
+                backup.chmod(0o600)
+            text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+            write_private(index, page_html)
+            try:
+                write_private(out / "review.json", text)
+            except BaseException:
+                if backup.exists():
+                    os.replace(backup, index)
+                else:
+                    index.unlink(missing_ok=True)
+                raise
+    except OSError as exc:
+        raise BuildError(diag(locale, "build.output.write", detail=exc)) from None
 
 
 def read_skills(review_dir: Path) -> list[dict]:
@@ -1268,6 +1484,7 @@ def _build(
         )
     except i18n.LocaleError as exc:
         raise SystemExit(f"错误：{exc}") from exc
+    check_output(out, preview, (report, script, pptx_pdf), locale_choice)
     # 命令行预读语言时卷可能尚未挂载。进入审阅操作锁后再继承清单中的范围和检查条件。
     stored_build = preview.get("build") or {}
     reuse_sections = rebuild and sections_arg is None
@@ -1451,9 +1668,17 @@ def _build(
             doc = report.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             raise BuildError(diag(locale_choice, "build.report.notText", path=report)) from None
+        except OSError:
+            raise BuildError(diag(locale_choice, "check.fileMissing", path=report)) from None
         rtitle, rcss, sects = report_parts(doc, report, assets)
     if not sects:
         raise SystemExit(diag(locale_choice, "build.report.noPages", path=report))
+    duplicates = duplicate_keys(sects)
+    if duplicates:
+        raise BuildError(diag(locale_choice, "build.key.duplicate", keys=duplicates))
+    if doc:
+        for _, problem in navigation_issues(sects, doc, locale_choice) or []:
+            assets.warn(problem)
     h1, intro, spages = ("", "", [])
     script_warnings: list[str] = []
     if script is not None:
@@ -1461,6 +1686,10 @@ def _build(
             h1, intro, spages, script_warnings = parse_script(
                 script.read_text(encoding="utf-8"), locale_choice, str(script)
             )
+        except UnicodeDecodeError as exc:
+            raise BuildError(diag(locale_choice, "build.text.invalid", path=script, offset=exc.start + 1)) from None
+        except OSError:
+            raise BuildError(diag(locale_choice, "check.fileMissing", path=script)) from None
         except ScriptError as exc:
             raise SystemExit("\n".join(exc.messages)) from None
     if pptx_meta is not None and script is None:
@@ -1592,8 +1821,12 @@ def _build(
     old = ledger.read_manifest(out)
     old_keys = {
         int(pg["n"]): str(pg["key"])
-        for pg in old.get("pages", [])
-        if isinstance(pg, dict) and "n" in pg and pg.get("key") and pg.get("stable", stable_key(pg["key"]))
+        for pg in (old.get("pages") or [])
+        if isinstance(pg, dict)
+        and isinstance(pg.get("n"), int)
+        and isinstance(pg.get("key"), str)
+        and pg["key"]
+        and pg.get("stable", stable_key(pg["key"]))
     }
     # 审阅标识：页面据此确认连上的是这份审阅的服务；重建时沿用。目录是从别处复制来的，就换一个新的
     rid = old.get("reviewId") if ledger.RID.fullmatch(str(old.get("reviewId", ""))) else None
@@ -1657,6 +1890,10 @@ def _build(
     }  # 对照页不是总览首页宿主；总览视图按 hash 路由照旧
     # 一次性替换，避免内容里恰好出现占位符文字时被二次替换；CSP 要等脚本定稿后再算哈希
     template = TEMPLATE.read_text(encoding="utf-8")
+
+    for variable, field in (("RID", "RID"), ("P", "PAGES"), ("S", "SECTIONS"), ("SECT", "SECT")):
+        if template.count(f"__{field}__") != 1 or not re.search(rf"\b{variable}\s*=\s*__{field}__", template):
+            raise BuildError(diag(locale_choice, "build.output.mismatch", field=field))
 
     def render_page():
         page_html = re.sub(
@@ -1727,11 +1964,27 @@ def _build(
         manifest["build"]["locale"] = locale_choice
     if aliases:
         manifest["build"]["assetAliases"] = aliases
+    # 页码只能证明位置。无稳定键时，仅同一位置、两侧内容都未变的页可免去人工确认。
+    unchanged_unkeyed = None
+    if doc:
+        hashes = {
+            str(pg["n"]): hashlib.sha256(_js([s["html"], pg]).encode()).hexdigest()
+            for s, pg in zip(sects, pages)
+            if not pg["stable"]
+        }
+        if hashes:
+            manifest["build"]["unstablePageHashes"] = hashes
+        prior = stored_build.get("unstablePageHashes")
+        unchanged_unkeyed = {
+            int(n) for n, digest in hashes.items() if isinstance(prior, dict) and prior.get(n) == digest
+        }
     require_same_review()
     with ledger.metadata_lock(out, exclusive=True):
         require_same_review()
         current = ledger.read_manifest(out)
         check_review_type(current)
+        if video_meta is None and current != preview:
+            raise BuildError(diag(locale_choice, "build.output.mismatch", field="review.json"))
         if video_meta is not None and not preview.get("video") and current.get("video"):
             raise BuildError(diag(locale_choice, "build.video.reviewChanged", path=out))
         if video_meta is not None and preview.get("video"):
@@ -1742,17 +1995,21 @@ def _build(
                 values["VIDEO"] = _js(video_review.public_manifest({**current, "reviewId": rid}, locale=locale_choice))
                 page_html = render_page()
                 manifest["video"] = video_meta
-        write_private(out / "index.html", page_html)
-        write_private(out / "review.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+        check_output(out, current, (report, script, pptx_pdf), locale_choice)
+        if (
+            [(p["n"], p["key"], p["stable"]) for p in sects]
+            != [(p["n"], p["key"], p["stable"]) for p in manifest["pages"]]
+            or manifest_pages(pages, manifest["sections"]) != manifest["pages"]
+            or values["RID"] != _js(manifest["reviewId"])
+            or values["SECTIONS"] != _js(manifest["sections"])
+            or values["PAGES"] != _js(pages)
+        ):
+            raise BuildError(diag(locale_choice, "build.output.mismatch", field="pages / sections / reviewId"))
+        publish_viewer(out, page_html, manifest, current, locale_choice)
         if video_meta:
             (out / ".video-first-build.json").unlink(missing_ok=True)
     # 已有批注：按页面键校正页码（重排、增删页之后批注跟着原来的页走）
-    key_count: dict[str, int] = {}
-    for pg in pages:
-        key_count[pg["key"]] = key_count.get(pg["key"], 0) + 1
-    dup = {k for k, c in key_count.items() if c > 1}
-    if dup:
-        assets.warn(diag(locale_choice, "build.key.duplicate", keys=sorted(dup)[:5]))
+    dup = {key for key, count in Counter(old_keys.values()).items() if count > 1}
     unstable = [pg["n"] for pg in pages if not pg["stable"]]
     if unstable:
         assets.warn(diag(locale_choice, "build.key.unstable", n=len(unstable), pages=unstable[:5]))
@@ -1768,7 +2025,7 @@ def _build(
             else {
                 "paragraphs": docx_paragraphs,
                 "fingerprint": docx_meta["fingerprint"],
-                "keys": {pg["n"]: pg["key"] for pg in pages if pg["key"] not in dup},
+                "keys": {pg["n"]: pg["key"] for pg in pages},
             }
         )
         # PPT：带幻灯片定位的批注按稳定幻灯片和元素身份找回（重命名、顺序与文本变化后仍指同一对象）
@@ -1778,7 +2035,7 @@ def _build(
             else {
                 "slides": pptx_meta["slides"],
                 "fingerprint": pptx_meta["fingerprint"],
-                "keys": {pg["n"]: pg["key"] for pg in pages if pg["key"] not in dup},
+                "keys": {pg["n"]: pg["key"] for pg in pages},
             }
         )
         remap = notes_store.remap_pages(
@@ -1789,12 +2046,16 @@ def _build(
             dup,
             docx=docx_ctx,
             pptx=pptx_ctx,
+            unchanged_unkeyed=unchanged_unkeyed,
         )
         for mv in remap["moved"]:
             assets.warn(
                 diag(locale_choice, "build.note.moved", id=mv["id"], pageKey=mv["key"], old=mv["from"], new=mv["to"])
             )
         for o in remap["orphans"]:
+            if o.get("reason") == "uncertain-page":
+                assets.warn(diag(locale_choice, "build.note.ambiguous", id=o["id"], page=o["page"]))
+                continue
             if o.get("reason"):  # 按段落/幻灯片定位没找到：原因在下面的 DOCX / PPT 诊断里说
                 continue
             assets.warn(diag(locale_choice, "build.note.orphan", id=o["id"], page=o["page"], pageKey=o["key"]))

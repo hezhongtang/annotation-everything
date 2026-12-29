@@ -203,7 +203,9 @@ class TestRecordAlignment(unittest.TestCase):
             "record.revision",
         )
         self.assertEqual(rc.Checks.ORDER[:15], expected_prefix)
-        self.assertEqual(rc.Checks.ORDER[15:], ("record.alignment", "report.navigation", "record.deliverables"))
+        self.assertEqual(
+            rc.Checks.ORDER[15:], ("record.alignment", "report.navigation", "record.deliverables", "report.assets")
+        )
 
     def test_legacy_record_without_alignment_remains_compatible(self):
         paths = write_case(tmpdir(), record=make_record())

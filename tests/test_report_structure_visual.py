@@ -750,7 +750,7 @@ class DisclosureTests(unittest.TestCase):
         ids = [c["id"] for c in payload["checks"]]
         self.assertEqual(len(ids), len(rc.Checks.ORDER))
         self.assertEqual(
-            ids[-6:],
+            ids[-7:],
             [
                 "record.length",
                 "record.method",
@@ -758,6 +758,7 @@ class DisclosureTests(unittest.TestCase):
                 "record.alignment",
                 "report.navigation",
                 "record.deliverables",
+                "report.assets",
             ],
         )
 

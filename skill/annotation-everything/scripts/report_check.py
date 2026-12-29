@@ -33,7 +33,6 @@ import sys
 import posixpath
 import zipfile
 from decimal import Decimal, InvalidOperation
-from html.parser import HTMLParser
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -138,6 +137,7 @@ class Checks:
         "record.alignment",
         "report.navigation",
         "record.deliverables",
+        "report.assets",
     )
 
     def __init__(self, locale: str):
@@ -156,6 +156,7 @@ class Checks:
     def set(self, cid: str, state: str, *, code: str | None = None, **params: object) -> None:
         key = {
             "report.parse": "check.err.reportParse",
+            "report.assets": "check.err.reportParse",
             "report.pageKeys": "check.err.reportParse",
             "script.pages": ("check.err.scriptParse" if code == "script.parse" else "check.err.scriptMismatch"),
             "record.structure": {
@@ -262,10 +263,9 @@ def check_report_and_script(report_doc: str, script_text: str | None, c: Checks)
         c.set("report.parse", "fail", detail=t(c.locale, "check.err.noPages"))
         draft_ok = False
     if pages:
-        keys = [p["key"] for p in pages]
-        dupes = sorted({k for k in keys if keys.count(k) > 1})
+        dupes = build_viewer.duplicate_keys(pages)
         if dupes:
-            c.set("report.pageKeys", "fail", detail="、".join(dupes))
+            c.set("report.pageKeys", "fail", detail=t(c.locale, "build.key.duplicate", keys=dupes))
             draft_ok = False
         else:
             c.set("report.pageKeys", "pass")
@@ -276,7 +276,8 @@ def check_report_and_script(report_doc: str, script_text: str | None, c: Checks)
     if script_text is None:
         return pages, draft_ok
     try:
-        _h1, _intro, script_pages, _warnings = build_viewer.parse_script(script_text, locale=c.locale)
+        _h1, _intro, script_pages, warnings = build_viewer.parse_script(script_text, locale=c.locale)
+        c.warnings.extend(warnings)
     except build_viewer.ScriptError as exc:
         c.set("script.pages", "fail", code="script.parse", detail=" / ".join(exc.messages))
         return pages, False
@@ -290,6 +291,8 @@ def check_report_and_script(report_doc: str, script_text: str | None, c: Checks)
             parts.append(t(c.locale, "build.diff.onlyReport", pages="、".join(map(str, missing))).lstrip("；; "))
         if extra:
             parts.append(t(c.locale, "build.diff.onlyScript", pages="、".join(map(str, extra))).lstrip("；; "))
+        if not parts:
+            parts.append(t(c.locale, "build.diff.order") + f" {report_ns} / {script_ns}")
         c.set(
             "script.pages",
             "fail",
@@ -371,7 +374,7 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
     ):
         type_errors.append("checks[].id")
     if isinstance(record["findings"], list):
-        for finding in record["findings"]:
+        for i, finding in enumerate(record["findings"]):
             if not isinstance(finding, dict):
                 type_errors.append("findings[]")
                 continue
@@ -380,6 +383,8 @@ def load_record(record_path: Path | None, c: Checks) -> tuple[dict | None, bool]
                     not isinstance(finding[field], list) or any(not isinstance(item, str) for item in finding[field])
                 ):
                     type_errors.append("findings[]." + field)
+                    if field == "pages":
+                        c.set("record.pageRefs", "fail", code="record.page-missing", keys=f"findings[{i}].pages")
     if type_errors:
         c.set("record.structure", "fail", code="record.bad-type", fields="、".join(type_errors))
         return None, False
@@ -407,27 +412,28 @@ def check_freshness(record: dict | None, report_sha: str, script_sha: str | None
 
 
 def script_declared_but_missing(record: dict | None, script_present: bool) -> bool:
-    """记录声明了讲稿哈希而核验调用未收到讲稿文件（#69 审查 P2-1）。
-
-    links.sha256.script 是对「讲稿」这份产物的声明；声明了而本次核验没有输入，
-    讲稿哈希比对与逐页对应都没有执行——已声明产物的检查缺席，拦可交付并显式
-    警告。没有声明哈希、真无讲稿的适用性规则（SCRIPT_SCOPED_CHECKS 不计入
-    覆盖总数）不受影响。"""
+    """明确要求、声明文件或摘要中的任一项都足以证明讲稿适用。"""
     if record is None or script_present:
         return False
-    script_hash = record["links"]["sha256"].get("script")
-    return isinstance(script_hash, str) and bool(script_hash.strip())
+    links = record["links"]
+    requested = record["request"].get("script")
+    return (
+        requested is True
+        or str(requested).strip().lower() in ("yes", "是", "需要")
+        or bool(links.get("script") or links["sha256"].get("script"))
+    )
 
 
 def check_page_refs(record: dict | None, pages: list[dict], c: Checks) -> bool:
     if record is None:
         return True
     keys = {p["key"] for p in pages}
-    referenced: list[str] = []
-    for f in record["findings"]:
-        if isinstance(f, dict) and isinstance(f.get("pages"), list):
-            referenced.extend(x for x in f["pages"] if isinstance(x, str))
-    missing = sorted({k for k in referenced if k not in keys})
+    missing = [
+        f"findings[{i}].pages[{j}] → {key or '?'}"
+        for i, finding in enumerate(record["findings"])
+        for j, key in enumerate(finding.get("pages", []))
+        if key not in keys
+    ]
     if missing:
         c.set("record.pageRefs", "fail", code="record.page-missing", keys="、".join(missing))
         return False
@@ -1571,92 +1577,15 @@ def _alignment_deviation_pairs(deviations: list[dict] | None, dimensions: dict |
     return out
 
 
-class _NavigationLinkParser(HTMLParser):
-    """仅收集实际锚点，忽略注释、原始文本元素和未实例化的模板。"""
-
-    CDATA_CONTENT_ELEMENTS = ("script", "style", "textarea", "title")
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.links: list[dict[str, str | None]] = []
-        self.anchors: set[str] = set()
-        self.template_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "template":
-            self.template_depth += 1
-        if self.template_depth:
-            return
-        attributes = dict(attrs)
-        if attributes.get("id"):
-            self.anchors.add(attributes["id"])
-        if tag == "a":
-            self.links.append(attributes)
-            if attributes.get("name"):
-                self.anchors.add(attributes["name"])
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "template" and self.template_depth:
-            self.template_depth -= 1
-
-
-def check_report_navigation(pages: list[dict], c: Checks) -> None:
-    """跨页导航与目录章节范围核验（issue #169）。
-
-    检查 #page-<key>、data-page-ref 与 data-range-start/end：引用缺失页面键、
-    href 的真实锚点不在对应页面，或目录起始页晚于结束页时判定程序检查失败；
-    完全未声明此类链接时判不适用。"""
-    if not pages:
+def check_report_navigation(pages: list[dict], c: Checks, doc: str) -> None:
+    issues = build_viewer.navigation_issues(pages, doc, c.locale)
+    if issues is None:
         c.set("report.navigation", "not_applicable")
-        return
-    pos_by_key = {p["key"]: idx for idx, p in enumerate(pages)}
-    found_nav = False
-    broken_refs: list[str] = []
-    bad_ranges: list[str] = []
-    parsed_pages: list[_NavigationLinkParser] = []
-    anchor_pages: dict[str, set[str]] = {}
-    for p in pages:
-        parser = _NavigationLinkParser()
-        parser.feed(p["html"])
-        parser.close()
-        parsed_pages.append(parser)
-        for anchor in parser.anchors:
-            anchor_pages.setdefault(anchor, set()).add(p["key"])
-    for parser in parsed_pages:
-        for attrs in parser.links:
-            href = (attrs.get("href") or "").strip()
-            if href.lower().startswith("#page-"):
-                found_nav = True
-                target_key = href[6:].strip()
-                if not target_key or target_key not in pos_by_key or anchor_pages.get(href[1:]) != {target_key}:
-                    broken_refs.append(href)
-            if "data-page-ref" in attrs:
-                found_nav = True
-                page_ref = (attrs["data-page-ref"] or "").strip()
-                if not page_ref or page_ref not in pos_by_key:
-                    broken_refs.append(f"data-page-ref={page_ref or '?'}")
-            if "data-range-start" in attrs or "data-range-end" in attrs:
-                found_nav = True
-                start_k = (attrs.get("data-range-start") or "").strip()
-                end_k = (attrs.get("data-range-end") or "").strip()
-                if (
-                    not start_k
-                    or not end_k
-                    or start_k not in pos_by_key
-                    or end_k not in pos_by_key
-                    or pos_by_key[start_k] > pos_by_key[end_k]
-                ):
-                    bad_ranges.append(f"{start_k or '?'}..{end_k or '?'}")
-    if not found_nav:
-        c.set("report.navigation", "not_applicable")
-        return
-    if broken_refs:
-        c.set("report.navigation", "fail", code="report.nav-broken-link", refs="、".join(dict.fromkeys(broken_refs)))
-        return
-    if bad_ranges:
-        c.set("report.navigation", "fail", code="report.nav-bad-range", items="、".join(dict.fromkeys(bad_ranges)))
-        return
-    c.set("report.navigation", "pass")
+    elif issues:
+        c.set("report.navigation", "fail", code=issues[0][0])
+        c.items["report.navigation"]["detail"] = " ".join(message for _, message in issues)
+    else:
+        c.set("report.navigation", "pass")
 
 
 def _local_tag(tag: str) -> str:
@@ -1762,11 +1691,15 @@ def coverage_for(record: dict | None, fresh: bool, kind: str, script_present: bo
     if not fresh:
         return "unverified", 0, 0, 0
     known_ids = [cid for cid, k in KNOWN_RECORD_CHECKS.items() if k == kind]
-    if not script_present:
+    if not script_present and not script_declared_but_missing(record, script_present):
         known_ids = [cid for cid in known_ids if cid not in SCRIPT_SCOPED_CHECKS]
     by_id = {x.get("id"): x for x in record["checks"] if isinstance(x, dict)}
     total = len(known_ids)
-    passed = sum(1 for cid in known_ids if by_id.get(cid, {}).get("status") == "pass")
+    passed = sum(
+        1
+        for cid in known_ids
+        if (script_present or cid not in SCRIPT_SCOPED_CHECKS) and by_id.get(cid, {}).get("status") == "pass"
+    )
     failed = sum(1 for cid in known_ids if by_id.get(cid, {}).get("status") == "fail")
     if passed == total:
         return "covered", passed, total, failed
@@ -1857,10 +1790,6 @@ def summarize(
             # 对齐待确认、内部冲突或偏离未关闭（#169）：确认前不判可交付。
             if deliverable and alignment and (alignment.get("pending") or alignment.get("conflicts") or dev_names):
                 deliverable = False
-            # 声明讲稿哈希而未收到讲稿：已声明产物的检查未执行，拦可交付。
-            if deliverable and script_missing:
-                deliverable = False
-                reasons.append(t(checks.locale, "check.reason.scriptDeclaredMissing"))
         else:
             not_run = [k for k, v in coverage.items() if v != "covered"]
             reasons.append(
@@ -1890,6 +1819,9 @@ def summarize(
                     items="、".join(checks.name(f["id"]) for f in failed_program),
                 )
             )
+    if script_missing:
+        deliverable = False
+        reasons.append(t(checks.locale, "check.reason.scriptDeclaredMissing"))
     # 待核验范围与原因始终披露（#75）：即使整体已因其他原因不可交付，
     # 用户也要知道哪些范围没有核验、为什么。
     if revision and revision.get("pending"):
@@ -1993,7 +1925,12 @@ def check_report(
         report_bytes = report_path.read_bytes()
     except OSError as exc:
         raise UsageError(t(loc, "check.fileMissing", path=report_path)) from exc
-    report_doc = report_bytes.decode("utf-8", errors="replace")
+    invalid_report = invalid_script = None
+    try:
+        report_doc = report_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        report_doc = ""
+        invalid_report = t(loc, "build.text.invalid", path=report_path.name, offset=exc.start + 1)
     script_bytes = None
     script_text = None
     if script_path is not None:
@@ -2001,12 +1938,25 @@ def check_report(
             script_bytes = script_path.read_bytes()
         except OSError as exc:
             raise UsageError(t(loc, "check.fileMissing", path=script_path)) from exc
-        script_text = script_bytes.decode("utf-8", errors="replace")
+        try:
+            script_text = script_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            script_text = ""
+            invalid_script = t(loc, "build.text.invalid", path=script_path.name, offset=exc.start + 1)
 
     pages, draft_ok = check_report_and_script(report_doc, script_text, c)
-    if script_text is not None and c.items["script.pages"]["status"] == "not_applicable":
-        c.set("script.pages", "pass")  # 能解析且页序一致时已 set(pass)，这里兜底
-    check_report_navigation(pages, c)
+    if invalid_report:
+        c.set("report.parse", "fail", detail=invalid_report)
+    if invalid_script:
+        c.set("script.pages", "fail", code="script.parse", detail=invalid_script)
+    check_report_navigation(pages, c, report_doc)
+    if pages:
+        assets = build_viewer.Assets(report_path.resolve().parent, locale=loc, probe=True)
+        build_viewer.report_parts(report_doc, report_path, assets)
+        if assets.problems:
+            c.set("report.assets", "fail", code="report.asset-unavailable", detail=" ".join(assets.problems))
+        elif assets.has_references:
+            c.set("report.assets", "pass")
     record, record_ok = load_record(record_path, c)
     report_sha = sha256_bytes(report_bytes)
     script_sha = None if script_bytes is None else sha256_bytes(script_bytes)
@@ -2034,6 +1984,8 @@ def check_report(
         alignment = check_record_alignment(record, c)
         deliverables = check_record_deliverables(record, report_path.parent, c)
         if script_declared_but_missing(record, script_text is not None):
+            c.set("script.pages", "not_run", code="script.missing")
+            c.items["script.pages"]["detail"] = t(loc, "check.reason.scriptDeclaredMissing")
             c.add_warning("check.warn.scriptDeclaredMissing")
     result = summarize(
         record,
@@ -2106,11 +2058,15 @@ def render_summary(result: dict) -> str:
     for c in result["checks"]:
         if c["status"] == "pass":
             lines.append("  ✓ " + t(loc, "check.line.pass", item=t(loc, "check.item." + c["id"])))
+        elif c["status"] == "not_run":
+            lines.append("  — " + c["detail"])
         elif c["status"] == "fail":
             lines.append("  ✗ " + t(loc, "check.line.fail", item=t(loc, "check.item." + c["id"]), detail=c["detail"]))
         else:
             if c["id"] == "script.pages":
                 reason = t(loc, "check.na")
+            elif c["id"] == "report.assets":
+                reason = t(loc, "check.naAssets")
             elif c["id"] == "report.navigation":
                 reason = t(loc, "check.naNav")
             else:
