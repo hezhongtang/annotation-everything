@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,15 @@ class SectionRequirementsTests(unittest.TestCase):
         self.assertEqual(after["sections"], before["sections"])
         self.assertEqual([p["section"] for p in after["pages"]], ["甲", "乙", "乙", "", ""])
 
+    def test_displayed_ranges_can_be_passed_back_when_the_first_name_starts_with_a_dash(self):
+        self.build("--sections=-Intro:1,Body:2-3")
+        self.write_report(pages=4)
+        detail = self.build("--require-sections", rebuild=True, fails=True)
+        options = shlex.split(detail.splitlines()[-1])
+        fixed = self.build(*options, rebuild=True)
+        self.assertEqual(fixed["build"]["sections"], "-Intro:1,Body:2-3")
+        self.assertNotIn("过期", self.stderr)
+
     def test_every_section_check_rejects_stale_ranges_before_writing(self):
         before = self.build("--sections", "First:1,Second:2-3")
         old = self.built_files()
@@ -107,6 +117,32 @@ class SectionRequirementsTests(unittest.TestCase):
         self.assertNotIn("Item middle", detail)
         self.build("--sections", "正文:2-4", rebuild=True)
         self.assertNotIn("过期", self.stderr)
+
+    def test_stable_boundary_can_be_tracked_when_swapped_with_an_unkeyed_page(self):
+        self.write_report(keys=["a", "", "c"])
+        self.build("--sections", "正文:1-3", "--require-sections")
+        old = self.built_files()
+        self.write_report(keys=["", "a", "c"])
+        detail = self.build(rebuild=True, fails=True)
+        self.assertIn("“正文”的起始页", detail)
+        self.assertIn("Item a", detail)
+        self.assertEqual(self.built_files(), old)
+
+    def test_missing_section_endpoint_is_reported_even_when_page_count_is_unchanged(self):
+        self.write_report(keys=["cover", "first", "last"])
+        original = self.report.read_text(encoding="utf-8").replace('data-page="3"', 'data-page="4"')
+        self.report.write_text(original, encoding="utf-8")
+        self.build("--sections", "正文:2-4")
+        changed = original.replace('data-page="2"', 'data-page="3"').replace("first", "new")
+        self.report.write_text(changed, encoding="utf-8")
+        old = self.built_files()
+        detail = self.build("--require-sections", rebuild=True, fails=True)
+        self.assertIn("正文:2-4", detail)
+        self.assertIn("Item first", detail)
+        self.assertEqual(self.built_files(), old)
+        self.build(rebuild=True)
+        self.assertIn("板块范围可能已过期", self.stderr)
+        self.assertIn("Item first", self.stderr)
 
     def test_stable_pages_can_switch_sections_without_moving_boundaries(self):
         self.write_report(keys=["a1", "a2", "a3", "b1", "b2", "b3"])
@@ -216,6 +252,16 @@ class SectionRequirementsTests(unittest.TestCase):
                 self.write_report(keys=keys)
                 self.build(rebuild=True)
                 self.assertNotIn("过期", self.stderr)
+
+    def test_incomplete_old_page_records_do_not_create_false_cover_changes(self):
+        before = self.build("--sections", "正文:2-3", "--require-sections")
+        path = self.out / "review.json"
+        for cover in (None, {}, {"n": 1, "key": ["old"]}):
+            with self.subTest(cover=cover):
+                before["pages"][0] = cover
+                path.write_text(json.dumps(before), encoding="utf-8")
+                self.build(rebuild=True)
+                self.assertNotIn("板块范围", self.stderr)
 
     def test_inferred_sections_follow_html_links_after_reordering_and_growth(self):
         self.write_report("甲", "乙")

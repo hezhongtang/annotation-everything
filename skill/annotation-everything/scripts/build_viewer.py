@@ -507,12 +507,17 @@ def section_move(before: dict, page: dict, sections: list[list], locale: str | N
 def section_changes(manifest: dict, pages: list[dict], sections: list[list], locale: str | None) -> list[str]:
     """比较沿用手工页码范围前后的清单。只用稳定键判断是否换页。"""
     previous = manifest.get("pages")
-    if not previous:
+    if not isinstance(previous, list) or not previous:
         return []
-    old = {p["n"]: p for p in previous if "n" in p}
+    old = {
+        p["n"]: p
+        for p in previous
+        if isinstance(p, dict) and type(p.get("n")) is int and isinstance(p.get("key", ""), str)
+    }
     current = {p["n"]: p for p in pages}
-    old_keys = unique_stable_pages(previous)
+    old_keys = unique_stable_pages(list(old.values()))
     current_keys = unique_stable_pages(pages)
+    tracked = old_keys.keys() & current_keys.keys()
     changes = []
     if len(previous) != len(pages):
         changes.append(diag(locale, "build.sections.pageCount", before=len(previous), after=len(pages)))
@@ -522,9 +527,20 @@ def section_changes(manifest: dict, pages: list[dict], sections: list[list], loc
             boundaries.append((end, "build.sections.end"))
         for n, message in boundaries:
             before, after = old.get(n), current.get(n)
-            if not (before and before.get("key") in old_keys and after and after["key"] in current_keys):
+            if not before or not before.get("key"):
                 continue
-            if before["key"] != after["key"]:
+            if after is None:
+                # HTML 页码允许不连续，页数未变时也可能丢失范围端点。
+                if before["key"] in old_keys:
+                    changes.append(
+                        diag(locale, "build.sections.lostEndpoint", name=name, page=n, title=before.get("title", ""))
+                    )
+                continue
+            if before["key"] == after["key"]:
+                continue
+            # 一侧无稳定键时，另一侧的原页若能在对方清单中找到，也能确认换页。
+            both_stable = before["key"] in old_keys and after["key"] in current_keys
+            if both_stable or before["key"] in tracked or after["key"] in tracked:
                 changes.append(
                     diag(
                         locale,
@@ -551,6 +567,9 @@ def section_changes(manifest: dict, pages: list[dict], sections: list[list], loc
                 key = prior.get("key")
                 if key not in old_keys or (not stable and key not in current_keys):
                     continue
+            elif len(old) != len(previous):
+                # 旧页码不全，无法确定这页是否原本就留空。
+                continue
             changes.append(diag(locale, "build.sections.uncovered", page=page["n"], title=page["title"]))
     return changes
 
@@ -1523,8 +1542,10 @@ def _build(
     if reuse_sections and sections_arg and not no_sections:
         changes = section_changes(preview, page_records, sections, locale_choice)
         if changes:
+            # 以连字符开头的名称需要和选项连写，否则 argparse 会将它当成另一个选项。
+            option = [f"--sections={sections_arg}"] if sections_arg.startswith("-") else ["--sections", sections_arg]
             stale = diag(
-                locale_choice, "build.sections.stale", changes="\n".join(changes), ranges=fsutil.quote_cli(sections_arg)
+                locale_choice, "build.sections.stale", changes="\n".join(changes), option=fsutil.join_cli(option)
             )
     if not no_sections and section_check is not None:
         check_sections(sections, {p["n"] for p in pages}, section_check, locale_choice, stale)
