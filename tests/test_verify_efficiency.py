@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import base64
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -19,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import verify_selection
 from verify_selection import STRATEGY_VERSION
 
 EPOCH = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
@@ -828,6 +831,227 @@ else:
             self.assertEqual(collect_verify_history.gh_api("repos/synthetic/repo"), {})
         self.assertEqual(run_mock.call_args.args[0], ["C:\\bin\\gh.cmd", "api", "repos/synthetic/repo"])
         self.assertNotIn("shell", run_mock.call_args.kwargs)
+
+
+class StrategyFingerprintTests(unittest.TestCase):
+    """STRATEGY_VERSION 与 SELECTION_RULES 指纹记录自洽检查（issue #285）。"""
+
+    def assert_sync_guidance(self, problems, expected_fingerprint=None):
+        self.assertTrue(problems, "预期自洽检查失败，实际返回空问题列表")
+        text = "\n".join(problems)
+        for keyword in ("STRATEGY_VERSION", "递增", "追加", "STRATEGY_RULE_FINGERPRINTS"):
+            self.assertIn(keyword, text)
+        if expected_fingerprint is not None:
+            self.assertIn(expected_fingerprint, text)
+
+    def test_builtin_strategy_passes_self_check(self):
+        self.assertEqual(verify_selection.check_strategy_version_record(), [])
+        self.assertEqual(
+            verify_selection.check_strategy_version_record(
+                rules=verify_selection.SELECTION_RULES,
+                version=verify_selection.STRATEGY_VERSION,
+                record=verify_selection.STRATEGY_RULE_FINGERPRINTS,
+            ),
+            [],
+        )
+        self.assertTrue(verify_selection.STRATEGY_RULE_FINGERPRINTS)
+        last_version, last_fingerprint = verify_selection.STRATEGY_RULE_FINGERPRINTS[-1]
+        self.assertEqual(last_version, verify_selection.STRATEGY_VERSION)
+        self.assertEqual(
+            last_fingerprint, verify_selection.selection_rules_fingerprint(verify_selection.SELECTION_RULES)
+        )
+
+    def test_rule_change_without_version_or_record_update_fails(self):
+        first = verify_selection.SELECTION_RULES[0]
+        mutated_first = dataclasses.replace(
+            first, selectors=tuple(first.selectors) + ("tests/test_synthetic_285_added_selector.py",)
+        )
+        mutated_rules = (mutated_first,) + tuple(verify_selection.SELECTION_RULES[1:])
+        mutated_fingerprint = verify_selection.selection_rules_fingerprint(mutated_rules)
+        self.assertNotEqual(
+            mutated_fingerprint, verify_selection.selection_rules_fingerprint(verify_selection.SELECTION_RULES)
+        )
+
+        problems = verify_selection.check_strategy_version_record(rules=mutated_rules)
+        self.assert_sync_guidance(problems, mutated_fingerprint)
+        self.assertIn("规则指纹", "\n".join(problems))
+        self.assertIn("不一致", "\n".join(problems))
+
+        with unittest.mock.patch.object(verify_selection, "SELECTION_RULES", mutated_rules):
+            patched_problems = verify_selection.check_strategy_version_record()
+            self.assert_sync_guidance(patched_problems, mutated_fingerprint)
+
+        # 还原复查：patch 退出后内置规则仍与记录自洽
+        self.assertEqual(verify_selection.check_strategy_version_record(), [])
+
+    def test_version_bump_without_appending_record_fails(self):
+        current_fingerprint = verify_selection.selection_rules_fingerprint(verify_selection.SELECTION_RULES)
+        bumped_version = verify_selection.STRATEGY_VERSION + 1
+
+        explicit_problems = verify_selection.check_strategy_version_record(version=bumped_version)
+        self.assert_sync_guidance(explicit_problems, current_fingerprint)
+        self.assertIn("不一致", "\n".join(explicit_problems))
+
+        with unittest.mock.patch.object(verify_selection, "STRATEGY_VERSION", bumped_version):
+            patched_problems = verify_selection.check_strategy_version_record()
+            self.assert_sync_guidance(patched_problems, current_fingerprint)
+
+        stale_record = tuple(verify_selection.STRATEGY_RULE_FINGERPRINTS[:-1]) + (
+            (verify_selection.STRATEGY_VERSION - 1, current_fingerprint),
+        )
+        stale_problems = verify_selection.check_strategy_version_record(record=stale_record)
+        self.assert_sync_guidance(stale_problems, current_fingerprint)
+        self.assertIn("小于", "\n".join(stale_problems))
+
+        self.assertEqual(verify_selection.check_strategy_version_record(), [])
+
+    def test_non_monotonic_or_malformed_record_fails(self):
+        version = verify_selection.STRATEGY_VERSION
+        fingerprint = verify_selection.selection_rules_fingerprint(verify_selection.SELECTION_RULES)
+        cases = [
+            ("重复版本", ((version, fingerprint), (version, fingerprint)), "严格递增"),
+            ("版本倒退", ((version + 1, fingerprint), (version, fingerprint)), "严格递增"),
+            ("记录版本非整数", (("26", fingerprint),), "整数"),
+            ("布尔版本不算整数", ((True, fingerprint),), "整数"),
+            ("空指纹", ((version, ""),), "hex"),
+            ("非 hex 指纹", ((version, "xyz-not-hex"),), "hex"),
+            ("空记录", (), "非空"),
+            ("条目不是二元组", ((version,),), "二元组"),
+        ]
+        for label, record, keyword in cases:
+            with self.subTest(case=label):
+                problems = verify_selection.check_strategy_version_record(version=version, record=record)
+                self.assertTrue(problems, label)
+                self.assertIn(keyword, "\n".join(problems))
+                self.assertIn("STRATEGY_RULE_FINGERPRINTS", "\n".join(problems))
+
+    def test_wrong_last_fingerprint_fails_with_current_fingerprint_hint(self):
+        fingerprint = verify_selection.selection_rules_fingerprint(verify_selection.SELECTION_RULES)
+        wrong_fingerprint = "0" * 64
+        self.assertNotEqual(wrong_fingerprint, fingerprint)
+        record = tuple(verify_selection.STRATEGY_RULE_FINGERPRINTS[:-1]) + (
+            (verify_selection.STRATEGY_VERSION, wrong_fingerprint),
+        )
+        problems = verify_selection.check_strategy_version_record(record=record)
+        self.assert_sync_guidance(problems, fingerprint)
+        self.assertIn("不一致", "\n".join(problems))
+
+    def test_valid_history_entries_may_have_different_old_fingerprints(self):
+        version = verify_selection.STRATEGY_VERSION
+        fingerprint = verify_selection.selection_rules_fingerprint(verify_selection.SELECTION_RULES)
+        record = ((version - 1, "b" * 64), (version, fingerprint))
+        self.assertEqual(verify_selection.check_strategy_version_record(record=record), [])
+
+    def test_check_runs_without_git_directory_or_subprocess(self):
+        source = ROOT / "verify_selection.py"
+        module_name = "ae_verify_selection_no_git_synthetic"
+        previous_module = sys.modules.get(module_name)
+        old_dont_write = sys.dont_write_bytecode
+        old_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory(prefix="ae-strategy-fp-no-git-") as tmp:
+                tmp_path = Path(tmp)
+                shutil.copyfile(str(source), str(tmp_path / "verify_selection.py"))
+                self.assertFalse((tmp_path / ".git").exists())
+                sys.dont_write_bytecode = True
+                sys.modules.pop(module_name, None)
+                with (
+                    unittest.mock.patch("subprocess.run", side_effect=AssertionError("不允许调用子进程")),
+                    unittest.mock.patch("subprocess.Popen", side_effect=AssertionError("不允许调用子进程")),
+                ):
+                    os.chdir(str(tmp_path))
+                    spec = importlib.util.spec_from_file_location(module_name, tmp_path / "verify_selection.py")
+                    self.assertIsNotNone(spec)
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[module_name] = module
+                    spec.loader.exec_module(module)
+                    self.assertEqual(module.check_strategy_version_record(), [])
+                    self.assertEqual(
+                        module.selection_rules_fingerprint(module.SELECTION_RULES),
+                        module.STRATEGY_RULE_FINGERPRINTS[-1][1],
+                    )
+                    os.chdir(old_cwd)
+                self.assertEqual([item.name for item in tmp_path.iterdir()], ["verify_selection.py"])
+        finally:
+            os.chdir(old_cwd)
+            sys.dont_write_bytecode = old_dont_write
+            if previous_module is None:
+                sys.modules.pop(module_name, None)
+            else:
+                sys.modules[module_name] = previous_module
+
+    def test_ae_selection_map_override_does_not_affect_builtin_check(self):
+        payload = {
+            "version": verify_selection.STRATEGY_VERSION + 100,
+            "doc_allowlist": [{"prefix": "README.md", "category": "合成覆盖允许项"}],
+            "rules": [
+                {
+                    "id": "synthetic-override-only",
+                    "prefixes": ["synthetic-override/"],
+                    "selectors": ["tests/test_verify_efficiency.py"],
+                    "scenarios": [],
+                    "serve_check": False,
+                    "fallback": None,
+                    "why": "环境变量临时覆盖映射，不应改变内置规则指纹",
+                }
+            ],
+        }
+        previous_override = os.environ.get(verify_selection.OVERRIDE_ENV)
+        with tempfile.TemporaryDirectory(prefix="ae-strategy-fp-override-") as tmp:
+            map_path = Path(tmp) / "selection-map.json"
+            map_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            with unittest.mock.patch.dict(os.environ, {verify_selection.OVERRIDE_ENV: str(map_path)}):
+                loaded = verify_selection.load_strategy(Path(tmp), env=os.environ)
+                self.assertTrue(loaded["override_used"])
+                self.assertEqual(loaded["source"], "override")
+                self.assertEqual(loaded["version"], payload["version"])
+                self.assertNotEqual(loaded["rules"], verify_selection.SELECTION_RULES)
+
+                with (
+                    unittest.mock.patch.object(
+                        verify_selection, "load_strategy", side_effect=AssertionError("自洽检查不得调用 load_strategy")
+                    ),
+                    unittest.mock.patch.object(
+                        verify_selection, "_parse_override", side_effect=AssertionError("自洽检查不得解析覆盖映射")
+                    ),
+                ):
+                    self.assertEqual(verify_selection.check_strategy_version_record(), [])
+                    self.assertEqual(
+                        verify_selection.check_strategy_version_record(rules=verify_selection.SELECTION_RULES),
+                        [],
+                    )
+            self.assertEqual(os.environ.get(verify_selection.OVERRIDE_ENV), previous_override)
+        self.assertEqual(verify_selection.check_strategy_version_record(), [])
+
+    def test_fingerprint_is_stable_and_covers_all_rule_fields(self):
+        rules = verify_selection.SELECTION_RULES
+        base = verify_selection.selection_rules_fingerprint(rules)
+        self.assertEqual(len(base), 64)
+        int(base, 16)
+        for _ in range(3):
+            self.assertEqual(verify_selection.selection_rules_fingerprint(rules), base)
+            self.assertEqual(verify_selection.selection_rules_fingerprint(tuple(rules)), base)
+        self.assertEqual(verify_selection.STRATEGY_RULE_FINGERPRINTS[-1][1], base)
+
+        with unittest.mock.patch.object(verify_selection, "STRATEGY_VERSION", verify_selection.STRATEGY_VERSION + 999):
+            self.assertEqual(verify_selection.selection_rules_fingerprint(rules), base)
+
+        field_changes = {
+            "rid": lambda rule: rule.rid + "-synthetic-fp",
+            "prefixes": lambda rule: tuple(rule.prefixes) + ("synthetic-fp-prefix/",),
+            "why": lambda rule: rule.why + "（合成指纹变更）",
+            "selectors": lambda rule: tuple(rule.selectors) + ("tests/test_synthetic_fp_change.py",),
+            "scenarios": lambda rule: tuple(rule.scenarios) + ("synthetic-fp-scenario",),
+            "serve_check": lambda rule: not rule.serve_check,
+            "fallback": lambda rule: None if rule.fallback is not None else "unknown_path",
+        }
+        for index, rule in enumerate(rules):
+            for field, mutate in field_changes.items():
+                with self.subTest(rid=rule.rid, field=field):
+                    new_value = mutate(rule)
+                    self.assertNotEqual(new_value, getattr(rule, field))
+                    changed = rules[:index] + (dataclasses.replace(rule, **{field: new_value}),) + rules[index + 1 :]
+                    self.assertNotEqual(verify_selection.selection_rules_fingerprint(changed), base)
 
 
 if __name__ == "__main__":

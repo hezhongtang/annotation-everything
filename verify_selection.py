@@ -22,6 +22,7 @@ verify.py 的选测策略：把「当前有效差异 + 开发阶段」翻译成�
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import os
@@ -429,6 +430,105 @@ SELECTION_RULES = (
         why="不在狭窄允许列表内的说明文档与仓库辅助文件，保守回退完整检查",
     ),
 )
+
+# 已生效策略版本 -> 规则映射指纹（selection_rules_fingerprint 的 SHA-256 hex），按版本严格递增。
+# 修改 SELECTION_RULES 时必须递增 STRATEGY_VERSION，并在末尾追加 (新版本号, 新规则指纹)。
+STRATEGY_RULE_FINGERPRINTS = ((26, "7b34e96a32bdb799e8aad9be71e2705b3ae85a65397808784c9ec30bfe19177b"),)
+
+
+def selection_rules_fingerprint(rules) -> str:
+    """规则映射内容的规范序列化 SHA-256（纯 hex），不含 STRATEGY_VERSION 与报错文案。"""
+    payload = json.dumps(
+        [dataclasses.asdict(rule) for rule in rules],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _is_rule_version(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_hex_fingerprint(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]+", value) is not None
+
+
+def _strategy_record_sync_hint(version, actual_fingerprint: str) -> str:
+    new_version = version + 1 if _is_rule_version(version) else "新版本号"
+    return (
+        "需要同步处理：① 若修改了 SELECTION_RULES 映射/判定规则，先递增 STRATEGY_VERSION（当前为 %r）；"
+        "② 用新规则算出的具体指纹将 (新 STRATEGY_VERSION, 新指纹) 追加到 STRATEGY_RULE_FINGERPRINTS 末尾"
+        "（当前规则实际指纹为 %s，递增后的新版本记录形如 (%s, %s)）；"
+        "③ 若只是版本号改了而规则没变，请在 STRATEGY_RULE_FINGERPRINTS 末尾追加 (%r, %s) 同步版本记录，"
+        "或修正误改的 STRATEGY_VERSION"
+        % (version, actual_fingerprint, new_version, actual_fingerprint, version, actual_fingerprint)
+    )
+
+
+def check_strategy_version_record(rules=None, version=None, record=None) -> list:
+    """校验 SELECTION_RULES、STRATEGY_VERSION 与 STRATEGY_RULE_FINGERPRINTS 三者自洽，返回问题列表。
+
+    默认在调用时读取模块全局常量，也可显式传入参数构造反例。只基于规则与常量计算，
+    不读取 AE_SELECTION_MAP、不调用 load_strategy、不读 .git，也不执行 git 或任何子进程。
+    """
+    if rules is None:
+        rules = SELECTION_RULES
+    if version is None:
+        version = STRATEGY_VERSION
+    if record is None:
+        record = STRATEGY_RULE_FINGERPRINTS
+
+    actual_fingerprint = selection_rules_fingerprint(rules)
+    hint = _strategy_record_sync_hint(version, actual_fingerprint)
+    problems = []
+    if not _is_rule_version(version):
+        problems.append("STRATEGY_VERSION 必须是整数（实际为 %r）" % (version,))
+
+    if not isinstance(record, (tuple, list)) or not record:
+        problems.append("STRATEGY_RULE_FINGERPRINTS 必须是非空的 (版本号, 规则指纹) 记录序列，不能为 %r" % (record,))
+        return problems
+
+    previous_version = None
+    for index, entry in enumerate(record):
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            problems.append(
+                "STRATEGY_RULE_FINGERPRINTS[%d] 必须是 (版本号, 规则指纹) 二元组（实际为 %r）" % (index, entry)
+            )
+            continue
+        entry_version, entry_fingerprint = entry
+        if not _is_rule_version(entry_version):
+            problems.append("STRATEGY_RULE_FINGERPRINTS[%d] 的版本号必须是整数（实际为 %r）" % (index, entry_version))
+        else:
+            if previous_version is not None and entry_version <= previous_version:
+                problems.append(
+                    "STRATEGY_RULE_FINGERPRINTS 的版本号必须严格递增（不能重复或倒退）："
+                    "第 %d 条版本 %s 未大于前一条版本 %s" % (index, entry_version, previous_version)
+                )
+            previous_version = entry_version
+        if not _is_hex_fingerprint(entry_fingerprint):
+            problems.append(
+                "STRATEGY_RULE_FINGERPRINTS[%d] 的指纹必须是非空 hex 字符串（实际为 %r）" % (index, entry_fingerprint)
+            )
+
+    last_version, last_fingerprint = None, None
+    last = record[-1]
+    if isinstance(last, (tuple, list)) and len(last) == 2:
+        last_version, last_fingerprint = last
+
+    if _is_rule_version(version) and _is_rule_version(last_version) and last_version != version:
+        problems.append(
+            "STRATEGY_RULE_FINGERPRINTS 最后一条版本号 (%s) 与当前 STRATEGY_VERSION (%s) 不一致（记录版本%s当前版本）"
+            % (last_version, version, "小于" if last_version < version else "大于")
+        )
+    if _is_hex_fingerprint(last_fingerprint) and last_fingerprint != actual_fingerprint:
+        problems.append(
+            "当前 SELECTION_RULES 规则指纹 (%s) 与 STRATEGY_RULE_FINGERPRINTS 最后一条记录的指纹 (%s) 不一致"
+            % (actual_fingerprint, last_fingerprint)
+        )
+
+    return ["%s；%s" % (problem, hint) for problem in problems]
 
 
 # ── 覆盖映射与环境变量 ─────────────────────────────────────────────────────
