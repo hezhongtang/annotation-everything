@@ -212,15 +212,21 @@ Field semantics:
 
 ```json
 {"id": "visual.pages", "status": "pass",
- "scope": "all 3 pages (rendered in report & AE 1280×720 Shadow DOM)", "note": "page-by-page render check",
- "pages": [{"page": 1, "checked": true, "issues": [], "viewport": "1280x720"},
-           {"page": 2, "checked": true, "issues": []},
-           {"page": 3, "checked": true, "issues": []}]}
+ "scope": "Entire one-page report", "note": "Viewed both renderings. Charts and notes are clear and complete",
+ "pages": [{"page": 1, "checked": true, "issues": [], "views": {
+    "html":   {"viewport": "1280x720", "rendered": true, "checked": true, "issues": []},
+    "viewer": {"viewport": "1280x720", "rendered": true, "checked": true, "issues": []}
+ }}]}
 ```
 
 - Declaring `pass` requires evidence covering **every report page**: missing pages, a page with `checked: false`, or declaring pass while unresolved issues remain are all rejected by the check entry (`record.visual`).
 - When pages cannot be rendered or viewing capability is missing, declare `unavailable` (`note` says what is missing); when a check is interrupted, record the interrupted/affected pages honestly as `checked: false` and set the overall status to `not_run`; record found problems in `issues` and set the status to `fail` — a passing program check never substitutes for a passing visual check, and unresolved issues block the deliverable verdict.
 - Counterexamples must fail: **declaring a page-by-page pass while the record misses page coverage**, or **declaring pass with an unresolved overflow**, cannot pass the overall deliverable acceptance.
+
+- For each page record the viewport, rendering, actual inspection, issues and any reason for skipping (`note`) separately under `views.html` and `views.viewer`. Legacy aggregate `checked` entries allow review. Inspect both views before claiming a pass.
+- Supply nonempty `scope` and `note` for every applicable pass. Use `record.checklist` to locate missing evidence. Read each source independently to judge support. For example, revenue data may prove 12% growth while leaving attribution to new stores unproven. If the claim retains both parts, set `support: "partial"` and explain the gap in `basis`.
+- Record purpose, audience, core questions, length and `request.script` (`yes` or `no`). When the method differs, set `method.substitutionAccepted: true` only after explicit user approval and record the reason. For each partial or unreadable source, record `impact` and `blocking`. Set `blocking: false` only when conclusions are unaffected.
+- Within `verdict`, read `programPassed`, `draftComplete`, `deliverable` and `requestComplete` separately for program checks, draft, HTML delivery and the entire request. Report versions, checks, gaps and recovery steps for each file. Deliver eligible HTML first and finish [PPTX verification](generation-pptx.en.md) for required extras.
 
 ## 5. Run the public check entry
 

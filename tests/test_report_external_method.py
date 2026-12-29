@@ -38,7 +38,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 os.environ.pop("AE_LOCALE", None)  # 语言由各用例显式给定
 
-from tests.report_inputs import bind_verified_inputs  # noqa: E402
+from tests.report_inputs import bind_verified_inputs, synthetic_views  # noqa: E402
 import report_check as rc  # noqa: E402
 
 RECORD_SCHEMA = "ae-report-record/1"
@@ -104,7 +104,7 @@ def tmpdir() -> Path:
 
 
 def all_checks(status: str) -> list[dict]:
-    pages = [{"page": n, "checked": True, "issues": []} for n in (1, 2)]
+    pages = [{"page": n, "checked": True, "issues": [], "views": synthetic_views()} for n in (1, 2)]
     return [
         {
             "id": cid,
@@ -683,7 +683,7 @@ class ChecksOrderContractTests(unittest.TestCase):
             "record.length",
         ):
             self.assertIn(cid, rc.Checks.ORDER)
-        self.assertEqual(len(rc.Checks.ORDER), 18)
+        self.assertEqual(rc.Checks.ORDER[18:], ("report.assets",))
 
     def test_method_kinds_closed_enum(self):
         self.assertEqual(rc.METHOD_KINDS, ("builtin", "external"))

@@ -22,7 +22,7 @@ SCRIPTS = ROOT / "skill" / "annotation-everything" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 
-from tests.report_inputs import bind_verified_inputs  # noqa: E402
+from tests.report_inputs import bind_verified_inputs, synthetic_views  # noqa: E402
 import report_check as rc  # noqa: E402
 import pptx_build as pb  # noqa: E402
 
@@ -206,6 +206,7 @@ class DeliverablesCheckTests(unittest.TestCase):
                     "findings": [{"claim": "三季度收入同比增长 12%", "pages": [2]}],
                 },
             },
+            "fonts": {"status": "pass", "note": "合成字体与环境清单一致，PDF 已嵌入"},
             "powerpoint": {"status": "not_run", "note": "本机无 PowerPoint，待 PR review 实测"},
             "openIssues": [],
             "note": "",
@@ -214,7 +215,9 @@ class DeliverablesCheckTests(unittest.TestCase):
         return item
 
     def write_case(self, record: dict, *, deck=True) -> Path:
-        (self.root / "report.html").write_bytes(REPORT.encode("utf-8"))
+        report = getattr(self, "report", REPORT)
+        record["links"]["sha256"]["report"] = sha(report)
+        (self.root / "report.html").write_bytes(report.encode("utf-8"))
         (self.root / "script.md").write_bytes(SCRIPT.encode("utf-8"))
         (self.root / "materials").mkdir(exist_ok=True)
         (self.root / "materials" / "q3-notes.md").write_bytes(MATERIAL.encode("utf-8"))
@@ -350,6 +353,8 @@ class DeliverablesCheckTests(unittest.TestCase):
                 "os": "Windows 11 23H2",
                 "version": "PowerPoint 2024 17932.20100",
                 "build": "17932.20100",
+                "opened": True,
+                "edited": True,
                 "note": "合成样例实测",
             }
         )
@@ -415,13 +420,134 @@ class DeliverablesCheckTests(unittest.TestCase):
                 self.assertIn("record.deliverable-stale", self._codes(result))
                 self.assertFalse(self.item(result)["deliverable"])
 
-    def test_extra_deliverable_failure_preserves_html_verdict(self):
+    def ready_html(self):
         record = make_record()
         record["verdict"]["deliverable"] = True
         for check in record["checks"]:
             check.update(status="pass", scope="全部页", note="合成核验记录")
             if check["id"] == "visual.pages":
-                check["pages"] = [{"page": n, "checked": True, "issues": []} for n in (1, 2)]
+                check["pages"] = [
+                    {"page": n, "checked": True, "issues": [], "views": synthetic_views()} for n in (1, 2)
+                ]
+        return record
+
+    def test_request_keeps_required_deck_until_verified(self):
+        record = self.ready_html()
+        record["request"]["deliverables"] = [{"kind": "pptx", "file": "deck.pptx"}]
+        for items in ([], [self.deliverable(required=False)], [self.deliverable(file="renamed.pptx")]):
+            with self.subTest(files=[i["file"] for i in items]):
+                result = self.run_check(dict(record, deliverables=items))
+                self.assertTrue(result["verdict"]["deliverable"])
+                self.assertFalse(result["verdict"].get("requestComplete", True))
+                self.assertFalse(result["verdict"]["programPassed"])
+                self.assertIn("deck.pptx", rc.render_summary(result))
+                self.assertIn("整项未完成", rc.render_summary(result))
+        restored = self.run_check(dict(record, deliverables=[self.deliverable()]))
+        self.assertTrue(restored["verdict"]["requestComplete"])
+        self.assertIn("整项已完成", rc.render_summary(restored))
+        self.assertTrue(self.run_check(self.ready_html())["verdict"]["requestComplete"])
+
+    def test_required_file_evidence_controls_independent_status_and_recovery(self):
+        record = self.ready_html()
+        record["request"]["deliverables"] = [{"kind": "pptx", "file": "deck.pptx"}]
+        for gap in ("render", "unchecked", "missing", "fonts", "powerpoint", "unit", "number", "package"):
+            with self.subTest(gap=gap):
+                item = self.deliverable()
+                if gap == "render":
+                    item["render"] = {"status": "unavailable", "note": "无渲染工具"}
+                    item["checks"]["visual"].update(status="unavailable", pages=[], note="无渲染工具")
+                elif gap == "unchecked":
+                    item["checks"]["visual"].update(status="not_run", pages=[], note="未看图")
+                elif gap == "missing":
+                    item["checks"]["visual"]["pages"] = self.images[:1]
+                elif gap == "fonts":
+                    item["fonts"] = {"status": "unknown", "note": "PDF 字体未知", "blocking": True}
+                elif gap == "powerpoint":
+                    item.update(
+                        requirePowerpoint=True, powerpoint={"os": "Windows", "version": "2024", "status": "pass"}
+                    )
+                elif gap in ("unit", "number"):
+                    _, self.deck_sha = self._deck("三季度收入同比增长 " + ("12 万元" if gap == "unit" else "21%"))
+                    item = self.deliverable()
+                elif gap == "package":
+                    with zipfile.ZipFile(self.deck_path) as archive:
+                        parts = {k: archive.read(k) for k in archive.namelist() if k != "ppt/theme/theme1.xml"}
+                    with zipfile.ZipFile(self.deck_path, "w") as archive:
+                        for k, v in parts.items():
+                            archive.writestr(k, v)
+                    self.deck_sha = sha(self.deck_path.read_bytes())
+                    item = self.deliverable()
+                before = self.deck_path.read_bytes()
+                result = self.run_check(dict(record, deliverables=[item]))
+                self.assertTrue(result["verdict"]["deliverable"])
+                self.assertFalse(result["verdict"]["requestComplete"])
+                self.assertFalse(self.item(result)["deliverable"])
+                self.assertEqual(self.deck_path.read_bytes(), before)
+                self.assertTrue(self.item(result)["resume"])
+                text = rc.render_summary(result)
+                self.assertIn("HTML 可先交付", text)
+                if gap in ("unit", "number"):
+                    self.assertIn("HTML sum", text)
+                    self.assertIn("PPTX 2", text)
+                elif gap == "package":
+                    self.assertIn("ppt/theme/theme1.xml", text)
+                elif gap == "powerpoint":
+                    self.assertNotEqual(self.item(result)["powerpoint"], "pass")
+                else:
+                    self.assertIn("待验草稿", text)
+                    self.assertIn("2", text)
+                self._restore_deck(record)
+            self.deck_path, self.deck_sha = self._deck()
+
+    def _restore_deck(self, record):
+        self.deck_path, self.deck_sha = self._deck()
+        result = self.run_check(dict(record, deliverables=[self.deliverable()]))
+        self.assertTrue(result["verdict"]["requestComplete"], rc.render_summary(result))
+
+    def test_verified_requirements_survive_removed_request_and_missing_rows(self):
+        record = dict(self.ready_html(), deliverables=[self.deliverable()])
+        first = self.run_check(record)
+        record["verifiedInputs"] = first["record"]["currentInputs"]
+        for row in record["checks"]:
+            row["verifiedFor"] = record["verifiedInputs"]["fingerprint"]
+        for replacement in ([], [self.deliverable(required=False)]):
+            result = self.run_check(dict(record, deliverables=replacement))
+            self.assertTrue(result["verdict"]["deliverable"])
+            self.assertFalse(result["verdict"]["requestComplete"])
+            self.assertIn("record.deliverable-required", self._codes(result))
+
+    def test_unknown_fonts_and_desktop_requirements_disclose_each_gap(self):
+        record = self.ready_html()
+        record["request"]["deliverables"] = [{"kind": "pptx", "file": "deck.pptx", "requirePowerpoint": True}]
+        item = self.deliverable(
+            requirePowerpoint=True, fonts={"status": "unknown", "blocking": False, "note": "实机逐页确认字号与换行"}
+        )
+        record["deliverables"] = [item]
+        pending = self.run_check(record)
+        self.assertTrue(pending["verdict"]["programPassed"])
+        self.assertFalse(pending["verdict"]["requestComplete"])
+        self.assertIn("PowerPoint", self.item(pending)["resume"])
+        item["powerpoint"] = {"status": "pass", "version": "2024", "os": "Windows", "opened": True, "edited": True}
+        ready = self.run_check(record)
+        self.assertTrue(ready["verdict"]["requestComplete"])
+        self.assertIn("fonts unknown", rc.render_summary(ready))
+        item["powerpoint"]["edited"] = False
+        self.assertFalse(self.run_check(record)["verdict"]["requestComplete"])
+
+    def test_html_side_numbers_and_explicit_period_are_compared_on_mapped_pages(self):
+        for gap in ("html", "period"):
+            with self.subTest(gap=gap):
+                self.report = REPORT.replace("12%", "15%") if gap == "html" else REPORT
+                item = self.deliverable()
+                if gap == "period":
+                    item["checks"]["consistency"]["findings"][0]["period"] = "2026Q3 对 2025Q3"
+                result = self.run_check(dict(self.ready_html(), deliverables=[item]))
+                self.assertFalse(self.item(result)["deliverable"])
+                self.assertIn("HTML sum ↔ PPTX 2", rc.render_summary(result))
+                self.assertFalse(result["verdict"]["requestComplete"])
+
+    def test_extra_deliverable_failure_preserves_html_verdict(self):
+        record = self.ready_html()
         baseline = self.run_check(record)
         self.assertTrue(baseline["verdict"]["deliverable"], baseline)
         for required in (False, True):
@@ -503,6 +629,7 @@ class DeliverablesCheckTests(unittest.TestCase):
                 )
                 self.deck_sha = pb.build_deck(spec, self.deck_path)["sha256"]
                 item = self.deliverable()
+                self.report = REPORT.replace("三季度收入同比增长 12%", claim)
                 item["checks"]["consistency"]["findings"][0]["claim"] = claim
                 record = make_record(deliverables=[item])
                 record["findings"][0].update(claim=claim, type="fact")
@@ -521,6 +648,7 @@ class DeliverablesCheckTests(unittest.TestCase):
             with self.subTest(rendered=rendered):
                 _, self.deck_sha = self._deck(rendered)
                 item = self.deliverable()
+                self.report = REPORT.replace("三季度收入同比增长 12%", claim)
                 item["checks"]["consistency"]["findings"][0]["claim"] = claim
                 record = make_record(deliverables=[item])
                 record["findings"][0]["claim"] = claim

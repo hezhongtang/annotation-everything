@@ -31,7 +31,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("AE_HOME", tempfile.mkdtemp(prefix="ae-test-home-"))
 os.environ.pop("AE_LOCALE", None)  # 语言由各用例显式给定
 
-from tests.report_inputs import bind_verified_inputs  # noqa: E402
+from tests.report_inputs import bind_verified_inputs, synthetic_views  # noqa: E402
 import report_check as rc  # noqa: E402
 
 RECORD_SCHEMA = "ae-report-record/1"
@@ -114,7 +114,7 @@ def full_pages(*, checked: bool = True, issues: list | None = None) -> list[dict
     """三页证据：可选把某页标为未检查或带问题。"""
     entries = []
     for n in (1, 2, 3):
-        entry = {"page": n, "checked": checked, "viewport": "1280x720"}
+        entry = {"page": n, "checked": checked, "viewport": "1280x720", "views": synthetic_views()}
         if issues:
             entry["issues"] = issues
         entries.append(entry)
@@ -431,6 +431,29 @@ class LengthConstraintTests(unittest.TestCase):
 
 class VisualEvidenceTests(unittest.TestCase):
     """视觉逐页证据（record.visual）：声明与证据一致才可通过；不符要能暴露。"""
+
+    def test_pass_requires_both_rendered_views_on_each_page(self):
+        d = tmpdir()
+        for view, gap in (
+            ("viewer", {}),
+            ("html", {"rendered": False, "note": "渲染中断"}),
+            ("viewer", {"checked": False}),
+            ("html", {"issues": ["图例遮挡"]}),
+        ):
+            with self.subTest(view=view, gap=gap):
+                record = compliant_record()
+                pages = record["checks"][-1]["pages"]
+                if gap:
+                    pages[1]["views"][view].update(gap)
+                else:
+                    del pages[1]["views"][view]
+                paths = write_case(d, record=record)
+                code, payload, _, _ = run_check(paths, locale="zh-CN", argv_extra=["--json"])
+                self.assertNotEqual(payload["coverage"]["visual"], "covered")
+                self.assertEqual(code, 1)
+                self.assertFalse(payload["verdict"]["deliverable"])
+                self.assertIn(view, check_by_id(payload, "record.visual")["detail"])
+                self.assertIn("2", check_by_id(payload, "record.visual")["detail"])
 
     def test_pass_without_evidence_fails(self):
         """声明已逐页检查通过但没有每页证据：程序检查失败。"""

@@ -25,7 +25,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")
 os.environ.pop("AE_LOCALE", None)
 
-from tests.report_inputs import bind_verified_inputs  # noqa: E402
+from tests.report_inputs import bind_verified_inputs, synthetic_views  # noqa: E402
 import report_check as rc  # noqa: E402
 
 RECORD_SCHEMA = "ae-report-record/1"
@@ -79,7 +79,7 @@ def sha(text: str) -> str:
 
 def all_checks(status: str = "pass", *, overrides: dict[str, str] | None = None, page_count: int = 2) -> list[dict]:
     ovr = overrides or {}
-    pages = [{"page": n, "checked": True, "issues": []} for n in range(1, page_count + 1)]
+    pages = [{"page": n, "checked": True, "issues": [], "views": synthetic_views()} for n in range(1, page_count + 1)]
     items = []
     for cid in CONTENT_IDS + STRUCTURE_IDS + VISUAL_IDS:
         kind = "visual" if cid in VISUAL_IDS else ("structure" if cid in STRUCTURE_IDS else "content")

@@ -212,15 +212,21 @@
 
 ```json
 {"id": "visual.pages", "status": "pass",
- "scope": "全部 3 页（报告与对照页 1280×720 Shadow DOM 实际渲染）", "note": "逐页渲染检查",
- "pages": [{"page": 1, "checked": true, "issues": [], "viewport": "1280x720"},
-           {"page": 2, "checked": true, "issues": []},
-           {"page": 3, "checked": true, "issues": []}]}
+ "scope": "全部 1 页", "note": "两种显示环境均已看图，图表与注记清晰完整",
+ "pages": [{"page": 1, "checked": true, "issues": [], "views": {
+    "html":   {"viewport": "1280x720", "rendered": true, "checked": true, "issues": []},
+    "viewer": {"viewport": "1280x720", "rendered": true, "checked": true, "issues": []}
+ }}]}
 ```
 
 - 声明 `pass` 就必须有覆盖**全部报告页**的证据：缺页、有页 `checked: false`、或带着未解决的问题声明 pass，核验入口都会判否（`record.visual`）。
 - 无法渲染或缺少查看能力写 `unavailable`（`note` 说明缺什么）；检查中断时把中断页如实记 `checked: false`、整体状态写 `not_run`（标明未检查受影响页）；发现的问题如实写进 `issues` 并把状态写 `fail`——程序检查通过不代替视觉检查通过，未解决的问题是可交付判定的阻塞项。
 - 反例必须判否：**声明已逐页检查但记录缺页覆盖**、**带溢出却声明通过**，都不能通过整体交付验收。
+
+- 每页分别记录独立 HTML（`views.html`）和对照页（`views.viewer`）的显示尺寸、是否实际渲染、是否查看、未解决问题和未看原因（`note`）。旧记录只有汇总 `checked` 时可继续审阅，补看两种画面后再声明通过。
+- 每个适用的 `pass` 都要有非空的 `scope` 与 `note`。按 `record.checklist` 对照实际范围补验。核验器检查字段与版本，引用是否支持结论由你逐条读原文判断。例如数据只支持增长 12%，不能据此断言全部由新店带来。保留这句话时标 `support: "partial"`，在 `basis` 说明归因缺证。
+- 请保留用途、读者、核心问题、篇幅和讲稿选择（`request.script` 用 `yes` 或 `no`）。实际方法与指定方法不一致时，仅在用户明确同意替代并登记原因后写 `method.substitutionAccepted: true`。对 `partial` 和 `unreadable` 来源记录 `impact` 与 `blocking`。只有明确不影响结论才写 `blocking: false`。
+- 输出中的 `verdict.programPassed`、`draftComplete`、`deliverable` 和 `requestComplete` 分别表示程序检查、初稿、HTML 交付和整项完成。逐件列出版本、检查、缺口与补验方法。HTML 达标可先交付，其他必需件按 [PPTX 核验流程](generation-pptx.zh-CN.md) 补齐。
 
 ## 5. 运行公开核验入口
 
