@@ -1818,6 +1818,9 @@ def _run_notes(a, d: Path, t, root: Path | None, access: contextlib.ExitStack) -
             if text.startswith("ambiguous-batches"):
                 print(t("cli.hand.confirmAmbiguous"), file=sys.stderr)
                 return 5
+            if text in ("invalid-session-receipt", "invalid-session-receipts", "receipt-other-binding"):
+                print(t("cli.hand.confirmMismatch"), file=sys.stderr)
+                return 2
             print(t("cli.hand.confirmRefused", reason=text), file=sys.stderr)
             return 2
         except OSError as error:

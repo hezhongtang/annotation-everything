@@ -145,7 +145,7 @@ python3 "$S/notes.py" skills "$R" --set "writer=Editorial checks" "layout=Layout
 python3 "$S/notes.py" skills "$R" --always "writer=script" "layout=style" --locale en
 ```
 
-Scopes accept `all`, `report`, `script`, `style` or their Chinese equivalents. The CLI maps aliases to the same stored values. `--always-add`, `--always-remove NAME`, and `--always-clear` maintain the list. In the page, search by name or description, use arrows and Enter to select, or enter an unlisted name. Separate names with commas. The standing dialog uses Enter for the next row and Ctrl/Cmd+Enter to save. Applicable standing and per-annotation skills must both be invoked under the shared protocol. Read [Agent mechanisms](agent-mechanisms.en.md) before selecting the host-specific invocation method.
+Scopes accept `all`, `report`, `script`, `style` or their Chinese equivalents. The CLI maps aliases to the same stored values. `--always-add`, `--always-remove NAME`, and `--always-clear` maintain the list. In the page, search by name or description, use arrows and Enter to select, or enter an unlisted name. Separate names with commas. The standing dialog uses Enter for the next row and Ctrl/Cmd+Enter to save. Applicable standing and per-annotation skills must both be invoked under the shared protocol. Read [Agent mechanisms](agent-mechanisms.en.md) before selecting the host-specific invocation method. Report each applicable skill’s scope, invocation and result. A catalog match alone proves only discovery. If a skill is unavailable, explain the gap and how to retry. Keep dependent required checks pending and continue independent edits.
 
 ## 4. Start the service and wait
 

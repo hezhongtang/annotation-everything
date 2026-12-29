@@ -1893,6 +1893,7 @@
     "cli.hand.agentBindingError": "审阅自动接入配置阻止了本次认领：{reason}",
     "cli.hand.confirmNone": "没有处理中的批次可以确认接手。",
     "cli.hand.confirmAmbiguous": "有多个处理中的批次。请用 --seq 指定要确认的批次。",
+    "cli.hand.confirmMismatch": "回执不完整，或与当前审阅、会话、批次或阶段不符。请核对绑定，从可信备份恢复对应回执后重试 confirm。",
     "cli.hand.confirmRefused": "绑定会话拒绝了这次接手确认：{reason}",
     "cli.hand.eventWaitRefused": "本审阅已绑定提交事件接入。由绑定聊天接收后 claim；不要另开 wait 提前认领。只读等待可用 --no-claim。",
     "cli.hand.reviewStopped": "这份审阅已停止或正在停止；等待者退出。只有显式启动服务才能重新接收工作。",

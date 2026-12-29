@@ -314,6 +314,27 @@ class VideoBuildTests(unittest.TestCase):
         with self.assertRaisesRegex(build_viewer.BuildError, "MP4|mp4"):
             self.build()
 
+    def test_incomplete_media_cannot_replace_a_registered_cut(self):
+        self.build()
+        manifest = self.out / "review.json"
+        original = manifest.read_bytes()
+        v1 = self.out / "media" / "v1.mp4"
+        candidate = synthetic_mp4(frames=192)
+        # Remove only the timebase, frame timing table or sample dimensions, preserving box lengths.
+        for missing in (b"mdhd", b"stts", b"stsd"):
+            with self.subTest(missing=missing):
+                self.source.write_bytes(candidate.replace(missing, b"free", 1))
+                with self.assertRaises(video_review.MediaError) as refused:
+                    video_review.register_version(self.out, self.source, batch=1, by="Synthetic")
+                self.assertEqual(refused.exception.code, "trackMetadata")
+                self.assertEqual(manifest.read_bytes(), original)
+                self.assertEqual(v1.read_bytes(), self.media)
+                self.assertFalse((self.out / "media" / "v2.mp4").exists())
+        self.source.write_bytes(candidate)
+        version = video_review.register_version(self.out, self.source, batch=1, by="Synthetic")
+        self.assertEqual((version["versionId"], version["frames"], version["baseVersionId"]), ("V2", 192, "V1"))
+        self.assertEqual(v1.read_bytes(), self.media)
+
     def test_chunk_offset_must_point_to_the_registered_media_samples(self):
         data = bytearray(self.media)
         struct.pack_into(">I", data, data.index(b"stco") + 12, 0)

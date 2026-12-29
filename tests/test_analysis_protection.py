@@ -132,6 +132,32 @@ class ProtectionTests(unittest.TestCase):
             analysis.writeback(self.review, self.aid, claimed["seq"], claimed["baseRev"], [])
         self.assertEqual(len(analysis.queue(self.review)), 1)
 
+    def test_checkpoint_change_rejects_stale_writeback_and_preserves_original_answers(self):
+        number = self.questions()
+        analysis.answer(self.review, self.aid, number, "S:caliber", {"kind": "accept"})
+        answer = {"kind": "option", "option": "Y", "verbatim": "按年度，保留「合成」标记。"}
+        prior = analysis.answer(self.review, self.aid, number, "Q:n1", answer)
+        analysis.submit_round(self.review, self.aid, number)
+        # A reviewer can seal a checkpoint before the queued round has been claimed.
+        sealed = analysis.seal_checkpoint(self.review, self.aid)
+        claimed = analysis.claim(self.review, seq=number)
+        self.assertGreater(claimed["baseRev"], prior["rev"])
+        self.assertEqual(claimed["baseRev"], sealed["rev"])
+        history = self.review / "analysis" / self.aid / "events.jsonl"
+        before = history.read_bytes()
+        with self.assertRaises(notes.HandoffError) as rejected:
+            analysis.writeback(self.review, self.aid, number, prior["rev"], [proposal("stale")])
+        self.assertEqual(rejected.exception.code, "base-rev-mismatch")
+        self.assertTrue(history.read_bytes().startswith(before))
+        self.assertEqual(analysis.load(self.review, self.aid)["rounds"][-2]["status"], "void")
+        refresh = analysis.claim(self.review)
+        context = analysis.round_context(self.review, self.aid, refresh["seq"])
+        self.assertEqual(context["answers"]["Q:n1"], answer)
+        self.assertNotIn("S:stale", [i["key"] for i in context["items"]])
+        analysis.writeback(self.review, self.aid, refresh["seq"], refresh["baseRev"], [])
+        self.assertEqual([n["text"] for n in notes.load(self.review)["notes"]], [self.source["text"]])
+        self.assertEqual(notes.handoff_load(self.review)["items"], [])
+
     def test_void_round_carries_only_valid_answers_and_uses_latest_claimed_answer(self):
         other = proposal("comparison")
         other.update(text="与哪期相比？", short="对比期间")

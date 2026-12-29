@@ -188,6 +188,42 @@ class SessionReceiptTests(unittest.TestCase):
         self.assertEqual((taken["state"], taken["receipt"]), ("processing", "confirmed"))
         self.assertTrue(serve.review_row("3" * 16, {"dir": str(self.review), "port": None})["receiptConfirmed"])
 
+    def test_desktop_receipt_requires_the_matching_delivery_and_chat_ack(self):
+        binding = self.write_desktop_binding()
+        store.handoff_submit(self.review, "Synthetic desktop proof")
+        self.record_delivery(binding, "accepted", messageId="msg-1")
+        store.handoff_claim(self.review, by="Synthetic")
+        wakeup.acknowledge(self.review, "handoff", 1, "msg-1", binding["threadId"])
+        path = self.review / wakeup.DELIVERY_FILE
+        history = json.loads(path.read_text(encoding="utf-8"))
+        key, current = next(iter(history["items"].items()))
+        for name, target, changes in (
+            ("stage", f"{binding['bindingId']}:review:1", {}),
+            ("review", key, {"reviewId": "4" * 16}),
+            ("chat", key, {"threadId": "22222222-2222-4222-8222-222222222223"}),
+            ("batch", key, {"seq": 2}),
+            ("event", key, {"event": "review"}),
+            ("cancelled", key, {"cancelState": "confirmed"}),
+            ("missing message", key, {"messageId": None}),
+            ("missing ack", key, {"receivedAt": None}),
+            ("invalid ack", key, {"receivedAt": "not a timestamp"}),
+        ):
+            with self.subTest(name=name):
+                stale = {**history, "items": {target: {**current, **changes}}}
+                path.write_text(json.dumps(stale), encoding="utf-8")
+                status = wakeup.public_status(self.review)
+                self.assertEqual(status["receiver"]["state"], "unconfirmed")
+                self.assertNotEqual(status["state"], "received")
+                if name in ("missing ack", "invalid ack"):
+                    # Only a fresh acknowledgement from the original chat recovers this exact message.
+                    wakeup.acknowledge(self.review, "handoff", 1, "msg-1", binding["threadId"])
+                    self.assertEqual(wakeup.receiver_status(self.review)["state"], "processing")
+                    continue
+                with self.assertRaises(ValueError):
+                    wakeup.acknowledge(self.review, "handoff", 1, "msg-1", binding["threadId"])
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), stale)
+        self.assertEqual(self.claims(), 1)
+
     def test_desktop_claim_without_ack_is_not_processing(self):
         binding = self.write_desktop_binding()
         store.handoff_submit(self.review, "Synthetic claimed early")
@@ -239,6 +275,51 @@ class SessionReceiptTests(unittest.TestCase):
         refused = self.notes("confirm", "--seq", "1")
         self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
         self.assertEqual(wakeup.receiver_status(self.review)["state"], "unconfirmed")
+        self.assertEqual(self.claims(), 1)
+
+    def test_misplaced_or_incomplete_receipt_is_not_proof_of_takeover(self):
+        self.claim_once("Synthetic receipt check")
+        recorded = self.notes("confirm", "--json")
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        path = self.review / wakeup.RECEIPT_FILE
+        history = json.loads(path.read_text(encoding="utf-8"))
+        current = history["items"]["handoff:1:draft"]
+        self.assertEqual((current["reviewId"], current["seq"], current["stage"]), ("3" * 16, 1, "draft"))
+        before = self.batch()
+        for field, value in (
+            ("reviewId", "4" * 16),
+            ("seq", 2),
+            ("stage", "review"),
+            ("sessionId", "session-b"),
+            ("harness", "Codex"),
+            ("at", None),
+        ):
+            with self.subTest(field=field):
+                invalid = {**current, field: value}
+                history["items"]["handoff:1:draft"] = invalid
+                path.write_text(json.dumps(history), encoding="utf-8")
+                receiver = wakeup.public_status(self.review, waiting="alive")["receiver"]
+                self.assertEqual((receiver["state"], receiver["receipt"]), ("unconfirmed", "unconfirmed"))
+                self.assertIsNone(
+                    serve.review_row("3" * 16, {"dir": str(self.review), "port": None})["receiptConfirmed"]
+                )
+                refused = self.notes("confirm", "--seq", "1", "--json")
+                self.assertEqual(refused.returncode, 2, refused.stdout)
+                self.assertIn("confirm", refused.stderr)
+                self.assertNotIn(str(self.review), refused.stderr)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), history)
+                self.assertEqual(self.batch(), before)
+
+        # A valid receipt written before the optional review and stage fields remains usable.
+        legacy = {name: current[name] for name in ("bindingId", "sessionId", "harness", "at")}
+        for item in (legacy, current):
+            history["items"]["handoff:1:draft"] = item
+            path.write_text(json.dumps(history), encoding="utf-8")
+            self.assertEqual(wakeup.receiver_status(self.review)["state"], "processing")
+            again = self.notes("confirm", "--json")
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertTrue(json.loads(again.stdout)["already"])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), history)
         self.assertEqual(self.claims(), 1)
 
     def test_ambiguous_confirm_exits_5_until_seq_is_named(self):
