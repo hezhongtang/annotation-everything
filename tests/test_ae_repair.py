@@ -418,7 +418,12 @@ class RepairCliTests(unittest.TestCase):
 
     def run_ae(self, *args, cwd=None):
         return subprocess.run(
-            [sys.executable, str(AE), *args], cwd=cwd, env=self.env, capture_output=True, text=True, timeout=180
+            [sys.executable, str(AE), *args],
+            cwd=cwd or self.home,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=180,
         )
 
     @property
@@ -475,6 +480,7 @@ class RepairCliTests(unittest.TestCase):
 
     def test_repair_resyncs_copy_and_fixes_links(self):
         self.break_install_state()
+        self.assertNotIn("git-hooks", self.doctor_levels(), "仅在显式指定的合成仓库启用钩子")
         p = self.run_ae("repair")
         self.assertIn(p.returncode, (0, 1))  # 运行状态取决于本机真实进程
         self.assertIn("修复计划", p.stdout)
