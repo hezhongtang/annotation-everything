@@ -1512,7 +1512,7 @@ function pptxBuildLayer(){const sec=stage.querySelector("section.page");if(!sec)
       box.title=ro.length?tMsg("viewer.pptx.elTitleRo",{name:pptxElName(el),kind:tMsg("viewer.pptx.kind."+el.kind)})
         :tMsg("viewer.pptx.elTitle",{name:pptxElName(el),kind:tMsg("viewer.pptx.kind."+el.kind)});
       layer.appendChild(box)}
-    if(el.paragraphs&&el.paragraphs.some(p=>p.text)){   // 可见的源文本；按元素与逻辑段落保留精确偏移
+    if(el.paragraphs&&el.paragraphs.some(p=>p.text.trim())){   // 可见的源文本；按元素与逻辑段落保留精确偏移
       const t=document.createElement("div");t.className="pptx-text";t.dataset.key=el.key;
       const title=document.createElement("h4");title.textContent=pptxElName(el);t.appendChild(title);
       el.paragraphs.forEach(p=>{const pp=document.createElement("p");
@@ -1535,7 +1535,10 @@ function revealPptxText(hit){
   const list=$("pptxTextList"),row=list.querySelector('.pptx-text[data-key="'+CSS.escape(hit.key)+'"]');
   if(!row)return;
   if(list.hidden)showPptxText(true);
-  row.scrollIntoView({block:"start",inline:"nearest"})}
+  // 长元素名、空白段落和软换行可能占满视口，优先让首段实际文字可见。
+  const first=[...row.querySelectorAll("p span")].find(span=>span.textContent.trim());
+  const target=row.offsetHeight<=list.clientHeight?row:first||row;
+  target.scrollIntoView({block:"start",inline:"nearest"})}
 // 点击选元素：单击选中并打开输入区；⌘/Ctrl+点击加选或移除（有序目标列表）；点空白清除选择
 function pptxClickSelect(e){
   if(e.button!==0||!pptxInStage(e))return;

@@ -7363,12 +7363,15 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
         # 第三页让第二个文本框落在滚动区下方，第四页没有可选文字。
         long_slide = ET.fromstring(mp.slide_xml(paragraphs=f"<a:p>{mp.text_run('合成正文')}</a:p>" * 32))
         ns = {"p": mp.P, "a": mp.A}
-        target = ET.fromstring(mp.slide_xml("末尾文字")).find(".//p:sp", ns)
+        paragraphs = f"<a:p>{mp.text_run(' ')}</a:p>" * 10 + f"<a:p>{mp.text_run('末尾文字')}</a:p>"
+        target = ET.fromstring(mp.slide_xml(paragraphs=paragraphs)).find(".//p:sp", ns)
+        target.find(".//p:cNvPr", ns).set("name", "很长的元素名称" * 25)
         target.find(".//p:cNvPr", ns).set("id", "3")
         target.find(".//a:off", ns).set("y", "4000000")
         long_slide.find(".//p:spTree", ns).append(target)
         parts["ppt/slides/slide13.xml"] = ET.tostring(long_slide, encoding="unicode")
         parts["ppt/slides/slide14.xml"] = mp.slide_xml()
+        parts["ppt/slides/slide15.xml"] = mp.slide_xml("   ")
         parts["ppt/slides/slide10.xml"] = (
             parts["ppt/slides/slide10.xml"]
             .replace("合成标题", "Title 1")
@@ -7449,7 +7452,11 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
     def check_text_panel(page):
         toggle = page.locator("#pptxTextToggle")
         text_list = page.locator("#pptxTextList")
-        ok(toggle.is_visible() and text_list.is_hidden(), "首次打开仅显示元素文本标题和拖选提示")
+        hint = toggle.locator("#pptxTextHint")
+        ok(
+            toggle.is_visible() and hint.is_visible() and "在此拖选文字" in hint.inner_text() and text_list.is_hidden(),
+            "首次打开仅显示元素文本标题和拖选提示",
+        )
         go_page(page, 3)
         toggle.press("Enter")
         expanded = canvas_box(page)["width"]
@@ -7466,15 +7473,16 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
             f"空格折叠后幻灯片宽度至少增加 40%（{expanded:.1f} → {folded:.1f}）",
         )
         target = page.locator('#host .pptx-el[data-key="e3"]')
+
+        def target_visible():
+            text = page.locator("#pptxTextList .on p span", has_text="末尾文字")
+            return text.is_visible() and text.evaluate("""span => {
+                const box = span.getBoundingClientRect(), list = span.closest('#pptxTextList').getBoundingClientRect();
+                return box.top >= list.top && box.bottom <= list.bottom;
+            }""")
+
         target.click()
-        ok(
-            text_list.is_visible()
-            and page.locator("#pptxTextList .on p").evaluate("""p => {
-            const box = p.getBoundingClientRect(), list = p.closest('#pptxTextList').getBoundingClientRect();
-            return p.textContent === '末尾文字' && box.top >= list.top && box.bottom <= list.bottom;
-        }"""),
-            "点选末尾元素自动展开并滚动到高亮文字",
-        )
+        ok(target_visible(), "点选末尾元素自动展开并滚动到高亮文字")
         page.fill("#ntext", "待提交的元素意见")
         toggle.click()
         ok(
@@ -7502,11 +7510,15 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
         text_list.wait_for(state="visible", timeout=3000)
         go_page(page, 4)
         ok(page.is_hidden("#pptxTextPanel"), "无文字页隐藏整个文本区")
-        go_page(page, 1)
+        go_page(page, 5)
+        ok(page.is_hidden("#pptxTextPanel"), "仅有空白字符时隐藏整个文本区")
+        go_page(page, 3)
         ok(text_list.is_visible(), "退出全屏并翻页沿用手动展开状态")
         page.set_viewport_size({"width": 390, "height": 844})
         toggle.click()
         ok(text_list.is_hidden() and toggle.evaluate("b => b.scrollWidth <= b.clientWidth"), "窄屏标题可折叠且不溢出")
+        target.click()
+        ok(target_visible(), "窄屏点选长名称元素后可见首段有效文字")
 
     panel_page = browser.new_page(viewport={"width": 1512, "height": 860})
     panel_page.goto((d / "index.html").as_uri())
@@ -7847,7 +7859,10 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
     ok(len(saved) == 2, "未知版本定位仍按完整内容去重，不丢弃展示名字段")
     page.keyboard.press("Escape")
     page.select_option("#localePick", "en")
-    ok(page.inner_text("#pptxTextTitle") == "Element text", "元素文本区随界面切换为英文")
+    ok(
+        page.inner_text("#pptxTextTitle") == "Element text" and "Drag" in page.inner_text("#pptxTextHint"),
+        "元素文本标题和拖选提示随界面切换为英文",
+    )
     ctx.close()
 
     # 服务模式：批注落盘；旧服务（不声明 pptx 特性）时阻断写入
