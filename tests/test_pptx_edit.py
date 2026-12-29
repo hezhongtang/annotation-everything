@@ -330,10 +330,16 @@ class PptxEditTests(unittest.TestCase):
 
     def test_fingerprint_mismatch_has_no_force_override(self):
         self.build()
-        self.shape_note("相同", "新", para=1)
+        shape = self.shape_note("相同", "新", para=1)
+        notes = self.notes_note("第二段")
+        preview = self.writeback(dry_run=True)
+        self.assertEqual(preview["ids"], [shape, notes])
         self.source.write_bytes(self.original + b"changed")
         self.original = self.source.read_bytes()
-        self.assert_refused("fingerprint")
+        for ids in ([shape], [notes], [shape, notes]):
+            with self.subTest(ids=ids):
+                self.assert_refused("fingerprint", lambda: self.writeback(ids=ids))
+        self.assertFalse((self.review / ".snapshots").exists())
 
     def test_powerpoint_owner_file_blocks_write_and_preview(self):
         self.build()
@@ -351,7 +357,11 @@ class PptxEditTests(unittest.TestCase):
 
     def test_notes_writeback_requires_existing_notes_part(self):
         self.build()
-        self.assert_refused("notes", lambda: self.writeback(ids=[self.notes_note("第二段", "新讲法", page=2)]))
+        self.shape_note("相同", "新", para=1)
+        missing = self.notes_note("第二段", "新讲法", page=2)
+        errors = self.assert_refused("notes")
+        self.assertEqual(errors[0].item, missing)
+        self.assertFalse((self.review / ".snapshots").exists())
 
     def test_ambiguous_notes_quote_is_refused(self):
         parts = mp.sample_parts()

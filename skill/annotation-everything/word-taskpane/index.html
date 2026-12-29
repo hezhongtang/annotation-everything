@@ -229,7 +229,7 @@
         for (const [id, status] of binding.queuedRevisions || []) affected.set(id, status);
         for (const [id, status] of affected) {
           const row = document.createElement("p");
-          row.textContent = id + (status === "unexecuted" ? " · 未执行" : " · 需核对，重新绑定原件后检查修订。");
+          row.textContent = id + (status === "unexecuted" ? " · 未执行" : " · 需核对，重新绑定原件后检查修订和保存状态。");
           saved.append(row);
         }
       }
@@ -366,7 +366,7 @@
       entry.append(label, paragraph(item.from + " → " + item.to));
       if (item.sourceBatch && key === "card:others") entry.append(paragraph("来自第 " + item.sourceBatch + " 批"));
       if (item.reason) entry.append(paragraph("理由：" + item.reason));
-      entry.append(paragraph(op && op.status !== "unexecuted" ? revisionLabels[op.status]
+      entry.append(paragraph(op && op.status !== "unexecuted" ? revisionLabel(op)
         : binding.revisionErrors?.get(item.id) || item.writeRestriction || (op ? revisionLabels[op.status] : "待处理")));
       addWordSuggestionControls(entry, item, key);
       return entry;
