@@ -164,6 +164,10 @@ class DocumentationAllowlistTests(unittest.TestCase):
             probe = path + "synthetic.md" if path.endswith("/") else path
             self.assertEqual(verify_evidence.doc_exempt_path(probe), path in expected, probe)
         self.assertFalse(verify_evidence.doc_exempt_path("docs/assets/../private.md"))
+        self.assertTrue(verify_evidence.doc_exempt_path("docs/assets/example.png"))
+        for path in ("docs/assets/banner.zh.svg", "docs/assets/nested/new.SVG"):
+            self.assertIsNone(verify_selection.allowlist_category(path))
+            self.assertFalse(verify_evidence.doc_exempt_path(path))
 
     def test_optional_empty_ast_fields_do_not_invalidate_an_audited_scope(self):
         scope = ast.parse("def synthetic(): pass").body[0]

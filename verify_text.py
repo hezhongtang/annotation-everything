@@ -189,7 +189,7 @@ def _fragments(kind, text):
                 yield {"kind": KINDS.get(tag, tag), "line": line}
 
 
-def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
+def scan(root: Path, *, specialists=True, only_tools=None, only_kinds=None) -> dict:
     """同一轮中每个主文件仅计一次。所有规则共用同一份只读输入。"""
 
     def git(*args):
@@ -198,6 +198,10 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
     started_scan = time.perf_counter()
     root = root.resolve()
     kinds = sorted(set(KINDS.values()) | {"golden", "git", "license", *NON_TEXT})
+    if only_kinds is not None and (
+        only_tools != {"text"} or not only_kinds or not set(only_kinds) <= set(kinds) - set(NON_TEXT)
+    ):
+        raise ValueError("按类型检查仅支持已登记的基础文本类型")
     coverage = {k: {"total": 0, "executed": 0, "seconds": 0.0} for k in kinds}
     rows = []
     files = {}
@@ -209,6 +213,8 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
         kind, purpose, protection = classify(path)
         if path in ignored:
             kind, purpose, protection = "excluded", "隔离", "强制跟踪的忽略文件，不读内容"
+        if only_kinds is not None and kind not in only_kinds:
+            continue
         row = {"kind": kind, "purpose": purpose, "protection": protection}
         rows.append(row)
         coverage[kind]["total"] += 1
@@ -265,7 +271,10 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
         issues.append(issue)
 
     tool_root = Path(__file__).resolve().parent
-    if tool_root == root:
+    if only_kinds is not None:
+        # 仅 _basic 的按类检查不核对字节清单。完整试行与依赖该清单的规则仍走原路径。
+        reference = {}
+    elif tool_root == root:
         if BYTE_INVENTORY not in files:
             raise ValueError("受保护字节清单不可用")
         reference = json.loads(files[BYTE_INVENTORY])
@@ -288,7 +297,11 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
     for path, text in files.items():
         kind = by_path[path]["kind"]
         start = time.perf_counter()
-        if (kind in ("golden", "license") or path in reference) and reference.get(path) != by_path[path]["sha256"]:
+        if (
+            only_kinds is None
+            and (kind in ("golden", "license") or path in reference)
+            and reference.get(path) != by_path[path]["sha256"]
+        ):
             line = 1
             try:
                 old = git("show", "HEAD:" + path)
@@ -300,7 +313,7 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
                     min(old.count("\n"), text.count("\n")) + 1,
                 )
             report(path, "protected.bytes", "按专用流程核对基准、许可原文与副本或重新生成快照", line)
-        if path == EVAL + "verify-structure-and-visual/files/materials/report-draft.html":
+        if only_kinds is None and path == EVAL + "verify-structure-and-visual/files/materials/report-draft.html":
             overflow = re.search(r"width:1600px", text)
             if overflow and "width:1280px" in text:
                 report(
@@ -318,7 +331,7 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
         coverage[kind]["executed"] += 1
 
     steps = []
-    if python:
+    if python and only_kinds is None:
         start = time.perf_counter()
         for path, issue in runtime_issues(files):
             report(path, **issue)
@@ -398,6 +411,7 @@ def scan(root: Path, *, specialists=True, only_tools=None) -> dict:
         counts["seconds"] = round(counts["seconds"], 6)
     return {
         "schema": SCHEMA,
+        **({"basic_kinds": sorted(only_kinds)} if only_kinds is not None else {}),
         "elapsed_seconds": round(time.perf_counter() - started_scan, 6),
         "commit": commit,
         "files": rows,
@@ -639,7 +653,8 @@ def main():
         result["policy"] = gate(result, root / "docs/verify/text-baseline.json")
         for decision in result["policy"]["decisions"]:
             print(
-                f"规则 {decision['rule']} · {decision['stage']} · {decision['status']} {decision.get('recovery', '')}"
+                f"规则 {decision['rule']} · {decision['kind'] or '全部'} · {decision['stage']} · "
+                f"{decision['status']} {decision.get('recovery', '')}"
             )
         if len(sys.argv) == 2:
             with (Path(sys.argv[1]) / "text-trial.json").open("x", encoding="utf-8") as handle:

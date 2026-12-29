@@ -119,6 +119,10 @@ _Avoid_: 段落定位（指 DOCX 时）、锚点、PPT 锚定
 PPT 对照页里按能力矩阵不能自动回写的元素（图片、图表、组合形状、SmartArt、媒体、OLE 与未知结构等）。这类元素可以选中、定位和批注，但页面会明确提示不支持自动回写，改稿需在 PowerPoint/WPS 中完成。
 _Avoid_: 锁定元素、禁改对象
 
+**画面来源**:
+PPT 对照页图片的出处，记在审阅清单的 `pptx.renderer.source`：`libreoffice`（默认，本机 LibreOffice 转换）、`external-pdf`（审阅人导出的 PDF）或 `powerpoint`（显式启用后由本机 PowerPoint 导出）。来源只说明图片怎么来的，不代表逐页视觉核验通过。
+_Avoid_: 渲染器、渲染来源、图片来源
+
 **审阅人**:
 在对照页里读材料、写批注、回答分析轮次的人，与处理批注和出题的 Agent 相对。
 _Avoid_: 用户（需要与 Agent 区分时）、评审员

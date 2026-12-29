@@ -26,4 +26,4 @@
 
 适配器使用已有桌面的本机 IPC，不修改 Codex 全局配置、应用文件、权限或模型，不启动替代 CLI Agent，不创建定时任务或开机服务。该 IPC 不是稳定公开 API；实测版本之外须重新验证，不能承诺跨版本永久兼容。
 
-桌面退出、聊天没有 owner、协议不兼容时保留批注并显示失败。发送后丢失回复或进程中断留下 `unconfirmed` 时，先核对聊天和批次，不盲目重发。绑定审阅移动或复制后必须重新核对身份。服务重启恢复尚待接收的事件，不接管别人已认领的工作。操作步骤见[Agent 机制](../skill/annotation-everything/references/agent-mechanisms.zh-CN.md#codex-桌面审阅级事件接入)。
+桌面退出、聊天没有 owner、协议不兼容时保留批注并显示失败。发送后丢失回复或进程中断留下 `unconfirmed` 时，先核对聊天和批次，不盲目重发。绑定审阅移动或复制后必须重新核对身份。服务重启恢复尚待接收的事件，不接管别人已认领的工作。操作步骤见[Agent 机制](../skill/annotation-everything/references/agent-mechanisms.zh-CN.md#事件接入流程仅在已验证平台可用)。

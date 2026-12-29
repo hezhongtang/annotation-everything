@@ -43,5 +43,7 @@ python3 verify.py plan --group lint --phase development
 ## 合成复核与实际存量
 
 - `tests.test_verify_fix.SafeFixTests` 覆盖混合编辑、初始脏文件、CI、改义、链接、保护文件和索引。真实 Ruff 0.17.5 在合成仓库将 `x= 1+2` 规范为 `x = 1 + 2`，两次命令耗时 0.342 秒、0.203 秒，第二次无变化。两次静态、格式和幂等核对均退出 0，合成反例字节不变。
-- `tests.test_verify_text_policy.TextPolicyTests` 覆盖总数相同的替换、移行、同文件重复、清零、复发、工具隔离、损坏及重建基线。清理批次只在合成 Git 副本验证。
-- 当前 `text.final-newline` 版本 1 保持试行。真实缺陷为两份 SVG 头图缺少末尾 LF。空文件是合法边界，既有 LF 无需改写。头图需独立清理，限补末尾 LF，复核坐标、ID、文字与视觉效果。本次没有修改头图。
+- `tests.test_verify_text_policy.TextPolicyTests` 覆盖总数相同的替换、移行、同文件重复、清零、复发、工具隔离、损坏及重建基线。先在合成 Git 副本验证清理流程，再用下述独立 PR 复核真实存量。
+- `text.final-newline` 版本 1 继续全仓试行，单独对全部受控 `svg` 文件启用 `full`。全仓诊断和专项结论按 `kind` 区分。原始基线不变。[#289](https://github.com/hezhongtang/annotation-everything/issues/289) 的两条历史指纹在 [#292](https://github.com/hezhongtang/annotation-everything/pull/292) 清零后均已注销。原始试行记录 `20261229T061444Z-4eb3f3` 的首条诊断为 0.100016 秒，整轮 2.860301 秒。仅补两个 LF 的对照记录 `20261229T061807Z-a546ae` 显示两项消除，其他 11 项不变。
+- 运行 `python3 verify.py text-gate` 或 `python3 verify.py run unit-related tests.test_verify_text_policy --phase development`。完整单元通过 `EnabledTextRulesTests` 执行同一门禁。SVG 变更不再享受本地产品测试豁免或跨输入的文档复用。非空 SVG 缺少结尾 LF 时按路径和行定位，返回 1。只补缺失的 LF，复核 XML、渲染与二次处理，禁止批量改写。空文件和已有 LF 满足本规则，XML 结构、CR 与其他类型继续独立试行。
+- `SvgNewlineTests` 覆盖两项复发、大写扩展名新增、正确修复、空文件和缺证。无法读到受控 SVG、覆盖为空或基线缺失时，正式门禁返回 `unknown` 并阻断。其他未知扩展名或不可读文本仍会让全仓试行未完成，按其结果无法判断。独立正式检查仅读取受控 SVG，不会借此声称全仓通过。确认误报后可经独立审查撤回 SVG 晋级，保留全仓试行、历史清单和其他强制项。

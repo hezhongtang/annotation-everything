@@ -27,6 +27,7 @@ REQUIRED_FILES = (
     "scripts/export_format.py",
     "scripts/pptx_reader.py",
     "scripts/pptx_build.py",
+    "scripts/pptx_powerpoint.py",
     "scripts/pptx_render.py",
     "scripts/pptx_edit.py",
     "scripts/check_pptx_fonts.py",

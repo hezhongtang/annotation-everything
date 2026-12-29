@@ -1252,12 +1252,19 @@ def _clean_fields(data: dict[str, Any], *, partial: bool) -> dict[str, Any]:
     return out
 
 
-def _commit(review_dir: Path, doc: dict[str, Any], log: dict[str, Any]) -> dict[str, Any]:
+def _commit(
+    review_dir: Path, doc: dict[str, Any], log: dict[str, Any], *, on_written: Callable[[], None] | None = None
+) -> dict[str, Any]:
     doc["rev"] = int(doc.get("rev", 0)) + 1
     doc["updatedAt"] = now_iso()
     doc["version"] = SCHEMA_VERSION
-    _atomic_write(review_dir / NOTES_FILE, _dumps(doc, indent=2) + "\n")
-    _append_log(review_dir, {"ts": doc["updatedAt"], "rev": doc["rev"], **log})
+    # 重映射时把 Ctrl+C 推迟到落盘、提交标记及日志完成。否则 os.replace 成功后、
+    # on_written 调用前的信号会令构建只退回页面，留下已经按新版页序移动的批注。
+    with fsutil.deferred_interrupts() if on_written is not None else contextlib.nullcontext():
+        _atomic_write(review_dir / NOTES_FILE, _dumps(doc, indent=2) + "\n")
+        if on_written is not None:
+            on_written()
+        _append_log(review_dir, {"ts": doc["updatedAt"], "rev": doc["rev"], **log})
     return doc
 
 
@@ -5115,6 +5122,9 @@ def remap_pages(
     docx: dict[str, Any] | None = None,
     pptx: dict[str, Any] | None = None,
     unchanged_unkeyed: dict[int, str] | None = None,
+    *,
+    on_written: Callable[[], None] | None = None,
+    already_locked: bool = False,
 ) -> dict[str, Any]:
     """生成对照页时调用：old_keys 是上一版 review.json 的「页码 → 键」，new_pages 是新版的「键 → 页码」。
 
@@ -5129,12 +5139,14 @@ def remap_pages(
     - 有 key 且新版里还在：页码改成新页码；
     - key 在新版里找不到：标 orphan，页码不动，等用户或代理确认。
     返回 {"moved": [...], "orphans": [...], "keyed": n, "docx": [...], "pptx": [按幻灯片定位时需要说明的情况]}。
+    on_written 在 notes.json 落盘后、追加日志前调用：生成器据此判定重映射已经提交，失败时不再回退对照页。
     """
     ambiguous = ambiguous or set()
     result: dict[str, Any] = {"moved": [], "orphans": [], "keyed": 0, "docx": [], "pptx": []}
     if not (review_dir / NOTES_FILE).exists():
         return result
-    with locked(review_dir):
+    # 构建提交阶段已在元数据锁之前取得批注锁，避免重复加锁。
+    with contextlib.nullcontext() if already_locked else locked(review_dir):
         doc = load(review_dir)
         changed = False
         for n in doc["notes"]:
@@ -5193,5 +5205,6 @@ def remap_pages(
                     "orphans": len(result["orphans"]),
                     "keyed": result["keyed"],
                 },
+                on_written=on_written,
             )
     return result

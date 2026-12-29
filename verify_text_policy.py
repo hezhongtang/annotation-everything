@@ -7,7 +7,7 @@ import json
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from verify_text import KINDS, NON_TEXT, SCHEMA, issue_fingerprint_v1
@@ -27,7 +27,33 @@ class Rule:
 
 
 # 每次晋级、注销和版本迁移单独审查。禁止用本次扫描结果自动替换基线。
-RULES = (Rule("text.final-newline", "text", "1", "780d275f47fe7bea21e473a49187a4f23ec7e60a51f482437e7165401b60dd26"),)
+_LF = Rule("text.final-newline", "text", "1", "780d275f47fe7bea21e473a49187a4f23ec7e60a51f482437e7165401b60dd26")
+RULES = (
+    _LF,
+    replace(
+        _LF,
+        stage="full",
+        kind="svg",
+        retired=(
+            "56a4a5905ce867bd6828dc2acdba790ec9a695f633c9bb46ac3cfac8c5f586e2",
+            "7d4c7d96256947b0f15078f9092290682b0048b3f866ef3a0201900fe4829a5b",
+        ),
+        evidence=dict(
+            defect="#289 两份 SVG 头图第 21 行缺少末尾 LF",
+            bad="SvgNewlineTests.test_retired_and_new 复发、全新大写扩展名",
+            good="同一文件仅补 LF 通过，见 #292",
+            boundary="空文件和已有 LF 合法，CR 属于独立规则",
+            review="#292 三种尺寸逐像素相同。SvgNewlineTests.test_other_kinds_do_not_block 核对隔离",
+            fix="保留原字节，仅在非空 SVG 末尾补一个 LF，复核 XML 和图像",
+            first_seconds=0.100016,
+            seconds=2.860301,
+        ),
+    ),
+)
+
+
+def _basic_rule(rule: Rule) -> bool:
+    return rule.tool == "text" and rule.name.startswith("text.") and bool(rule.kind)
 
 
 def _ready(evidence):
@@ -50,6 +76,15 @@ def _counts(report: dict, rule: Rule) -> Counter:
         or type(report["complete"]) is not bool
         or report["tools"][rule.tool] != rule.version
         or not isinstance(report["issues"], list)
+    ):
+        raise ValueError
+    if "basic_kinds" in report and (
+        not _basic_rule(rule)
+        or not isinstance(report["basic_kinds"], list)
+        or rule.kind not in report["basic_kinds"]
+        or not set(report["basic_kinds"]) <= set(report["coverage"]) - set(NON_TEXT)
+        or report["coverage"][rule.kind]["blocked"]
+        or "basic_executed" not in report["coverage"][rule.kind]
     ):
         raise ValueError
     if not report["complete"] and not any(
@@ -149,13 +184,21 @@ def enforce(root: Path, rules=RULES) -> dict:
         return {"decisions": [], "exit_code": 0, "note": "暂无晋级规则，原有强制项照常执行。"}
     if any(not _ready(rule.evidence) for rule in enabled):
         return {"exit_code": 1, "note": "晋级依据不足，保留试行并补齐正反例、复核、修复和计时证据。"}
+    kinds = {r.kind for r in enabled} if all(_basic_rule(r) for r in enabled) else None
     try:
-        report = scan(root, only_tools={r.tool for r in enabled})
+        report = scan(root, only_tools={r.tool for r in enabled}, only_kinds=kinds)
     except (OSError, ValueError, subprocess.SubprocessError):
         return {"exit_code": 1, "note": "无法判断。确认检出、工具和权限后重跑。"}
     result = gate(report, root / "docs/verify/text-baseline.json", enabled)
     result.update(
         commit=report["commit"], input_sha256=report["input_sha256"], elapsed_seconds=report["elapsed_seconds"]
     )
-    result["issues"] = [it for it in report["issues"] if any(it["rule"] == r.name for r in enabled)]
+    if kinds is not None:
+        result["coverage"] = {kind: report["coverage"][kind] for kind in sorted(kinds)}
+        result["unreadable"] = [row["path"] for row in report["files"] if "reason" in row]
+    result["issues"] = [
+        it
+        for it in report["issues"]
+        if any(it["rule"] == r.name and (not r.kind or it["kind"] == r.kind) for r in enabled)
+    ]
     return result

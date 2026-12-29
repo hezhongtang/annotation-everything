@@ -29,4 +29,9 @@ python3 verify.py report --run <ID>
 
 按 `schema`、`commit`、`input_sha256`、`tools` 先确认可比性。按 `issues[].fingerprint` 逐项保留出现次数，定位依据含相对路径、类别、用途、规则及版本、片段和行内容摘要。行号单独定位，移行仍能识别。工具版本、规则或范围变化要单列复核。缺基线、缺证或不可比时保留待验。不要用本轮清单自动覆盖基线，也不要将新增和消除按总数抵销。
 
+## 基线后的复核
+
+- [#292](https://github.com/hezhongtang/annotation-everything/pull/292) 只给两份 SVG 头图各补一个 LF。保留首次基线，注销两条旧指纹。受控非空 SVG 缺少末尾 LF 会阻断正式门禁。
+- [#291](https://github.com/hezhongtang/annotation-everything/pull/291) 修复中英文审阅机制说明中的四处失效链接。链接检查仍在试行，需复核不同 Markdown 渲染器对标题的处理，不能从这四个修复推断所有标题均可自动判定。
+
 规则比对、清理批次和开发交接见[安全修复与文本规则升级](text-policy.md)。

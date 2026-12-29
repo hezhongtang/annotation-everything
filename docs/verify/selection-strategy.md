@@ -38,7 +38,7 @@ cat .verify/runs/<run ID>/shadow.json
 映射是 `verify_selection.py` 里的受版本控制声明，不用 CodeGraph / AST 索引做判定依据。每条规则带 `why`，计划里逐条展示命中：
 
 - `SELECTION_RULES`：路径前缀 → 建议选择器 / 浏览器场景 / 是否带 `serve-check` / 命中即回退的类别。一个路径可命中多条规则，选测取并集：选择器、场景与 `serve-check` 都合并，不会因为多命中而丢掉任何一组的范围。初始覆盖：`ae.py`（CLI）、`notes.py` / `notes_store.py` / `ledger.py`（审阅协议与存储）、`serve.py` / `viewer_template.html` / `build_viewer.py`（服务与页面）、`match.py` / `skill_sources.py`（页面匹配与技能发现）、`i18n.py` 与两处 `locales/`（词典，显式含全局契约模块）、`export_format.py` / `check_pptx_fonts.py`（导出与字体）、`docx_review.py` / `docx_edit.py` / `fixtures/docx/`（DOCX 渲染与回写）、`pptx_reader.py` / `pptx_report.py` / `pptx_edit.py` / `fixtures/pptx/`（PPTX 读取、构建与白名单回写）、`fsutil.py`（共享叶子模块，被台账与批注存储、生成器、更新器共同依赖，同时并入审阅协议与存储、服务与页面、更新器三组）；`skill/annotation-everything/SKILL.md`、`references/`、`evals/`（技能资源，回退）、`fixtures/`（回退）、`verify.py`、`pyproject.toml` 等执行配置（回退）、`docs/` 等说明文档与 `.git-blame-ignore-revs` 等仓库辅助文件（回退）。
-- `DOC_ALLOWLIST`（狭窄允许列表）：`README.md`、`README.zh-CN.md`、`docs/assets/`。`GLOSSARY.md` 与 `docs/adr/` 曾在策略 v11–v15 豁免，自 #162 起被测试消费，按防漂移契约撤销（见「文档允许列表核实」）。只有全部有效差异都命中允许列表，且策略、基线、清单与效率守卫均可信时，`pr` 阶段才不执行产品测试；其余阶段继续采用影子模式。`--no-reuse` 可强制实际执行，覆盖映射不获本地门禁豁免。
+- `DOC_ALLOWLIST`（狭窄允许列表）：`README.md`、`README.zh-CN.md`、`docs/assets/`。其中 SVG 由正式末尾换行检查读取，排除在文档豁免与跨输入复用之外，扩展名不区分大小写。`GLOSSARY.md` 与 `docs/adr/` 曾在策略 v11–v15 豁免，自 #162 起被测试消费，按防漂移契约撤销（见「文档允许列表核实」）。只有全部有效差异都命中允许列表，且策略、基线、清单与效率守卫均可信时，`pr` 阶段才不执行产品测试；其余阶段继续采用影子模式。`--no-reuse` 可强制实际执行，覆盖映射不获本地门禁豁免。
 - 浏览器场景 `*` 仅在该规则命中时展开为注册场景清单，未命中的规则不会扩大浏览器建议。
 - `STRATEGY_VERSION`：映射或判定逻辑变化时递增；记录里的 `context.selection.strategy_version` 标明计划用的版本。修改映射走普通 PR（受审查的策略变更）。
 - `AE_SELECTION_MAP` 环境变量可指向同结构的 JSON 覆盖映射（测试与实验用）；覆盖映射损坏按 `broken_rules` 回退。路径不进记录。
@@ -97,9 +97,11 @@ cat .verify/runs/<run ID>/shadow.json
 
 策略 v25（#265）把文本试行和修复模块列为执行配置，Word 窗格按共享资源处理。构建、核验及引文定位的建议增加对应的构建完整性、板块与核验记录测试。新增测试按是否已纳入映射分列，均回退完整检查。`tests/report_inputs.py` 等测试辅助文件仍按基础设施回退。文档豁免范围不变。
 
+策略 v26 同步撤销 SVG 资源的文档豁免（#265）。完整单元中的 `EnabledTextRulesTests` 读取受控 SVG 并核实末尾 LF。截图等非 SVG 资源仍沿用原策略。#260 把本机 PowerPoint 导出加入 PPTX 审阅选测，用合成替身覆盖导出与清理。共用的写入回滚用例也随协议和服务页面运行。真实 PowerPoint 另作实机验收。
+
 ## 文档允许列表核实
 
-自选测策略 v24（#267）起，选测与复用策略 v4 共用同一匹配逻辑。只接受规范的仓库相对路径，目录名中的空段、`.` 或 `..` 会取消豁免。当前允许列表只含双语 README 和头图、截图所在目录。核实覆盖根目录的 `ae.py`、`verify*.py`、`host_isolation.py`，以及 `tests/`、`tools/`、`.github/` 和 `skill/annotation-everything/scripts/` 下的程序。技能指引、运行协议、安装资源、词典、fixture 和其他 `docs/` 文档继续按原规则处理。
+自选测策略 v24（#267）起，选测与复用策略 v4 共用同一匹配逻辑。只接受规范的仓库相对路径，目录名中的空段、`.` 或 `..` 会取消豁免。当前允许列表只含双语 README 和 `docs/assets/` 下的非 SVG 资源。核实覆盖根目录的 `ae.py`、`verify*.py`、`host_isolation.py`，以及 `tests/`、`tools/`、`.github/` 和 `skill/annotation-everything/scripts/` 下的程序。技能指引、运行协议、安装资源、词典、fixture 和其他 `docs/` 文档继续按原规则处理。
 
 策略 v11（#117）曾豁免 `GLOSSARY.md` 与 `docs/adr/`。策略 v16（#162）起，`tests/test_overview_docs.py` 读取 `GLOSSARY.md` 并遍历 `docs/adr/`（总览首页文档契约），按「开始消费文档内容时应先撤销豁免，不能用契约例外掩盖新依赖」的规则，这两条从允许列表撤销：它们的差异不再豁免产品测试，其契约测试由常规选测覆盖。
 

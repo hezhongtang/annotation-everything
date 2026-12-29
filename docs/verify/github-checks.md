@@ -64,7 +64,7 @@ gh pr checks "$pr" --repo "$repo" --required
 | #280 `ea2ae70e3` | [52435459797](https://github.com/hezhongtang/annotation-everything/actions/runs/52435459797) | 产品 success 674 秒、Lint success 13 秒 | CLEAN |
 | #281 `573f31b83` | [52441805961](https://github.com/hezhongtang/annotation-everything/actions/runs/52441805961) | 产品 in_progress、Lint success 8 秒 | 草稿 BLOCKED |
 
-启用前这两份 PR 只列产品项。[#281 试行](https://github.com/hezhongtang/annotation-everything/actions/runs/52441805929)独立成功，用时 32 秒，未列为必需项。#283 的 `15bdc2e3a` 无检查且有合并冲突。两份受阻 PR 都有其他阻断原因，尚待线上样本独立核实必需项缺失、失败、取消或仅旧提交成功时的阻断行为。
+启用前这两份 PR 只列产品项。[#281 试行](https://github.com/hezhongtang/annotation-everything/actions/runs/52441805929)独立成功，用时 32 秒，未列为必需项。#283 的 `15bdc2e3a` 无检查且有合并冲突。两份受阻 PR 都有其他阻断原因，当时无法单独归因。后续复核见下文。
 
 以下命令只读。
 
@@ -78,6 +78,19 @@ gh api "repos/$repo/rulesets/26678471"
 2. 有权限的维护者保存上述三份快照，在当前 `protect-main` 必需状态列表中仅追加 `{"context":"Lint 静态检查","integration_id":15368}`，保留产品项、适用范围、严格模式、其他保护与既有权限。不添加试行、不使用管理员绕过。
 3. 重复三次查询，核对规则集与实际作用于 `main` 的要求一致。交接记录附回读时间、前后差异、当前 PR 头、两项检查、运行 ID 和未满足项。用正常 PR 等待检查时的必需状态与合并阻断原因验证。草稿、冲突或其他保护也可阻挡合并，不能单凭不可合并就归因于 Lint。未观察到的缺失、失败、取消或仅旧提交成功情形分别保留待验，不能用模拟结果冒充线上强制证据。
 4. 若出现误拦，先查名称、应用 ID、SHA、事件、并发取消、运行器与工具，再恢复同版本重跑。误配时由有权限的维护者核对当前差异，仅恢复此次新增项到变更前状态，保留并发变更、产品必需项和标签保护。回读确认后继续人工检查两项，记录原因与待补证据。
+
+## 启用后的线上复核
+
+2026-12-29，审查者回读 [protect-main](https://github.com/hezhongtang/annotation-everything/rules/26678458) 和实际必需项，产品测试与 Lint 都绑定 GitHub Actions（应用 ID `15368`）。以下 PR 均为非草稿，检查时都没有文本冲突，基线为 `aa4192e`。
+
+| 同版本检查 | 观察结果 |
+| --- | --- |
+| [#281 · 0885f6b](https://github.com/hezhongtang/annotation-everything/actions/runs/52454759548) | 两项未报、仅 Lint 成功、产品测试失败时均为 `BLOCKED`。旧头的成功不能替代。 |
+| [#288 · 78934f0](https://github.com/hezhongtang/annotation-everything/actions/runs/52462191815/attempts/1) | 专用合成反例只触发 F401。产品成功，Lint 失败，合并为 `BLOCKED`。 |
+| [#288 · 仅重跑失败项](https://github.com/hezhongtang/annotation-everything/actions/runs/52462191815/attempts/2) | 产品成功记录沿用原时间，检查 ID 改变。Lint 排队和取消时分别回读，均为 `BLOCKED`。 |
+| [#281 · 16a9e18](https://github.com/hezhongtang/annotation-everything/actions/runs/52457186796) | 正式两项成功，状态为 `CLEAN`。仍需独立审查及适用的本地验收。 |
+
+[反例 PR](https://github.com/hezhongtang/annotation-everything/pull/288) 已关闭且未合并，临时分支已删除。核对前后规则不变。复验时保留源提交、基线、尝试号、检查 ID、实际起止时间、必需状态和合并状态，避免把重跑时重新分配的检查 ID 误计为一次新执行。
 
 ## 合成验收与发版边界
 

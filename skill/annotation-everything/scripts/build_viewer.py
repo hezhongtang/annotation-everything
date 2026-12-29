@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import html
 import json
@@ -45,12 +46,16 @@ from collections import Counter
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsutil  # noqa: E402
 import vault  # noqa: E402
 import vault_reviews  # noqa: E402
+
+if TYPE_CHECKING:  # 只为注解：pptx_report 在用到它的函数里才导入
+    import pptx_report  # noqa: E402
 
 PAGE_HEAD = re.compile(r"^###\s*第\s*(\d+)\s*页\s*[｜|]\s*(.*)$", re.M)
 PAGE_HEAD_EN = re.compile(r"^###\s*page\s*(\d+)\s*[｜|]\s*(.*)$", re.M | re.I)
@@ -1099,6 +1104,85 @@ def write_private(path: Path, text: str) -> None:
     fsutil.atomic_write(path, text, prefix="." + path.name + "-", fsync=False)
 
 
+class _ReviewCommit:
+    """构建提交阶段的撤销记录：动过审阅目录里的哪些文件、它们原来是什么。
+
+    提交点之前失败或被 Ctrl+C 打断时整体恢复。批注文件（notes.json）不在这里：恢复只退回对照页、
+    清单和导出缓存，不会覆盖期间新写的批注。"""
+
+    def __init__(self, folder: Path) -> None:
+        self._folder = folder
+        self._before: dict[Path, tuple[Path, os.stat_result] | None] = {}
+        self.committed = False
+
+    def _remember(self, path: Path) -> None:
+        if path in self._before:
+            return
+        if not path.exists():
+            self._before[path] = None
+            return
+        # 先在同一文件系统保留旧版。即使写清单时空间耗尽，恢复也只需改名。
+        backup = self._folder / path.name
+        original = path.lstat()
+        shutil.copy(path, backup, follow_symlinks=False)
+        self._before[path] = (backup, original)
+
+    def write_text(self, path: Path, text: str) -> None:
+        self._remember(path)
+        write_private(path, text)
+
+    def write_bytes(self, path: Path, data: bytes, *, prefix: str) -> None:
+        self._remember(path)
+        fsutil.atomic_write_bytes(path, data, prefix=prefix)
+
+    def remove(self, path: Path) -> None:
+        if path.exists():
+            self._remember(path)
+            path.unlink()
+
+    def mark(self) -> None:
+        self.committed = True
+
+    def restore(self) -> list[str]:
+        """把动过的文件恢复成构建前的内容与权限，返回没能恢复的文件名。恢复期间不响应 Ctrl+C。"""
+        failed = []
+        with fsutil.deferred_interrupts():
+            for path, previous in self._before.items():
+                try:
+                    if previous is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        backup, original = previous
+                        # 写入均用原子替换。原始文件还在，说明失败发生在替换前，不要误报恢复失败。
+                        if not path.exists() or not os.path.samestat(original, path.lstat()):
+                            os.replace(backup, path)
+                except OSError:
+                    failed.append(path.name)
+        return failed
+
+
+@contextlib.contextmanager
+def _publication(out: Path, locale: str | None):
+    """持有元数据锁时发布和回滚，避免覆盖释放锁后其他构建写入的版本。"""
+    commit = None
+    try:
+        with tempfile.TemporaryDirectory(dir=out, prefix=".publish-") as folder:
+            commit = _ReviewCommit(Path(folder))
+            try:
+                yield commit
+            except BaseException:
+                if not commit.committed:
+                    failed = commit.restore()
+                    if failed:
+                        message = diag(locale, "build.commit.restoreFailed", count=len(failed), paths=", ".join(failed))
+                        print(message, file=sys.stderr)
+                raise
+    except OSError as exc:
+        if commit is not None and commit.committed:
+            raise  # 批注日志等提交点之后的故障保留原来的异常。
+        raise BuildError(diag(locale, "build.output.write", detail=exc)) from None
+
+
 def check_output(out: Path, previous: dict, sources: tuple, locale: str | None) -> None:
     """只替换这份审阅的派生文件，输出不得与源文件重合。"""
     import ledger
@@ -1126,34 +1210,6 @@ def check_output(out: Path, previous: dict, sources: tuple, locale: str | None) 
             )
         ):
             raise BuildError(diag(locale, "build.output.conflict", path=target))
-
-
-def publish_viewer(out: Path, page_html: str, manifest: dict, previous: dict, locale: str | None) -> None:
-    """调用者持有审阅元数据锁。第二次替换失败时用同目录的备份恢复页面。"""
-    index = out / "index.html"
-    try:
-        with tempfile.TemporaryDirectory(dir=out, prefix=".publish-") as folder:
-            backup = Path(folder) / "index.html"
-            if index.exists():
-                if (
-                    previous == {**manifest, "builtAt": previous.get("builtAt")}
-                    and index.read_bytes() == page_html.encode()
-                ):
-                    return
-                shutil.copyfile(index, backup)
-                backup.chmod(0o600)
-            text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-            write_private(index, page_html)
-            try:
-                write_private(out / "review.json", text)
-            except BaseException:
-                if backup.exists():
-                    os.replace(backup, index)
-                else:
-                    index.unlink(missing_ok=True)
-                raise
-    except OSError as exc:
-        raise BuildError(diag(locale, "build.output.write", detail=exc)) from None
 
 
 def read_skills(review_dir: Path) -> list[dict]:
@@ -1261,15 +1317,17 @@ def verification_sources(review_dir: Path, manifest: dict) -> dict[str, Path | N
         return None
 
 
-def pptx_parts(report: Path, locale: str | None, pptx_pdf: Path | None = None) -> tuple[str, str, list[dict], dict]:
+def pptx_parts(
+    report: Path, locale: str | None, pptx_pdf: Path | None = None, powerpoint: dict | None = None
+) -> tuple[str, str, list[dict], dict]:
     """PPTX 报告 → (标题, 样式, 逐页 section, PPTX 元数据)。渲染走本机工具，缺工具或
-    转换失败时报明确的原因，不按文本读，也不静默给空白页。"""
+    转换失败时报明确的原因，不按文本读，也不静默给空白页。powerpoint 见 pptx_report.parts。"""
     import pptx_report
 
     try:
-        r = pptx_report.parts(report, pptx_pdf)
+        r = pptx_report.parts(report, pptx_pdf, powerpoint=powerpoint)
     except pptx_report.PptxReportError as exc:
-        raise BuildError(diag(locale, f"build.pptx.{exc.code}", path=report, detail=exc.detail)) from None
+        raise BuildError(_pptx_error(exc, locale, report)) from None
     sects = [
         {
             "n": pg["n"],
@@ -1286,11 +1344,55 @@ def pptx_parts(report: Path, locale: str | None, pptx_pdf: Path | None = None) -
     return r["title"], r["css"], sects, r["meta"]
 
 
+def _check_export_cache(cache: Path, previous: dict, exporting: bool, sources: tuple, locale: str | None) -> bool:
+    """只处理由这份审阅登记的导出缓存。返回改用其他画面来源时可否删除旧缓存。"""
+    pptx = previous.get("pptx")
+    prior = pptx.get("renderer") if isinstance(pptx, dict) else None
+    owned = (
+        previous.get("app") == APP
+        and isinstance(prior, dict)
+        and prior.get("source") == "powerpoint"
+        and bool(prior.get("pdfFingerprint"))
+        and bool(prior.get("pairedPptxFingerprint"))
+    )
+    if not exporting and not owned:
+        return False
+    if cache.is_symlink():
+        raise BuildError(diag(locale, "build.pptx.cacheConflict", path=cache))
+    if not cache.exists():
+        return False
+    if not owned or not cache.is_file():
+        raise BuildError(diag(locale, "build.pptx.cacheConflict", path=cache))
+    # 用户可以改用目录中这份 PDF 作外部原件；一旦选中，它就不再是可删的缓存。
+    if any(source is not None and source.is_file() and cache.samefile(source) for source in sources):
+        if not exporting:
+            return False
+        raise BuildError(diag(locale, "build.pptx.cacheConflict", path=cache))
+    return not exporting
+
+
+def _pptx_error(exc: pptx_report.PptxReportError, locale: str | None, report: Path) -> str:
+    """pptx_report.PptxReportError → 诊断文案。导出失败之外 PowerPoint 里还留着没关掉的副本时，
+    另行说明它的名字和目录。"""
+    leftover = getattr(exc, "left_open", None)
+    if leftover and exc.code == "powerpointLeftOpen":
+        return diag(locale, "build.pptx.powerpointLeftOpen", name=leftover[0], path=leftover[1])
+    message = diag(locale, f"build.pptx.{exc.code}", path=report, detail=exc.detail)
+    if leftover:
+        message += "\n" + diag(locale, "build.pptx.powerpointLeftOpen", name=leftover[0], path=leftover[1])
+    return message
+
+
 def pptx_warnings(meta: dict, locale: str | None) -> list[str]:
-    """PPT 构建诊断 → 当前语言的提示（渲染证据、字体与未核验项）。"""
+    """PPT 构建诊断 → 当前语言的提示（画面来源、渲染证据、字体与未核验项）。"""
     renderer = meta["renderer"]
-    message = "build.pptx.externalPdf" if renderer.get("source") == "external-pdf" else "build.pptx.rendered"
+    message = {
+        "external-pdf": "build.pptx.externalPdf",
+        "powerpoint": "build.pptx.powerpoint",
+    }.get(renderer.get("source"), "build.pptx.rendered")
     out = [diag(locale, message, pages=renderer["pages"])]
+    if renderer.get("reused"):
+        out.append(diag(locale, "build.pptx.powerpointReused"))
     if renderer.get("stale"):
         out.append(diag(locale, "build.pptx.stalePdf"))
     if meta.get("fonts", {}).get("warning") or meta.get("fonts", {}).get("installed") != "ok":
@@ -1465,6 +1567,7 @@ def build(
     render_timeout: float | None = None,
     section_check: dict | None = None,
     pptx_pdf: Path | None = None,
+    pptx_renderer: str | None = None,
     rebuild: bool = False,
 ) -> dict:
     try:
@@ -1489,6 +1592,7 @@ def build(
                 root,
                 section_check,
                 pptx_pdf,
+                pptx_renderer,
                 rebuild,
             )
     except vault.VaultError as exc:
@@ -1515,6 +1619,7 @@ def _build(
     root,
     section_check,
     pptx_pdf,
+    pptx_renderer,
     rebuild,
 ) -> dict:
     for item in (report, script, out, asset_root, reuse_movie, pptx_pdf, *(skills_from or ())):
@@ -1523,6 +1628,7 @@ def _build(
     import i18n
     import ledger
     import notes_store
+    import pptx_powerpoint
     import pptx_report
     import video_review
 
@@ -1562,8 +1668,19 @@ def _build(
     copied_material = False
     if pptx_pdf is not None and (not pptx_report.is_pptx(report) or report.is_dir()):
         raise BuildError(diag(locale_choice, "build.pptx.pdfOnly"))
+    if pptx_renderer == "powerpoint":
+        if not pptx_report.is_pptx(report) or report.is_dir():
+            raise BuildError(diag(locale_choice, "build.pptx.rendererOnly"))
+        if not pptx_powerpoint.supported():
+            raise BuildError(diag(locale_choice, "build.pptx.powerpointUnsupported", path=report))
+        # 导出要把稿件复制进保险箱外的 PowerPoint 容器目录，隐私审阅一律不开放（ADR 0010 的边界）
+        if root is not None or vault.contains_path(report):
+            raise vault.VaultError("private-powerpoint")
     if pptx_pdf is not None and root is None and vault.contains_path(pptx_pdf):
         raise vault.VaultError("unsafe-path")
+    cached_export = out / pptx_report.POWERPOINT_CACHE
+    exporting = pptx_renderer == "powerpoint"
+    _check_export_cache(cached_export, preview, exporting, (report, script, pptx_pdf), locale_choice)
     has_engine_opts = video_composition is not None or reuse_movie is not None or no_reuse or render_timeout is not None
     if root is not None:
         if has_engine_opts:
@@ -1598,6 +1715,7 @@ def _build(
     docx_lang = ""
     pptx_meta: dict | None = None
     video_meta: dict | None = None
+    new_export: bytes | None = None  # PowerPoint 这次新导出的画面 PDF
 
     movie_for_v1: Path | None = None
     engine_result: dict | None = None
@@ -1694,7 +1812,18 @@ def _build(
     elif pptx_report.is_pptx(report):
         # PPTX 直接审阅：渲染图负责视觉、结构化元素模型负责定位；不按 UTF-8 文本读
         doc = ""
-        rtitle, rcss, sects, pptx_meta = pptx_parts(report, locale_choice, pptx_pdf)
+        rtitle, rcss, sects, pptx_meta = pptx_parts(
+            report,
+            locale_choice,
+            pptx_pdf,
+            powerpoint=(
+                None
+                if pptx_renderer != "powerpoint"
+                else {"cache": cached_export, "prior": (preview.get("pptx") or {}).get("renderer")}
+            ),
+        )
+        # 新导出的 PDF 由下面的写入阶段存进审阅目录；复用上次导出时为 None
+        new_export = pptx_meta.pop("_pdf", None)
         if pptx_pdf is not None:
             # 记住这份 PDF 首次配对的 PPTX。连续重建不能消除警告，撤销改动后则可恢复。
             renderer = pptx_meta["renderer"]
@@ -2042,101 +2171,126 @@ def _build(
             verification = report_check.safe_verification(rr, rs, locale_choice)
             if not verification["deliverable"]:
                 assets.warn(report_check.verification_text(verification, ui_locale(locale_choice)))
-    require_same_review()
-    with ledger.metadata_lock(out, exclusive=True):
-        require_same_review()
-        current = ledger.read_manifest(out)
-        check_review_type(current)
-        if video_meta is None and current != preview:
-            raise BuildError(diag(locale_choice, "build.output.mismatch", field="review.json"))
-        if video_meta is not None and not preview.get("video") and current.get("video"):
-            raise BuildError(diag(locale_choice, "build.video.reviewChanged", path=out))
-        if video_meta is not None and preview.get("video"):
-            if current.get("reviewId") != preview.get("reviewId") or not isinstance(current.get("video"), dict):
-                raise BuildError(diag(locale_choice, "build.video.reviewChanged", path=out))
-            if current["video"] != video_meta:
-                video_meta = current["video"]
-                values["VIDEO"] = _js(video_review.public_manifest({**current, "reviewId": rid}, locale=locale_choice))
-                page_html = render_page()
-                manifest["video"] = video_meta
-        check_output(out, current, (report, script, pptx_pdf), locale_choice)
-        if (
-            [(p["n"], p["key"], p["stable"]) for p in sects]
-            != [(p["n"], p["key"], p["stable"]) for p in manifest["pages"]]
-            or manifest_pages(pages, manifest["sections"]) != manifest["pages"]
-            or values["RID"] != _js(manifest["reviewId"])
-            or values["SECTIONS"] != _js(manifest["sections"])
-            or values["PAGES"] != _js(pages)
-        ):
-            raise BuildError(diag(locale_choice, "build.output.mismatch", field="pages / sections / reviewId"))
-        publish_viewer(out, page_html, manifest, current, locale_choice)
-        if video_meta:
-            (out / ".video-first-build.json").unlink(missing_ok=True)
     # 已有批注：按页面键校正页码（重排、增删页之后批注跟着原来的页走）
     dup = {key for key, count in Counter(old_keys.values()).items() if count > 1}
     unstable = [pg["n"] for pg in pages if not pg["stable"]]
     if unstable:
         assets.warn(diag(locale_choice, "build.key.unstable", n=len(unstable), pages=unstable[:5]))
     remap = {"moved": [], "orphans": [], "keyed": 0}
-    if (out / "notes.json").exists() and video_meta is None:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import notes_store
-
-        # DOCX：带段落定位的批注先按段落找回现在所在的页（页首会随 Word 重排换段，页面键管不住）
-        docx_ctx = (
-            None
-            if docx_meta is None
-            else {
-                "paragraphs": docx_paragraphs,
-                "fingerprint": docx_meta["fingerprint"],
-                "keys": {pg["n"]: pg["key"] for pg in pages},
-            }
-        )
-        # PPT：带幻灯片定位的批注按稳定幻灯片和元素身份找回（重命名、顺序与文本变化后仍指同一对象）
-        pptx_ctx = (
-            None
-            if pptx_meta is None
-            else {
-                "slides": pptx_meta["slides"],
-                "fingerprint": pptx_meta["fingerprint"],
-                "keys": {pg["n"]: pg["key"] for pg in pages},
-            }
-        )
-        remap = notes_store.remap_pages(
-            out,
-            old_keys,
-            {pg["key"]: pg["n"] for pg in pages if pg["stable"]},
-            {pg["n"]: html.unescape(pg["title"]) for pg in pages},
-            dup,
-            docx=docx_ctx,
-            pptx=pptx_ctx,
-            unchanged_unkeyed=unchanged_unkeyed,
-        )
-        for mv in remap["moved"]:
-            assets.warn(
-                diag(locale_choice, "build.note.moved", id=mv["id"], pageKey=mv["key"], old=mv["from"], new=mv["to"])
+    # DOCX：带段落定位的批注先按段落找回现在所在的页（页首会随 Word 重排换段，页面键管不住）
+    docx_ctx = (
+        None
+        if docx_meta is None
+        else {
+            "paragraphs": docx_paragraphs,
+            "fingerprint": docx_meta["fingerprint"],
+            "keys": {pg["n"]: pg["key"] for pg in pages if pg["key"] not in dup},
+        }
+    )
+    # PPT：带幻灯片定位的批注按稳定幻灯片和元素身份找回（重命名、顺序与文本变化后仍指同一对象）
+    pptx_ctx = (
+        None
+        if pptx_meta is None
+        else {
+            "slides": pptx_meta["slides"],
+            "fingerprint": pptx_meta["fingerprint"],
+            "keys": {pg["n"]: pg["key"] for pg in pages if pg["key"] not in dup},
+        }
+    )
+    require_same_review()
+    # 提交阶段：导出缓存、对照页和清单一起写入，批注页码重映射是最后一步，也是提交点。
+    # 与 vault_move._quiet 的顺序一致，先取批注锁再取元数据锁。视频不重映射批注。
+    with notes_store.locked(out) if video_meta is None else contextlib.nullcontext():
+        with ledger.metadata_lock(out, exclusive=True), _publication(out, locale_choice) as commit:
+            require_same_review()
+            current = ledger.read_manifest(out)
+            check_review_type(current)
+            if video_meta is None and current != preview:
+                raise BuildError(diag(locale_choice, "build.output.mismatch", field="review.json"))
+            if video_meta is not None and not preview.get("video") and current.get("video"):
+                raise BuildError(diag(locale_choice, "build.video.reviewChanged", path=out))
+            if video_meta is not None and preview.get("video"):
+                if current.get("reviewId") != preview.get("reviewId") or not isinstance(current.get("video"), dict):
+                    raise BuildError(diag(locale_choice, "build.video.reviewChanged", path=out))
+                if current["video"] != video_meta:
+                    video_meta = current["video"]
+                    values["VIDEO"] = _js(
+                        video_review.public_manifest({**current, "reviewId": rid}, locale=locale_choice)
+                    )
+                    page_html = render_page()
+                    manifest["video"] = video_meta
+            check_output(out, current, (report, script, pptx_pdf), locale_choice)
+            if (
+                [(p["n"], p["key"], p["stable"]) for p in sects]
+                != [(p["n"], p["key"], p["stable"]) for p in manifest["pages"]]
+                or manifest_pages(pages, manifest["sections"]) != manifest["pages"]
+                or values["RID"] != _js(manifest["reviewId"])
+                or values["SECTIONS"] != _js(manifest["sections"])
+                or values["PAGES"] != _js(pages)
+            ):
+                raise BuildError(diag(locale_choice, "build.output.mismatch", field="pages / sections / reviewId"))
+            remove_cache = _check_export_cache(
+                cached_export, current, exporting, (report, script, pptx_pdf), locale_choice
             )
-        for o in remap["orphans"]:
-            if o.get("reason") == "uncertain-page":
-                assets.warn(diag(locale_choice, "build.note.ambiguous", id=o["id"], page=o["page"]))
-                continue
-            if o.get("reason"):  # 按段落/幻灯片定位没找到：原因在下面的 DOCX / PPT 诊断里说
-                continue
-            assets.warn(diag(locale_choice, "build.note.orphan", id=o["id"], page=o["page"], pageKey=o["key"]))
-        for x in remap.get("docx", []):
-            if x["status"] != "ok":
-                assets.warn(diag(locale_choice, f"build.note.docx.{x['status']}", id=x["id"], page=x["page"]))
-                continue
-            if x["why"]:
-                assets.warn(diag(locale_choice, f"build.note.docx.{x['why']}", id=x["id"], page=x["page"]))
-            if x["changed"]:
-                assets.warn(diag(locale_choice, "build.note.docx.changed", id=x["id"], page=x["page"]))
-        for x in remap.get("pptx", []):
-            if x["status"] != "ok":
-                assets.warn(diag(locale_choice, f"build.note.pptx.{x['status']}", id=x["id"], page=x["page"]))
-                continue
-            if x["changed"]:
-                assets.warn(diag(locale_choice, "build.note.pptx.changed", id=x["id"], page=x["page"]))
+            if exporting:
+                renderer = pptx_meta["renderer"]
+                if not pptx_powerpoint.matches_file(report, renderer["pairedPptxFingerprint"]):
+                    raise BuildError(diag(locale_choice, "build.pptx.sourceChanged", detail=report.name))
+                if renderer["reused"] and not pptx_powerpoint.matches_file(cached_export, renderer["pdfFingerprint"]):
+                    raise BuildError(diag(locale_choice, "build.pptx.cacheConflict", path=cached_export))
+            if new_export is not None:
+                commit.write_bytes(cached_export, new_export, prefix=".pptx-export-")
+            elif remove_cache:
+                commit.remove(cached_export)  # 改用其他画面来源：不再保留 PowerPoint 的导出
+            index = out / "index.html"
+            if (
+                current != {**manifest, "builtAt": current.get("builtAt")}
+                or not index.exists()
+                or index.read_bytes() != page_html.encode()
+            ):
+                commit.write_text(index, page_html)
+                commit.write_text(out / "review.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+            if video_meta:
+                commit.remove(out / ".video-first-build.json")
+            if (out / "notes.json").exists() and video_meta is None:
+                remap = notes_store.remap_pages(
+                    out,
+                    old_keys,
+                    {pg["key"]: pg["n"] for pg in pages if pg["stable"]},
+                    {pg["n"]: html.unescape(pg["title"]) for pg in pages},
+                    dup,
+                    docx=docx_ctx,
+                    pptx=pptx_ctx,
+                    unchanged_unkeyed=unchanged_unkeyed,
+                    on_written=commit.mark,
+                    already_locked=True,
+                )
+            commit.committed = True  # 提交点：此后失败保留新页面与重映射后的批注页码，两者一致
+    for mv in remap["moved"]:
+        assets.warn(
+            diag(locale_choice, "build.note.moved", id=mv["id"], pageKey=mv["key"], old=mv["from"], new=mv["to"])
+        )
+    for o in remap["orphans"]:
+        if o.get("reason") == "uncertain-page":
+            assets.warn(diag(locale_choice, "build.note.ambiguous", id=o["id"], page=o["page"]))
+            continue
+        if o.get("reason"):  # 按段落/幻灯片定位没找到：原因在下面的 DOCX / PPT 诊断里说
+            continue
+        assets.warn(diag(locale_choice, "build.note.orphan", id=o["id"], page=o["page"], pageKey=o["key"]))
+    for x in remap.get("docx", []):
+        if x["status"] != "ok":
+            assets.warn(diag(locale_choice, f"build.note.docx.{x['status']}", id=x["id"], page=x["page"]))
+            continue
+        if x["why"]:
+            assets.warn(diag(locale_choice, f"build.note.docx.{x['why']}", id=x["id"], page=x["page"]))
+        if x["changed"]:
+            assets.warn(diag(locale_choice, "build.note.docx.changed", id=x["id"], page=x["page"]))
+    for x in remap.get("pptx", []):
+        if x["status"] != "ok":
+            assets.warn(diag(locale_choice, f"build.note.pptx.{x['status']}", id=x["id"], page=x["page"]))
+            continue
+        if x["changed"]:
+            assets.warn(diag(locale_choice, "build.note.pptx.changed", id=x["id"], page=x["page"]))
     register_review(rid, out, review_name, assets, root=root)
     if assets.total > 40 * 1024 * 1024:
         assets.warn(diag(locale_choice, "build.asset.total", size=assets.total // 1024 // 1024))
@@ -2155,6 +2309,7 @@ def _build(
         "video": video_review.public_manifest({"reviewId": rid, "video": video_meta}, locale=locale_choice)
         if video_meta is not None
         else None,
+        "pptxRenderer": (pptx_meta or {}).get("renderer", {}).get("source"),
     }
 
 
@@ -2267,6 +2422,7 @@ def main(argv: list[str] | None = None) -> int:
     fsutil.configure_stdio()
     import i18n
     import ledger
+    import pptx_powerpoint
 
     argv = sys.argv[1:] if argv is None else argv
     pre = argparse.ArgumentParser(add_help=False)
@@ -2289,6 +2445,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rebuild", type=Path, metavar=t("build.cli.reviewDir"), help=t("build.cli.rebuild"))
     ap.add_argument("--report", "--html", dest="report", type=Path, help=t("build.cli.report"))
     ap.add_argument("--pptx-pdf", type=Path, metavar="PDF", help=t("build.cli.pptxPdf"))
+    ap.add_argument("--pptx-renderer", choices=("powerpoint", "libreoffice"), help=t("build.cli.pptxRenderer"))
     ap.add_argument("--script", type=Path, help=t("build.cli.script"))
     ap.add_argument("--out", type=Path, help=t("build.cli.out"))
     ap.add_argument("--title", help=t("build.cli.title"))
@@ -2319,6 +2476,8 @@ def main(argv: list[str] | None = None) -> int:
         "--render-timeout", type=float, metavar=t("build.cli.renderTimeout"), help=t("build.cli.renderTimeout")
     )
     a = ap.parse_args(argv)
+    if a.pptx_renderer is not None and a.pptx_pdf is not None:
+        ap.error(t("build.cli.pptxRendererConflict"))
     requested_check = a.require_sections or a.expect_section is not None or a.expect_section_count is not None
     if a.no_sections and requested_check:
         ap.error(t("build.sections.conflict"))
@@ -2335,12 +2494,20 @@ def main(argv: list[str] | None = None) -> int:
                 m = ledger.read_manifest(a.rebuild)
                 if not m:
                     ap.error(t("build.cli.missingManifest", path=a.rebuild / "review.json"))
-                src = resolve_sources(a.rebuild, m, locale=language, include_pptx_pdf=a.pptx_pdf is None)
+                src = resolve_sources(
+                    a.rebuild,
+                    m,
+                    locale=language,
+                    include_pptx_pdf=a.pptx_pdf is None and a.pptx_renderer is None,
+                )
                 opt = m.get("build") or {}
         except vault.VaultError as exc:
             raise BuildError(f"{exc.code}: {diag(language, f'vault.err.{exc.code}')}") from None
         a.out, a.report, a.script = a.rebuild, src["report"], src["script"]
         a.pptx_pdf = a.pptx_pdf or src.get("pptxPdf")
+        prior_renderer = (m.get("pptx") or {}).get("renderer") or {}
+        if a.pptx_renderer is None and a.pptx_pdf is None and prior_renderer.get("source") == "powerpoint":
+            a.pptx_renderer = "powerpoint"  # 沿用上次选定的来源；改用别的来源要显式给参数
         a.title = a.title or opt.get("title")
         a.name = a.name or opt.get("name")
         a.lenient = a.lenient or bool(opt.get("lenient"))
@@ -2354,29 +2521,50 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(t("build.cli.missingArgs"))
     if a.reuse_movie is not None and a.no_reuse:
         ap.error(t("build.cli.reuseConflict"))
-    r = build(
-        a.report,
-        a.script,
-        a.out,
-        a.title,
-        a.sections,
-        a.no_sections,
-        a.lenient,
-        a.asset_root,
-        name=a.name,
-        skills_from=a.skills_from,
-        no_scan_skills=a.no_scan_skills,
-        locale=a.locale,
-        video_composition=a.video_composition,
-        reuse_movie=a.reuse_movie,
-        no_reuse=a.no_reuse,
-        render_timeout=a.render_timeout,
-        section_check=section_check,
-        pptx_pdf=a.pptx_pdf,
-        rebuild=bool(a.rebuild),
-    )
+    try:
+        r = build(
+            a.report,
+            a.script,
+            a.out,
+            a.title,
+            a.sections,
+            a.no_sections,
+            a.lenient,
+            a.asset_root,
+            name=a.name,
+            skills_from=a.skills_from,
+            no_scan_skills=a.no_scan_skills,
+            locale=a.locale,
+            video_composition=a.video_composition,
+            reuse_movie=a.reuse_movie,
+            no_reuse=a.no_reuse,
+            render_timeout=a.render_timeout,
+            section_check=section_check,
+            pptx_pdf=a.pptx_pdf,
+            pptx_renderer=a.pptx_renderer,
+            rebuild=bool(a.rebuild),
+        )
+    except KeyboardInterrupt as exc:
+        leftover = getattr(exc, "ae_left_open", None)  # Ctrl+C 之后没能从 PowerPoint 关掉的副本
+        if leftover:
+            print(
+                t(
+                    "cli.notes.warning",
+                    reason=diag(language, "build.pptx.powerpointLeftOpen", name=leftover[0], path=leftover[1]),
+                ),
+                file=sys.stderr,
+            )
+        raise
     for w in r["warnings"]:
         print(t("cli.notes.warning", reason=w), file=sys.stderr)
+    # 只在没有指定画面来源时提示；已经显式选了 libreoffice 或 powerpoint 的不再提
+    if (
+        not a.rebuild
+        and a.pptx_renderer is None
+        and r.get("pptxRenderer") == "libreoffice"
+        and pptx_powerpoint.find_powerpoint()
+    ):
+        print(t("cli.notes.warning", reason=diag(language, "build.pptx.powerpointHint")), file=sys.stderr)
     mins = r["seconds"] // 60
     print(
         t("build.cli.success", path=a.out / "index.html", pages=r["pages"], sections=r["sections"])

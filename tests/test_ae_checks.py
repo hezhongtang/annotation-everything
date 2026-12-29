@@ -208,6 +208,7 @@ class CheckFunctionTests(unittest.TestCase):
                 "scripts/viewer_template.html",
                 "scripts/skill_sources.py",
                 "scripts/pptx_build.py",
+                "scripts/pptx_powerpoint.py",
                 "scripts/pptx_render.py",
                 "word-taskpane/word-evidence.js",
                 "references/protocol.md",

@@ -194,6 +194,100 @@ class TextPolicyTests(unittest.TestCase):
         self.assertEqual(enforce(self.root, [rule])["exit_code"], 1)
 
 
+class SvgNewlineTests(unittest.TestCase):
+    """真实只读基线，缺陷只放在合成仓库中。"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.git = init_synthetic_git(self, self.root)
+        relative = "docs/verify/text-baseline.json"
+        self.baseline = self.root / relative
+        self.baseline.parent.mkdir(parents=True)
+        self.baseline.write_bytes((Path(__file__).resolve().parents[1] / relative).read_bytes())
+        self.banner = self.root / "docs/assets/banner.en.svg"
+        self.banner.parent.mkdir()
+        self.banner.write_bytes(b"<svg><g>\n</g></svg>\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "clean")
+
+    def check(self, status):
+        from verify_text_policy import enforce
+
+        result = enforce(self.root)
+        self.assertEqual(result["exit_code"], int(status != "passed"), result)
+        decision = next(d for d in result["decisions"] if d["rule"] == "text.final-newline" and d["kind"] == "svg")
+        self.assertEqual((decision["stage"], decision["status"]), ("full", status))
+        return result, decision
+
+    def test_retired_and_new(self):
+        self.check("passed")
+        for item in json.loads(self.baseline.read_bytes())["issues"]:
+            if item["kind"] == "svg":
+                target = self.root / item["path"]
+                target.write_bytes(b"<svg><g>\n</g></svg>")
+                self.git("add", item["path"])
+                report, decision = self.check("failed")
+                self.assertEqual(decision["recurring"], [item["fingerprint"]])
+                self.assertEqual(decision["new"], [])
+                self.assertEqual(report["issues"][0]["line"], 2)
+                target.write_bytes(b"<svg/>\n")
+        extra = self.root / "new.SVG"
+        extra.write_bytes(b"<svg/>")
+        self.git("add", extra.name)
+        report, decision = self.check("failed")
+        self.assertEqual(decision["new"], [report["issues"][0]["fingerprint"]])
+        self.assertEqual(decision["recurring"], [])
+        self.assertEqual(extra.read_bytes(), b"<svg/>")
+        for boundary in (b"", b"<svg/>\n", b"<svg/>\r\n"):
+            extra.write_bytes(boundary)
+            self.check("passed")
+
+    def test_other_kinds_do_not_block(self):
+        from verify_text_policy import gate
+
+        (self.root / "notes.md").write_bytes(b"no LF")
+        self.git("add", "notes.md")
+        self.assertEqual(self.check("passed")[0]["issues"], [])
+        for name, kind, reason in (("other.unknown", "unknown", "total"), ("bad.md", "markdown", "blocked")):
+            with self.subTest(name=name):
+                (self.root / name).write_bytes(b"\xff")
+                self.git("add", name)
+                self.check("passed")
+                trial = verify_text.scan(self.root, specialists=False)
+                self.assertFalse(trial["complete"])
+                self.assertEqual(trial["coverage"][kind][reason], 1)
+                decisions = gate(trial, self.baseline)
+                self.assertEqual(decisions["exit_code"], 1)
+                self.assertTrue(all(d["status"] == "unknown" for d in decisions["decisions"]))
+                self.git("restore", "--staged", name)
+
+    def test_scoped_report_cannot_prove_other_rules_or_missing_execution(self):
+        from verify_text_policy import RULES, assess, gate
+
+        report = verify_text.scan(self.root, only_tools={"text"}, only_kinds={"svg"})
+        self.assertEqual(report["basic_kinds"], ["svg"])
+        self.assertEqual(assess(report, self.baseline, RULES[0])["status"], "unknown")
+        self.assertEqual(gate(report, self.baseline)["exit_code"], 0)
+        for kinds in (["svg", "unknown"], ["markdown"], [], "svg"):
+            self.assertEqual(gate(dict(report, basic_kinds=kinds), self.baseline)["exit_code"], 1)
+        report["coverage"]["svg"].pop("basic_executed")
+        self.assertEqual(gate(report, self.baseline)["exit_code"], 1)
+        for kinds in (set(), {"unknown"}, {"unregistered"}):
+            with self.assertRaises(ValueError):
+                verify_text.scan(self.root, only_tools={"text"}, only_kinds=kinds)
+
+    def test_missing_evidence_does_not_pass(self):
+        self.banner.write_bytes(b"\xff")
+        self.assertEqual(self.check("unknown")[0]["unreadable"], ["docs/assets/banner.en.svg"])
+        self.banner.write_bytes(b"<svg/>\n")
+        self.baseline.write_bytes(b"{}")
+        self.check("unknown")
+        self.baseline.unlink()
+        self.assertIn("恢复", self.check("unknown")[1]["recovery"])
+
+
 class EnabledTextRulesTests(unittest.TestCase):
     def test_promoted_rules_on_the_checked_out_tree(self):
         from verify_text_policy import enforce
