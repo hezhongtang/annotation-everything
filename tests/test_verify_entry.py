@@ -46,24 +46,27 @@ while index < len(args):
         index += 2
     else:
         break
+if args[:3] == ["tool", "run", "--from"] and args[index] == "python":
+    import json
+    from pathlib import Path
+
+    cache = os.environ.get("SYNTH_UV_CACHE")
+    if cache == "denied" or (cache == "once" and os.environ.get("UV_CACHE_DIR") == "denied"):
+        print("error: Failed to initialize cache at <cache>", file=sys.stderr)
+        print("  Caused by: Permission denied (os error 13)", file=sys.stderr)
+        sys.exit(2)
+    if cache == "other":
+        print("error: cannot resolve tool", file=sys.stderr)
+        sys.exit(2)
+    path = Path(__file__).with_name("ruff.cmd" if os.name == "nt" else "ruff")
+    if cache == "fake_success":
+        print("2/2 通过")
+    else:
+        version = "0.0.0" if cache == "wrong_version" else args[3].split("==")[1]
+        print(json.dumps([version, str(path)]))
+    sys.exit(0)
 if args[index] == "python":
     args[index] = sys.executable
-if args[index] == "ruff" and args[index + 1 : index + 2] == ["check"]:
-    failed = int(os.environ.get("SYNTH_RUFF_CHECK_FAILED", os.environ.get("SYNTH_RUFF_FAILED", "0")))
-    if failed:
-        print("synth.py:1:1: F401 合成未使用的导入")
-        print("Found %d error." % failed)
-    else:
-        print("All checks passed!")
-    sys.exit(1 if failed else 0)
-if args[index] == "ruff" and args[index + 1 : index + 3] == ["format", "--check"]:
-    failed = int(os.environ.get("SYNTH_RUFF_FORMAT_FAILED", "0"))
-    if failed:
-        print("Would reformat: synth.py")
-        print("%d file would be reformatted" % failed)
-    else:
-        print("1 file already formatted")
-    sys.exit(1 if failed else 0)
 if os.name == "nt":
     for name in ("SIGINT", "SIGBREAK"):
         sig = getattr(signal, name, None)
@@ -75,6 +78,32 @@ if os.name == "nt":
     proc = subprocess.Popen(args[index:])
     sys.exit(proc.wait())
 os.execvp(args[index], args[index:])
+"""
+
+RUFF_STUB = """#!/usr/bin/env python3
+import os
+import sys
+
+args = sys.argv[1:]
+if os.environ.get("SYNTH_RUFF_ERROR") == args[0]:
+    sys.exit(2)
+if args == ["check", "."]:
+    failed = int(os.environ.get("SYNTH_RUFF_CHECK_FAILED", os.environ.get("SYNTH_RUFF_FAILED", "0")))
+    if failed:
+        print("synth.py:1:1: F401 合成未使用的导入")
+        print("Found %d error." % failed)
+    else:
+        print("All checks passed!")
+    sys.exit(1 if failed else 0)
+if args == ["format", "--check", "."]:
+    failed = int(os.environ.get("SYNTH_RUFF_FORMAT_FAILED", "0"))
+    if failed:
+        print("Would reformat: synth.py")
+        print("%d file would be reformatted" % failed)
+    else:
+        print("1 file already formatted")
+    sys.exit(1 if failed else 0)
+sys.exit(64)
 """
 
 # 合成服务安全自检：只打印与真自检相同的摘要行，退出码由 SYNTH_SERVE_FAILED 决定
@@ -212,7 +241,10 @@ class SynthRepo:
         (self.path / "skill" / "annotation-everything" / "scripts").mkdir(parents=True)
         (self.path / "bin").mkdir(parents=True)
         self.write("bin/uv", UV_STUB, executable=True)
+        self.write("bin/ruff", RUFF_STUB, executable=True)
         if os.name == "nt":
+            self.write("bin/ruff_stub.py", RUFF_STUB)
+            self.write("bin/ruff.cmd", f'@echo off\r\n"{sys.executable}" "%~dp0ruff_stub.py" %*\r\n')
             self.write("bin/uv_stub.py", UV_STUB)
             self.write("bin/uv.cmd", f'@echo off\r\n"{sys.executable}" "%~dp0uv_stub.py" %*\r\n')
         self.write(".gitignore", ".verify/\n__pycache__/\n*.pyc\n*.log\n")
@@ -1588,25 +1620,239 @@ class LintVersionLockTests(unittest.TestCase):
 class LintGroupTests(VerifyEntryTestCase):
     """lint 组的命令启动、执行范围、结果记录与证据复用。"""
 
+    def test_lint_cache_denied_is_not_a_ruff_finding(self):
+        p = self.repo.run_verify(
+            "run", "--group", "lint", "--no-reuse", "--json", extra_env={"SYNTH_UV_CACHE": "denied"}
+        )
+        self.assertEqual(p.returncode, 1, p.stderr)
+        record = json.loads(p.stdout)
+        group = record["groups"][0]
+        self.assertEqual(group["outcome"], "error")
+        self.assertEqual(group["counts"], {"total": 0, "passed": 0, "failed": 0})
+        self.assertFalse(record["result"]["usable_as_evidence"])
+        self.assertEqual([s["status"] for s in group["lint_steps"]], ["blocked", "blocked"])
+        self.assertEqual([s["exit_status"] for s in group["lint_steps"]], [None, None])
+        self.assertEqual([a["exit_status"] for a in group["lint_setup"]], [2, 2])
+        report = self.repo.run_verify("report", "--run", record["run_id"])
+        self.assertEqual(report.returncode, 1)
+        self.assertIn("Ruff 未启动", report.stdout)
+        self.assertNotIn("有用例失败", report.stdout)
+
+    def test_lint_missing_uv_preserves_both_blocked_steps(self):
+        p = self.repo.run_verify("run", "lint", "--no-reuse", "--json", extra_env={"PATH": self.temp.name})
+        self.assertEqual(p.returncode, 1, p.stderr)
+        record = json.loads(p.stdout)
+        group = record["groups"][0]
+        self.assertFalse(record["result"]["usable_as_evidence"])
+        self.assertEqual([a["reason"] for a in group["lint_setup"]], ["uv_missing"])
+        self.assertEqual(group["counts"], {"total": 0, "passed": 0, "failed": 0})
+        self.assertEqual([s["started"] for s in group["lint_steps"]], [False, False])
+        self.assertEqual([s["status"] for s in group["lint_steps"]], ["blocked", "blocked"])
+        self.assertEqual([s["exit_status"] for s in group["lint_steps"]], [None, None])
+        report = self.repo.run_verify("report", "--run", record["run_id"])
+        self.assertEqual(report.returncode, 1)
+        self.assertIn("uv_missing", report.stdout)
+
+    def test_lint_run_rejects_success_with_only_one_step_and_recovers(self):
+        # 只替换合成仓库的子执行器。先取正常记录，再让子进程漏报 format 且退出 0。
+        args = ("run", "lint", "--no-reuse", "--json")
+        baseline = self.repo.run_verify(*args)
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        group = json.loads(baseline.stdout)["groups"][0]
+        partial = {"lint_setup": group["lint_setup"], "lint_steps": group["lint_steps"][:1]}
+        original = (self.repo.path / "verify.py").read_text(encoding="utf-8")
+        self.repo.write("entry.py", original)
+        try:
+            self.repo.write(
+                "verify.py",
+                """import sys
+from pathlib import Path
+import entry
+
+if sys.argv[1:] == ["_lint-runner"]:
+    print(%r)
+    print("2/2 通过")
+    print(%r)
+    sys.exit(0)
+entry.VERIFY_PY = Path(__file__).resolve()
+sys.exit(entry.main())
+"""
+                % (group["lint_steps"][0]["diagnostic"]["section"], "AE-LINT: " + json.dumps(partial)),
+            )
+            failed = self.repo.run_verify(*args)
+            self.assertEqual(failed.returncode, 1, failed.stderr)
+            record = json.loads(failed.stdout)
+            self.assertEqual(record["groups"][0]["outcome"], "error")
+            self.assertFalse(record["result"]["usable_as_evidence"])
+            self.assertIn("AE-LINT-EXEC-01", record["groups"][0]["note"])
+            registry = self.repo.artifact_dir / "runs" / record["run_id"] / "children.json"
+            self.assertEqual(json.loads(registry.read_text(encoding="utf-8"))[0]["exit_status"], 0)
+            report = self.repo.run_verify("report", "--run", record["run_id"])
+            self.assertEqual(report.returncode, 1)
+        finally:
+            self.repo.write("verify.py", original)
+            (self.repo.path / "entry.py").unlink()
+        restored = self.repo.run_verify(*args)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertTrue(json.loads(restored.stdout)["result"]["usable_as_evidence"])
+
+    def test_lint_retries_only_cache_permission_failure_once(self):
+        args = ("run", "--group", "lint", "--no-reuse", "--json")
+        recovered = self.repo.run_verify(*args, extra_env={"SYNTH_UV_CACHE": "once", "UV_CACHE_DIR": "denied"})
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        group = json.loads(recovered.stdout)["groups"][0]
+        self.assertEqual([a["exit_status"] for a in group["lint_setup"]], [2, 0])
+        self.assertEqual(group["lint_setup"][0]["reason"], "cache_denied")
+        self.assertEqual([s["exit_status"] for s in group["lint_steps"]], [0, 0])
+        other = self.repo.run_verify(*args, extra_env={"SYNTH_UV_CACHE": "other"})
+        self.assertEqual(other.returncode, 1)
+        group = json.loads(other.stdout)["groups"][0]
+        self.assertEqual([a["exit_status"] for a in group["lint_setup"]], [2])
+        self.assertEqual(group["counts"]["total"], 0)
+        error = self.repo.run_verify(*args, extra_env={"SYNTH_RUFF_ERROR": "check", "SYNTH_RUFF_FORMAT_FAILED": "1"})
+        self.assertEqual(error.returncode, 1)
+        group = json.loads(error.stdout)["groups"][0]
+        self.assertEqual(len(group["lint_setup"]), 1)
+        self.assertEqual(group["outcome"], "error")
+        self.assertEqual([s["status"] for s in group["lint_steps"]], ["error", "failed"])
+        self.assertEqual(group["counts"], {"total": 2, "passed": 0, "failed": 1})
+
+    def test_lint_rejects_false_tool_success_and_version_drift(self):
+        for fake in ("fake_success", "wrong_version"):
+            with self.subTest(fake=fake):
+                p = self.repo.run_verify(
+                    "run", "--group", "lint", "--no-reuse", "--json", extra_env={"SYNTH_UV_CACHE": fake}
+                )
+                self.assertEqual(p.returncode, 1, p.stdout)
+                group = json.loads(p.stdout)["groups"][0]
+                self.assertEqual([a["reason"] for a in group["lint_setup"]], ["invalid_environment"])
+                self.assertEqual(group["counts"]["total"], 0)
+
+    def test_lint_report_rejects_missing_steps_and_cannot_reuse(self):
+        args = ("run", "--group", "lint", "--phase", "development", "--json")
+        first = self.repo.run_verify(*args)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        for fault in ("missing_format", "wrong_count", "altered_exit"):
+            with self.subTest(fault=fault):
+                record = json.loads(first.stdout)
+                group = record["groups"][0]
+                if fault == "missing_format":
+                    group["lint_steps"].pop()
+                elif fault == "wrong_count":
+                    group["counts"]["total"] = 1
+                else:
+                    group["lint_steps"][0]["exit_status"] = 1
+                self.repo.write(".verify/runs/%s/record.json" % record["run_id"], json.dumps(record))
+                report = self.repo.run_verify("report", "--run", record["run_id"], "--json")
+                self.assertEqual(report.returncode, 1)
+                self.assertFalse(json.loads(report.stdout)["result"]["usable_as_evidence"])
+        fresh = self.repo.run_verify(*args)
+        self.assertEqual(fresh.returncode, 0)
+        self.assertEqual(json.loads(fresh.stdout)["groups"][0]["outcome"], "passed")
+
+    def test_lint_history_separates_legacy_gaps_and_actual_attempts(self):
+        args = ("run", "--group", "lint", "--no-reuse", "--json")
+        legacy = json.loads(self.repo.run_verify(*args).stdout)
+        legacy["wrapper_version"] = legacy["wrapper"]["version"] = 2
+        legacy["groups"][0].pop("lint_steps")
+        legacy["groups"][0].pop("lint_setup")
+        path = self.repo.write(".verify/runs/%s/record.json" % legacy["run_id"], json.dumps(legacy))
+        original = path.read_bytes()
+        report = self.repo.run_verify("report", "--run", legacy["run_id"])
+        self.assertEqual(report.returncode, 0, report.stdout)
+        self.assertIn("分步结果未知", report.stdout)
+        old = self.repo.run_verify("report", "--efficiency", "--json")
+        stats = json.loads(old.stdout)["metrics"]["lint_steps"]
+        for counts in stats.values():
+            self.assertEqual(counts["unknown"], 1)
+            self.assertIsNone(counts["failed"])
+            self.assertIsNone(counts["executed"])
+            self.assertIsNone(counts["execution_rate"])
+            self.assertIsNone(counts["execution_seconds"])
+        self.assertIn("无法统计", self.repo.run_verify("report", "--efficiency").stdout)
+        for env in ({"SYNTH_UV_CACHE": "denied"}, {"SYNTH_RUFF_CHECK_FAILED": "1"}):
+            self.assertEqual(self.repo.run_verify(*args, extra_env=env).returncode, 1)
+        history = self.repo.run_verify("report", "--efficiency", "--json")
+        self.assertEqual(history.returncode, 0, history.stdout)
+        stats = json.loads(history.stdout)["metrics"]["lint_steps"]
+        self.assertEqual(
+            {k: stats["check"][k] for k in ("executed", "failed", "passed", "error", "blocked", "unknown")},
+            {"executed": 1, "failed": 1, "passed": 0, "error": 0, "blocked": 1, "unknown": 1},
+        )
+        self.assertEqual(stats["format"]["passed"], 1)
+        self.assertEqual(stats["format"]["failed"], 0)
+        for counts in stats.values():
+            self.assertEqual(counts["execution_rate"], 0.5)
+            self.assertGreaterEqual(counts["execution_seconds"], 0)
+        self.assertEqual(path.read_bytes(), original)
+        with (self.repo.artifact_dir / "index.jsonl").open("a", encoding="utf-8") as index:
+            index.write(json.dumps({"run_id": "missing-sample"}) + "\n")
+        missing = self.repo.run_verify("report", "--efficiency", "--json")
+        self.assertEqual(missing.returncode, 1)
+        self.assertTrue(any("运行目录缺失" in gap["reason"] for gap in json.loads(missing.stdout)["gaps"]))
+
+    def test_lint_timeout_and_mixed_failure_preserve_actual_steps(self):
+        import contextlib
+        import io
+        from unittest import mock
+        import verify
+
+        cache_denied = subprocess.CompletedProcess(
+            [], 2, stderr=b"error: Failed to initialize cache at <cache>\nPermission denied (os error 13)"
+        )
+        setup = subprocess.CompletedProcess([], 0, stdout=json.dumps([verify.RUFF_VERSION, str(ROOT / "ruff")]))
+        scenarios = [
+            ([cache_denied, subprocess.TimeoutExpired("uv", 15)], ["blocked", "blocked"], [None, None]),
+            ([setup, subprocess.CompletedProcess([], 1), FileNotFoundError()], ["failed", "blocked"], [1, None]),
+        ]
+        for effects, statuses, codes in scenarios:
+            output = io.StringIO()
+            with (
+                self.subTest(statuses=statuses),
+                mock.patch.object(verify.subprocess, "run", side_effect=effects) as launch,
+                contextlib.redirect_stdout(output),
+                contextlib.redirect_stderr(output),
+            ):
+                self.assertEqual(verify.cmd_lint_runner([]), 1)
+                self.assertEqual(launch.call_count, len(effects))
+                result = verify.lint_evidence(output.getvalue())
+                self.assertEqual([s["status"] for s in result["lint_steps"]], statuses)
+                self.assertEqual([s["exit_status"] for s in result["lint_steps"]], codes)
+                if effects[0] is cache_denied:
+                    self.assertEqual(launch.call_args.kwargs["timeout"], 15)
+                    self.assertEqual(result["lint_setup"][1]["reason"], "setup_timeout")
+
     def test_lint_runner_launches_resolved_windows_uv_cmd(self):
         import unittest.mock as mock
         import verify
 
         shim = r"C:\synth tools\uv.cmd"
+        ruff = str(ROOT / "ruff.exe")
+        setup = subprocess.CompletedProcess([], 0, stdout=json.dumps([verify.RUFF_VERSION, ruff]))
+        ok = subprocess.CompletedProcess([], 0)
         with (
             mock.patch.object(verify.os, "name", "nt"),
             mock.patch.object(verify.shutil, "which", return_value=shim),
-            mock.patch.object(verify.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as launch,
+            mock.patch.object(verify.subprocess, "run", side_effect=[setup, ok, ok]) as launch,
         ):
             self.assertEqual(verify.cmd_lint_runner([]), 0)
-        self.assertEqual(len(launch.call_args_list), 2)
         self.assertEqual(
-            launch.call_args_list[0].args[0],
-            [shim, "tool", "run", "--from", "ruff==" + verify.RUFF_VERSION, "ruff", "check", "."],
-        )
-        self.assertEqual(
-            launch.call_args_list[1].args[0],
-            [shim, "tool", "run", "--from", "ruff==" + verify.RUFF_VERSION, "ruff", "format", "--check", "."],
+            [call.args[0] for call in launch.call_args_list],
+            [
+                [
+                    shim,
+                    "tool",
+                    "run",
+                    "--from",
+                    "ruff==" + verify.RUFF_VERSION,
+                    "python",
+                    "-I",
+                    "-c",
+                    verify.RUFF_PROBE,
+                ],
+                [ruff, "check", "."],
+                [ruff, "format", "--check", "."],
+            ],
         )
 
     def test_lint_group_run_records_contract_for_pass_and_fail_paths(self):
@@ -1698,11 +1944,24 @@ class LintGroupTests(VerifyEntryTestCase):
                 self.assertEqual(group["granularity"], "group")
                 self.assertIsNone(group["scenarios"], "非浏览器组不留场景字段")
                 self.assertEqual(group["counts"], expected_counts)
+                self.assertEqual(len(group["lint_setup"]), 1)
+                self.assertEqual(
+                    [(s["name"], s["exit_status"]) for s in group["lint_steps"]],
+                    [
+                        ("check", int(extra_env.get("SYNTH_RUFF_CHECK_FAILED", 0))),
+                        ("format", int(extra_env.get("SYNTH_RUFF_FORMAT_FAILED", 0))),
+                    ],
+                )
+                self.assertTrue(all(s["seconds"] >= 0 for s in group["lint_steps"]))
                 self.assertEqual(record["result"]["counts"]["checks"], 2)
                 self.assertEqual(record["result"]["usable_as_evidence"], expected_usable)
                 log = (self.repo.artifact_dir / "runs" / self.repo.latest_run_id() / "lint.log").read_text(
                     encoding="utf-8"
                 )
+                for step in group["lint_steps"]:
+                    self.assertIs(step["started"], True)
+                    self.assertEqual(step["diagnostic"]["log"], "lint.log")
+                    self.assertIn(step["diagnostic"]["section"], log)
                 for fragment in expected_in:
                     self.assertIn(fragment, log, f"{label} 日志应包含 {fragment!r}")
                 for fragment in expected_not_in:
@@ -1721,9 +1980,15 @@ class LintGroupTests(VerifyEntryTestCase):
                 }
             ),
         )
-        plan = self.repo.run_verify("plan", "--group", "lint", "--json")
+        plan = self.repo.run_verify("plan", "--group", "lint", "--phase", "development", "--json")
         self.assertEqual(plan.returncode, 0, plan.stderr)
-        self.assertEqual(json.loads(plan.stdout)["selected"], ["unit", "serve-check", "browser", "lint"])
+        planned = json.loads(plan.stdout)
+        self.assertEqual(planned["selected"], ["unit", "serve-check", "browser", "lint"])
+        self.assertGreaterEqual(planned["plan_seconds"], 0)
+        self.assertTrue(planned["selection"]["policy_guard"]["active"])
+        text = self.repo.run_verify("plan", "--group", "lint", "--phase", "development")
+        self.assertIn("PR review", text.stdout)
+        self.assertFalse((self.repo.artifact_dir / "runs").exists())
         result = self.repo.run_verify("run", "--group", "lint", "--json", extra_env={"SYNTH_RUFF_FAILED": "1"})
         self.assertEqual(result.returncode, 1, result.stderr)
         outcomes = {group["name"]: group["outcome"] for group in json.loads(result.stdout)["groups"]}

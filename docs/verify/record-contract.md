@@ -2,7 +2,7 @@
 
 `verify.py` 是仓库的统一验证入口：`plan` 解释将执行什么，`run` 执行并留下结构化记录，`report` 只读已有结果。这份文档固定记录的结构、字段语义和必填 / 可空规则。后续子项（B–H）在同一个 schema 上追加字段，不重新定义已有字段的含义。
 
-当前记录 schema：`ae-verify-run/1`；`verify.py` 入口版本为 2。入口版本随执行策略演进，schema 仅在删字段或改变已有字段含义时升级；兼容的追加字段沿用当前 schema。schema 字符串进入记录，`report` 对不支持的 schema 明确报错，不静默按新结构读取。
+当前记录 schema：`ae-verify-run/1`；`verify.py` 入口版本为 3。入口版本随执行策略演进，schema 仅在删字段或改变已有字段含义时升级；兼容的追加字段沿用当前 schema。schema 字符串进入记录，`report` 对不支持的 schema 明确报错，不静默按新结构读取。
 
 ## 落点与文件
 
@@ -114,6 +114,24 @@
 | `result.summary` | 字符串 | 是 | 一行中文摘要 |
 | `result.usable_as_evidence` | 布尔 | 是 | 能否作为通过证据，见「证据可用性」 |
 | `result.notes` | 数组 | 是 | 需要人看的说明 |
+
+#### Lint 分步证据（AE-LINT-EXEC-01）
+
+`plan --json` 中的 `plan_seconds` 是计算计划的单调时钟耗时，独立于 `run`。计划只列出 lint 时才执行开发阶段的检查。效率守卫扩项时保留 `selected` 和 `selection.policy_guard.reason`，交审查者补验。
+
+入口 v3 的 `lint` 组保留 `counter=log`、`granularity=group` 和组退出码。执行器先用 uv 解析锁定版本的环境，校验版本并直接启动其中的 Ruff。两个进程的退出码分别记录。日志末行 `AE-LINT: <JSON>` 提供下列增量字段，原始诊断按步骤保存在 `lint.log`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `groups[].lint_setup[]` | 每次工具准备的 `exit_status`、`seconds` 和失败时的 `reason`。仅首次 `cache_denied` 可在临时缓存重试一次，重试超时记为 `setup_timeout` |
+| `groups[].lint_steps[]` | 顺序固定为 `check` 和 `format`。每步记录 `name`、`started`、`status`、原始 `exit_status`、`seconds` 和诊断定位 `diagnostic.log`、`diagnostic.section`。未启动时退出码为空，另记 `reason` |
+| `groups[].counts` | `total` 只计 Ruff 实际启动数。退出 0 计 `passed`，退出 1 计 `failed`。其余退出码记步骤 `error`，未启动记 `blocked`。两者均不计为源码违规 |
+
+要求两步均通过，且满足原有输入与证据资格要求。缺少 uv 时由 lint 执行器记录 `uv_missing`，两步均为受阻。工具受阻、异常或步骤证据缺失时组结论为 `error`，规则命中为 `failed`。两类均返回 1，混合情形逐步保留原因。中断和整组超时沿用原优先级。
+
+`report` 对照已校验的日志和记录，缺步、退出码冲突或分组计数不一致会取消证据资格。入口 v1、v2 保留原组结论，分步未知，不跨版本复用。`report --efficiency --json` 的 `metrics.lint_steps` 分别统计实际执行、通过、违规、异常、受阻和未知。引用不计为执行，缺目录进入 `gaps`。若某步的样本全部未知，除未知数外的计数均为空，不能推断零失败。
+
+#### 其他验证组
 
 组记录里 `counter` 标明计数方式：`unittest` 表示按用例计数，`log` 表示从日志末尾的「N/M 通过」摘要行计数，`composite` 表示展开组。`granularity` 标明计时粒度：`case`、`group` 或 `scenario`。浏览器组（`counter=log`）的子进程在「N/M 通过」摘要后输出一行 `AE-SCENARIOS: <JSON>` 场景执行清单；入口解析该行并填进 `groups[].scenarios`，每项含 `id`（注册表稳定场景 ID）、`status`（`passed` / `failed` / `error` / `interrupted` / `not_run`）、`checks`（`total` / `passed` / `failed`）、`started_at`、`ended_at`、`seconds`，场景出错时另带 `message`；`granularity` 相应从 `group` 细化为 `scenario`。`not_run` 表示因提前停止（如中断）没有执行的场景，不算通过。日志里没有该行时保持空列表与整组粒度，兼容不带场景清单的旧输出。场景注册表与选择见 `docs/verify/browser-scenarios.md`。
 

@@ -25,6 +25,7 @@ python3 verify.py report --efficiency --events <事件清单>     # 读取既有
 | `verification_interval_union_seconds` | 各次验证从入队到结束的区间并集，含排队与收尾；不包含思考和开发时间 |
 | `queue_seconds` / `lock_wait_seconds` / `cleanup_seconds` | 入口规划排队、资源锁等待、登记进程清理，分别展示；不把锁等待当测试性能回退 |
 | `first_related_feedback_seconds` | 开发阶段首个实际执行组完成的时间；新记录采用单调时钟，旧记录按已有时长估算并标注 `precision=estimated`，不会超过已有验证窗口；后续浏览器门禁仍须另行完成 |
+| `lint_steps.check` / `lint_steps.format` | 分列实际执行、通过、违规、运行异常、受阻与未知。`execution_rate` 为实际执行数除以实际执行与确认受阻之和，引用和未知不参与。没有已知样本时比率为空。`execution_seconds` 只累计已启动步骤的执行耗时，未启动时为空，工具准备和等待分列在原记录。跨环境汇总只供盘点，性能比较仍按下文比较键分组 |
 | `actual_duplicate_executions` | 同输入、同环境、同集合的重复成功执行；可能是必要平台门禁、宿主状态或独立疑点，报告不自动消除 |
 | `evidence_references` | `reused` 组的引用次数；不增加新执行数或通过数 |
 | `outcomes` / `skipped_cases` | 原始失败、取消、中断、超时、跳过等状态保留，失败后成功只标偶发失败候选 |

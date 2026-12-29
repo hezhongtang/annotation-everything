@@ -272,6 +272,7 @@ def build_summary(roots, loader, now=None, events=None):
         "lock_wait_seconds": 0.0,
         "cleanup_seconds": 0.0,
         "evidence_references": 0,
+        "lint_steps": {},
         "actual_duplicate_executions": 0,
         "first_related_feedback_seconds": [],
         "outcomes": {},
@@ -306,6 +307,21 @@ def build_summary(roots, loader, now=None, events=None):
             if group.get("outcome") == "reused":
                 metrics["evidence_references"] += 1
                 continue
+            if group.get("name") == "lint":
+                # 无法校验或旧记录只知道整组结果。沿用历史缺口，不反推分步通过数。
+                steps = group.get("lint_steps") or []
+                known = (
+                    group.get("started_at") and not entry["problems"] and record.get("wrapper_version") not in (1, 2)
+                )
+                for i, name in enumerate(("check", "format")):
+                    counts = metrics["lint_steps"].setdefault(
+                        name, dict(executed=0, passed=0, failed=0, error=0, blocked=0, unknown=0, execution_seconds=0.0)
+                    )
+                    status = steps[i]["status"] if known and len(steps) == 2 else "unknown"
+                    counts[status] += 1
+                    if status in ("passed", "failed", "error"):
+                        counts["executed"] += 1
+                        counts["execution_seconds"] += steps[i]["seconds"]
             seconds = number((group.get("timing") or {}).get("child_seconds"), default=None)
             started = instant(group.get("started_at"))
             if started is not None and seconds:
@@ -464,6 +480,14 @@ def build_summary(roots, loader, now=None, events=None):
     metrics["execution_union_seconds"] = union_seconds(intervals)
     metrics["verification_interval_union_seconds"] = union_seconds(verification_intervals)
     metrics["outcomes"] = dict(sorted(outcomes.items()))
+    for counts in metrics["lint_steps"].values():
+        known = counts["executed"] + counts["blocked"]
+        counts["execution_rate"] = round(counts["executed"] / known, 6) if known else None
+        counts["execution_seconds"] = round(counts["execution_seconds"], 6) if counts["executed"] else None
+        if not known:
+            for key in counts:
+                if key != "unknown":
+                    counts[key] = None
     for key, value in list(metrics.items()):
         if isinstance(value, float):
             metrics[key] = round(value, 6)
@@ -972,6 +996,17 @@ def render(summary):
         "区间并集按记录估算并限制在验证窗口内；原始累计执行不裁剪（interval_precision=estimated）",
         summary["comparison_note"],
     ]
+    for name, counts in metrics.get("lint_steps", {}).items():
+        if counts["executed"] is None:
+            lines.append("Ruff %s 全部 %d 条分步结果未知，无法统计执行与违规数" % (name, counts["unknown"]))
+            continue
+        seconds = counts["execution_seconds"]
+        lines.append(
+            "Ruff {name} 已知执行 {executed}（{execution_rate:.1%}），通过 {passed}，违规 {failed}，"
+            "异常 {error}，受阻 {blocked}，另有 {unknown} 条未知。{duration}".format(
+                name=name, duration="累计执行 %.3f 秒" % seconds if seconds is not None else "未启动", **counts
+            )
+        )
     for bucket in summary["comparison_groups"]:
         lines.append(
             "  %s %s：n=%d，原始秒数=%s，中位数=%s；%s"

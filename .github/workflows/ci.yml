@@ -66,7 +66,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # lint 组经 uv tool run --from ruff==0.17.5 依次执行 ruff check . 和 ruff format --check .，uv 在此提供
+      # uv 准备锁定的 ruff==0.17.5 环境，执行器分别记录静态和格式检查。
       - uses: astral-sh/setup-uv@v5
       - name: Lint 静态检查（统一验证入口）
         run: |
@@ -87,3 +87,16 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+      - name: Lint 分步摘要
+        if: always()
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          status=0
+          {
+            printf '源提交 `%s`，检出提交 `%s`\n\n' "$SOURCE_SHA" "$GITHUB_SHA"
+            echo '```text'
+            python3 verify.py report --latest || status=$?
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
