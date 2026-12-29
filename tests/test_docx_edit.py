@@ -60,11 +60,14 @@ class WritebackTests(unittest.TestCase):
         self.review.mkdir()
         self.source = self.root / "synthetic.docx"
 
-    def document(self, inner=None, *, raw=None, extra=None):
+    def package_document(self, inner=None, *, raw=None, extra=None):
         raw = raw if raw is not None else ms.body_xml(inner or para("甲乙丙"))
         ms.package(self.source, raw, extra=extra)
         self.original = self.source.read_bytes()
         self.fp = hashlib.sha256(self.original).hexdigest()
+
+    def document(self, inner=None, *, raw=None, extra=None):
+        self.package_document(inner, raw=raw, extra=extra)
         self.manifest = {
             "format": {"report": "docx", "version": 1},
             "sources": {"report": "../synthetic.docx"},
@@ -576,11 +579,24 @@ class WritebackTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), self.original + b"external change")
         self.assertEqual(next((self.review / ".snapshots").rglob("*.docx")).read_bytes(), self.original)
 
+    def test_writeback_stub_does_not_authorize_overwriting_a_manifest(self):
+        self.document()
+        manifest = self.review / "review.json"
+        before = manifest.read_bytes()
+        with self.assertRaisesRegex(build_viewer.BuildError, "review.json"):
+            build_viewer.build(self.source, None, self.review, no_scan_skills=True)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertFalse((self.review / "index.html").exists())
+        self.assertEqual(self.source.read_bytes(), self.original)
+
     def test_binary_snapshot_and_page_diff_work_after_writeback(self):
-        self.document(para("甲乙丙") + para("甲乙丙", "0000000B"))
+        # 从空目录走真实首建，写回单测用的简化清单没有审阅身份。
+        self.package_document(para("甲乙丙") + para("甲乙丙", "0000000B"))
         args = [str(self.review), "--no-scan-skills", "--locale", "zh-CN"]
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(build_viewer.main(["--report", str(self.source), "--out", *args]), 0)
+        original_id = json.loads((self.review / "review.json").read_text(encoding="utf-8"))["reviewId"]
+        self.assertTrue(original_id)
         selected = self.note()
         pending = self.note(after="未选", n=1, pid="0000000B")
         notes_cli.snapshot(self.review, {"seq": 1, "target": "review"}, "base")
@@ -603,6 +619,7 @@ class WritebackTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(build_viewer.main(["--rebuild", *args]), 0)
         manifest = json.loads((self.review / "review.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["reviewId"], original_id)
         fp = hashlib.sha256(written).hexdigest()
         self.assertEqual(manifest["docx"]["fingerprint"], fp)
         self.assertEqual(manifest["docx"]["pagination"], "estimated")
