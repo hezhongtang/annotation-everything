@@ -66,6 +66,22 @@ def source_hashes(record: dict, root: Path) -> dict:
     return hashes
 
 
+def required_files(record):
+    """按文件保留已确认的必需清单与逐份实机要求，兼容旧记录的 required 声明。"""
+    required = {}
+    for key, rows in (
+        ("request", record.get("request", {}).get("deliverables")),
+        ("actual", record.get("deliverables")),
+    ):
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or (key == "actual" and row.get("required") is not True):
+                continue
+            name = row.get("file") or row.get("requestedFile")
+            if isinstance(name, str) and name.strip():
+                required[name] = required.get(name, False) or row.get("requirePowerpoint") is True
+    return required
+
+
 def snapshot(record, doc, pages, report_sha, script_sha, sources):
     # 页外的样式、脚本、页序变动无法只归到一个稳定键，须保留全局影响。
     frame = []
@@ -86,6 +102,9 @@ def snapshot(record, doc, pages, report_sha, script_sha, sources):
             for i, item in enumerate(record["findings"])
         },
     }
+    required = required_files(record)
+    if required:
+        current["requiredFiles"] = required
     return {**current, "fingerprint": digest(current)}
 
 
@@ -93,6 +112,13 @@ def valid_snapshot(value):
     if not isinstance(value, dict):
         return False
     fields = ("report", "script", "frame", "sources", "pages", "findings")
+    if "requiredFiles" in value:
+        required = value["requiredFiles"]
+        if not isinstance(required, dict) or not all(
+            name.strip() and isinstance(v, bool) for name, v in required.items()
+        ):
+            return False
+        fields += ("requiredFiles",)
     if not all(key in value for key in fields) or value.get("fingerprint") != digest({k: value[k] for k in fields}):
         return False
     return all(isinstance(value[k], dict) for k in ("sources", "pages", "findings")) and all(
