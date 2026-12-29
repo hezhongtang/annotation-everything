@@ -16,6 +16,7 @@
                由 uv 解析一次锁定环境，直接启动两步，等价命令如下
                1. uv tool run --from ruff==0.17.5 ruff check .
                2. uv tool run --from ruff==0.17.5 ruff format --check .
+  text-trial   受控文本只读试行  python3 verify_text.py
   all          完整验收       unit + serve-check + browser
 
 行为：
@@ -623,6 +624,14 @@ def build_groups(selectors: Optional[list] = None) -> dict:
             argv=[sys.executable, str(VERIFY_PY), "_lint-runner"],
             counter="log",
             requires=("uv",),
+        ),
+        "text-trial": Group(
+            name="text-trial",
+            title="受控文本只读试行",
+            purpose="检查 Git 跟踪的受控文本，试行发现与正式门禁分开。工具受阻保留未完成。",
+            equivalent="python3 verify_text.py",
+            argv=[sys.executable, "verify_text.py"],
+            counter="log",
         ),
     }
     groups["all"] = Group(
@@ -1714,6 +1723,9 @@ def _execute_group_body(group: Group, ctx: RunContext, lock_fds: tuple = ()) -> 
         if group.counter == "unittest":
             child_argv += ["--cases-out", str(cases_path), "--run-id", ctx.run_id]
 
+        if group.name == "text-trial":
+            child_argv += [str(ctx.run_dir)]
+
         interrupted_signum = None
         with open(log_path, "w", encoding="utf-8") as log_fh:
             proc, reader, registry_entry, job_handle = None, None, None, None
@@ -1856,6 +1868,8 @@ def _execute_group_body(group: Group, ctx: RunContext, lock_fds: tuple = ()) -> 
         if interrupted_signum is not None:
             outcome, exit_status = INTERRUPTED, EXIT_INTERRUPTED_BASE + interrupted_signum
         note = evidence_missing
+        if group.name == "text-trial" and note is None:
+            note = next((line for line in log_text.splitlines() if line.startswith("text-trial.json ")), None)
         if interrupted_signum is not None and evidence_missing is not None:
             note = "本组没有拿到执行结果；%s" % evidence_missing
         if timed_out:
@@ -2798,6 +2812,10 @@ def fill_evidence(record: dict, ctx: RunContext) -> None:
         else:
             logs.append({"group": group["name"], "path": log_path.name, "missing": True})
             integrity = "degraded"
+        if group["name"] == "text-trial":
+            group["trial_sha256"] = digest_file(ctx.run_dir / "text-trial.json")
+            if not group["trial_sha256"]:
+                integrity = "degraded"
         if group.get("counter") == "unittest":
             cases_path = ctx.run_dir / ("%s.cases.json" % group["name"])
             if cases_path.is_file():
@@ -2834,6 +2852,8 @@ def cmd_run(args) -> int:
         record = build_record(args, groups, selected)
         record["result"]["notes"].append("效率守卫扩大实际执行范围到 %s：%s" % ("、".join(selected), guard["reason"]))
         args.no_reuse = True
+    if selected == ["text-trial"]:
+        args.no_reuse = True  # 试行要重新实测，历史记录没有逐文件的覆盖证明
     exempt = () if args.no_reuse else doc_pr_exempt_groups(args.phase, record["context"]["selection"])
     applicable = [name for name in selected if name not in exempt]
     if len(applicable) < len(selected):
@@ -3306,6 +3326,9 @@ def validate_local_evidence(record: dict, run_dir: Path) -> list:
             problems.append("实际分组 child_seconds 缺失或不是有限非负时长")
         if not isinstance(group.get("name"), str) or group["name"] not in located_groups:
             problems.append("实际分组缺少本地日志证据")
+        if group.get("name") == "text-trial":
+            if not group.get("trial_sha256") or digest_file(run_dir / "text-trial.json") != group["trial_sha256"]:
+                problems.append("试行清单 text-trial.json 缺失或摘要不符")
         if group.get("name") == "lint" and record.get("wrapper_version") not in (1, 2):
             if not lint_log or any(group.get(key) != value for key, value in lint_log.items()):
                 problems.append("AE-LINT-EXEC-01 缺少 Ruff 两步证据或与日志不一致")

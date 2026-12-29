@@ -1,0 +1,19 @@
+{
+  "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+  "NOTICE": "25409704048970e9960992a868c2eb10baf0952b9960011bed92c401b710ac43",
+  "docs/verify/samples/browser-waits.json": "12b0440886d28c0eb4e423b26b8fb70c8929f1cce81fa9ece2cabe80dac1f004",
+  "docs/verify/samples/efficiency-acceptance.json": "04b5c4d06a6096ee91c4623624f931bd383d0460b0fe61b7615f803230162512",
+  "docs/verify/samples/final-efficiency-acceptance.json": "368e7510f4d9ae98329111197e9428e1fd22f16452a95ccca6faa569d2e08861",
+  "docs/verify/samples/run-ci-sample.json": "2139b7c33ef29937e2c215d48ad8c0945c2112a008e7f857ec371e5da2639592",
+  "docs/verify/samples/run-pr-sample.json": "84bd60cb38b17e948938ab4082c44438c40465a9f6f5e15830d92b375f4dbf61",
+  "fixtures/show-baseline/en.txt": "27cb2b846cca32fc906efc6f13fb52f35981f76586ed2610d20c16890389190b",
+  "fixtures/show-baseline/zh-CN.txt": "f97957c53bb65a6ac752b08b4eb93bbfdd7c9f4fef7f913be6a5ba497d637ed2",
+  "skill/annotation-everything/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+  "skill/annotation-everything/NOTICE": "25409704048970e9960992a868c2eb10baf0952b9960011bed92c401b710ac43",
+  "skill/annotation-everything/evals/apply-notes-and-resolve/files/review/index.html": "b409f4f342d8d0706301721f17dddf39fece89dd7e4ad5df9639b520ab926bad",
+  "skill/annotation-everything/evals/apply-notes-and-resolve/files/review/notes.json": "5f4abcdd20687e228514a10c414757505468e32fb9ec4aa63c37957add85c7d1",
+  "skill/annotation-everything/evals/apply-notes-and-resolve/files/review/notes.jsonl": "4465538cd90b27db0b59baf8c8c40f5b49127e714dd7c8cc0b9cb9c75a2af4ce",
+  "skill/annotation-everything/evals/apply-notes-and-resolve/files/review/review.json": "e3203083ca425917787d54a65a1705ce7ea8a01c4723fb326cbe9384084d5609",
+  "skill/annotation-everything/evals/import-pasted-notes/files/review/index.html": "6fc85ff88cccbf84271e89d55caad3d4970d36cbcc2f3ea72610935c1f6a9fa6",
+  "skill/annotation-everything/evals/import-pasted-notes/files/review/review.json": "57d858aff82547822a0eed6fae0cc258bc17829b67428c6bd1fc18902486fb53"
+}

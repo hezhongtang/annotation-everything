@@ -364,11 +364,57 @@ class VerifyEntryTestCase(unittest.TestCase):
         self.repo.write("tests/test_synth.py", body)
 
 
+class TextTrialEntryTests(VerifyEntryTestCase):
+    def test_trial_diagnostics_and_tool_outage_leave_formal_groups_independent(self):
+        for rel in ("verify_text.py", "fixtures/verify-text-bytes.json"):
+            self.repo.write(rel, (ROOT / rel).read_text(encoding="utf-8"))
+        self.repo.write("bin/.gitignore", "*\n")  # 合成工具不属于待检源码
+        self.repo.write("README.md", "synthetic_warning")
+        self.repo.write(
+            "verify_text_web.py",
+            """
+VERSION = "example-1"
+KINDS = {"markdown"}
+def check(path, text, files, root):
+    yield dict(rule="web.sample", line=1, severity="warning", message="示例提示")
+""",
+        )
+        self.repo.write(
+            "bin/ruff",
+            RUFF_STUB.replace("sys.exit(64)", 'if "--output-format=json" in args: print("[]")'),
+            executable=True,
+        )
+        self.repo.git("add", "verify_text_web.py")
+        for unavailable in (False, True):
+            with self.subTest(unavailable=unavailable):
+                extra = {"SYNTH_UV_CACHE": "other"} if unavailable else {}
+                trial = self.repo.run_verify("run", "text-trial", "--phase", "ci", extra_env=extra)
+                folder = self.repo.artifact_dir / "runs" / self.repo.latest_run_id()
+                self.assertEqual(trial.returncode, int(unavailable), trial.stdout + trial.stderr)
+                report = json.loads((folder / "text-trial.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["complete"], not unavailable)
+                self.assertTrue(any(i["rule"] == "text.final-newline" for i in report["issues"]))
+                self.assertTrue(
+                    any(i["rule"] == "web.sample" and i["version"] == "example-1" for i in report["issues"])
+                )
+                self.assertNotIn("synthetic_warning", json.dumps(report))
+                self.assertIn("text-trial.json", self.repo.run_verify("report", "--latest").stdout)
+                if not unavailable:
+                    (folder / "text-trial.json").write_text("{}", encoding="utf-8")
+                    stale = self.repo.run_verify("report", "--latest")
+                    self.assertNotEqual(stale.returncode, 0)
+                    self.assertIn("试行清单", stale.stdout)
+        formal = self.repo.run_verify("run", "lint", "--phase", "ci")
+        self.assertEqual(formal.returncode, 0, formal.stdout + formal.stderr)
+        for name in ("ci.yml", "release.yml"):
+            self.assertNotIn("text-trial", (ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+
+
 class PlanTests(VerifyEntryTestCase):
     def test_plan_explains_every_group_and_command_without_running_tests(self):
         p = self.repo.run_verify("plan")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        for name in ("unit", "unit-related", "browser", "serve-check", "lint", "all"):
+        for name in ("unit", "unit-related", "browser", "serve-check", "lint", "text-trial", "all"):
             self.assertIn(name, p.stdout, f"plan 说明 {name}")
         self.assertIn("python3 -m unittest discover tests", p.stdout, "说明完整单元的等价命令")
         self.assertIn(
@@ -399,7 +445,7 @@ class PlanTests(VerifyEntryTestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         plan = json.loads(p.stdout)
         names = [group["name"] for group in plan["groups"]]
-        self.assertEqual(names, ["unit", "unit-related", "browser", "serve-check", "lint", "all"])
+        self.assertEqual(names, ["unit", "unit-related", "browser", "serve-check", "lint", "text-trial", "all"])
         unit = plan["groups"][0]
         self.assertEqual(unit["counter"], "unittest")
         self.assertEqual(unit["granularity"], "case")
