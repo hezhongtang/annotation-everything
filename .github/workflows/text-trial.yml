@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         continue-on-error: true
@@ -32,6 +33,12 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
+      - name: 准备配置与脚本试行工具
+        continue-on-error: true
+        run: |
+          python3 -m pip install --only-binary=:all: PyYAML==6.0.3 shellcheck-py==0.11.0.1
+          GOBIN="$RUNNER_TEMP/actionlint-bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$RUNNER_TEMP/actionlint-bin" >> "$GITHUB_PATH"
       - name: 独立试行，不参与正式 CI 或发布
         id: trial
         continue-on-error: true

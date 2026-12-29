@@ -375,9 +375,9 @@ def _basic(kind, text):
         except ET.ParseError as e:
             yield _issue("xml.parse", "修复 XML 标签或命名空间", e.position[0])
     if kind in ("json", "jsonl"):
-        for line, item in enumerate(text.splitlines() if kind == "jsonl" else [text], 1):
+        for line, item in enumerate(text.removesuffix("\n").split("\n") if kind == "jsonl" else [text], 1):
             try:
-                json.loads(item)
+                json.loads(item, object_pairs_hook=list, parse_float=str)
             except json.JSONDecodeError as e:
                 yield _issue("json.parse", "修复结构，事件按原有顺序逐行核实", line + e.lineno - 1)
 
