@@ -114,8 +114,8 @@
     {
       "path": "tests/test_ae_cli.py",
       "function": "snapshot",
-      "source_sha256": "5e73365a58227a7655195ec4cdfc46d0f84e8a862a2c8be489a01fedbfc1daa9",
-      "basis": "仅对本用例临时技能安装目录或合成用户目录计算快照，不读取真实仓库说明文档。"
+      "source_sha256": "cd57daf2e55f22291740ade36b110fcd71e8edc7f01fa3c7dbaca13174505348",
+      "basis": "仅对本用例临时技能安装目录或合成用户目录计算快照（排除不随安装分发的顶层 evals/），不读取真实仓库说明文档。"
     },
     {
       "path": "tests/test_ae_repair.py",
@@ -126,8 +126,8 @@
     {
       "path": "tests/test_ae_target.py",
       "function": "snapshot",
-      "source_sha256": "1bea2e9238d11a3544264e18d7ce1c551e6a4797da4f40acaa4ceca70a7a4493",
-      "basis": "仅对本用例临时技能安装目录或合成用户目录计算快照，不读取真实仓库说明文档。"
+      "source_sha256": "c36e57a98bfe90162bf08ec8c7dc3175661f7c8708a4cf0560bdd98d50418458",
+      "basis": "仅对本用例临时技能安装目录或合成用户目录计算快照（排除不随安装分发的顶层 evals/），不读取真实仓库说明文档。"
     },
     {
       "path": "tests/test_ae_uninstall.py",
