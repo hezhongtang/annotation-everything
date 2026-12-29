@@ -67,7 +67,7 @@ python3 verify.py run --group all --phase pr # 用户发起 PR review 后：完�
 python3 verify.py report --latest           # 读最近一次记录，不启动测试
 ```
 
-纯文档 PR 仍运行同一条门禁命令。允许列表、核实依据和边界见 [selection-strategy.md](selection-strategy.md#文档允许列表核实策略-v11issue-117)；`report --latest` 显示不适用原因与 CI 责任。文档门禁记录不作为产品测试复用来源。
+纯文档 PR 仍运行同一条门禁命令。允许列表、核实依据和边界见 [selection-strategy.md](selection-strategy.md#文档允许列表核实)；`report --latest` 显示不适用原因与 CI 责任。文档门禁记录不作为产品测试复用来源。
 
 `run` 支持 `--json`：stdout 只输出记录 JSON，子进程输出改走 stderr，方便脚本消费。
 
@@ -126,6 +126,20 @@ python3 verify.py run --group browser --timeout 300
 
 `--timeout 60` 限制该组的执行时间，不代表整次调用连同排队一定在 60 秒内结束。快速阶段选择无宿主资源锁的逻辑用例；若需资源敏感验证，移交 PR review，继续遵守既有互斥协议。
 
+## 如何核对待合并的版本
+
+在已更新的 PR 分支上，审查者用同一条命令的 `plan` 和 `run` 对照范围。计划不执行检查。需要独立复测就给两条命令都加 `--no-reuse`。另存记录时两条命令都指定同一个 `--out-dir`，使效率守卫来源一致。
+
+```bash
+python3 verify.py plan --group all --phase pr --json
+python3 verify.py run --group all --phase pr --pr 50
+python3 verify.py report --run <ID> --gate pr
+```
+
+普通 `report` 便于回看历史。加 `--gate pr` 时，入口会核对当前干净检出的提交、输入指纹、24 小时保鲜窗口和本地验收范围。文档豁免还会按当前默认基线与效率守卫重新核对。过期、缺组、缺场景或版本不符时返回 1。请保留原记录，切换到待合并提交并补跑适用的验收。
+
+在 CI 对应的检出版本上，用 `--gate ci` 核对完整单元与服务安全自检记录，用 `--gate ci-lint` 单独核对 Lint 记录。两项分别读取对应构件，下载的构件可用 `--out-dir` 指向解压目录。以上命令只检查记录。合并前还须确认 GitHub 上同版本的两项正式作业和全量审查结果。
+
 ## 怎么读报告
 
 报告分段：结论、阶段与关联、提交与基线、输入指纹与环境、耗时、分组结果、影子对照、证据复用（有引用决策时）、证据。三个要点：
@@ -162,7 +176,8 @@ python3 verify.py run --group browser --timeout 300
 
 有效验证证据可以用于快速检查、PR review 补测与报告交接；PR review 的 `pr` 门禁按下文「阶段口径」执行。判定策略在仓库根 `verify_evidence.py`（版本化，`POLICY_VERSION` 随判定逻辑递增），不因工作流调整而改变。
 
-- **复用判定（从紧，任何一条不满足就实际执行）**：同输入指纹（HEAD + 工作树全部有效输入的内容摘要，含 staged / unstaged / untracked）+ 同环境（OS、Python、CI 标记、配置摘要）+ 范围覆盖（请求组的测试清单 ⊆ 已验证组的清单）+ 来源记录当前校验后 `usable_as_evidence=true`（不信任落盘时的旧标记）+ 未超 24 小时保鲜窗口且结束时间不在未来 + 入口版本、选测策略版本、复用策略版本一致 + 基线一致。唯一放宽：差异被证明仅在文档允许列表内（`README.md`、`README.zh-CN.md`、`docs/assets/`、`GLOSSARY.md`、`docs/adr/`，与选测策略同一允许列表；覆盖映射下停用）时仍可复用，复用理由注明「差异仅在文档允许列表内」；无法证明独立性就回退重新验证。
+- **复用判定（从紧，任何一条不满足就实际执行）**：同输入指纹（HEAD + 工作树全部有效输入的内容摘要，含 staged / unstaged / untracked）+ 同环境（OS、Python、CI 标记、配置摘要）+ 范围覆盖（请求组的测试清单 ⊆ 已验证组的清单）+ 来源记录当前校验后 `usable_as_evidence=true`（不信任落盘时的旧标记）+ 未超 24 小时保鲜窗口且结束时间不在未来 + 入口版本、选测策略版本、复用策略版本一致 + 基线一致。
+- `DOC_ALLOWLIST`（选测与复用共用）：`README.md`、`README.zh-CN.md`、`docs/assets/`。只有产品测试可以在两次输入的差异仅限这些路径时放宽指纹比对，须使用内置映射并记录理由。术语表、ADR、技能指引、样例与工作流不在其中。Lint 始终要求完整指纹一致。
 - **永远不复用的组**：依赖同机宿主机状态的组（`groups[].resources` 非空——完整单元、完整浏览器、命中敏感模块的相关单元直跑）。指纹相同也不复用，必须实际执行或要求隔离证明。
 - **阶段口径**：CLI 的 `issue` / `development` / `review` / `manual` 保留复用能力；这些标签本身不决定何时运行测试，执行时机服从上文工作流。用户发起 PR review 后，`pr` / `ci` 不引用旧证据。PR 的全部有效差异仅在内置文档允许列表内，且没有回退或效率守卫时，本地产品测试记为 `not_applicable`，原因写明「差异仅在文档允许列表内，由 CI 兜底」，可作为本地门禁证据；不计执行、用例、检查或通过数。其余 PR 仍实际执行完整单元、服务安全自检与完整浏览器。CI 在 Linux Python 3.12 上运行两个作业：`单元测试与服务安全自检（Python 3.12）`（`protect-main` 唯一要求的必需检查）与独立的 `Lint 静态检查`（作业键 `lint`，上传 `verify-lint` 构件，不进入产品测试效率历史）；PR 验收查看这两项结果。Windows 与 Python 3.9 CI 已暂停，Ruff 兼容目标为 `py39`。`--no-reuse` 可强制文档 PR 实际执行。补测与报告交接可用 `review` / `manual`。
 - **按疑点复测不受限**：`unit-related` 点名到类 / 用例的选择器不复用（如 `python3 verify.py run unit-related tests.test_synth.TouchTests --phase review`）；要完全独立复测用 `--no-reuse`，绕过原因写进记录。

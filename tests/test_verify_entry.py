@@ -2578,6 +2578,58 @@ class ReportTests(VerifyEntryTestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(json.loads(p.stdout)["run_id"], record["run_id"])
 
+    def test_current_gate_checks_phase_scope_expiry_and_commit_without_rewriting_history(self):
+        self.repo.write("tests/e2e_scenarios.py", E2E_SCENARIOS_STUB)
+        self.repo.write("tests/e2e_browser.py", BROWSER_SCENARIO_STUB.replace('"partial"', '"full"'))
+        self.repo.commit_all("合成全量浏览器")
+
+        def gate(run_id, expected, phase="pr"):
+            result = self.repo.run_verify("report", "--run", run_id, "--gate", phase, "--json")
+            self.assertEqual(result.returncode, expected, result.stderr)
+            current = json.loads(result.stdout)
+            self.assertEqual(current["result"]["usable_as_evidence"], expected == 0)
+            self.assertEqual(current["report_validation"]["gate"], phase)
+            self.assertEqual(bool(current["report_validation"]["problems"]), expected != 0)
+
+        partial = self.prepare("run", "serve-check", "--phase", "pr")
+        gate(partial["run_id"], 1)
+        ci = self.prepare("run", "--group", "unit", "--group", "serve-check", "--phase", "ci")
+        gate(ci["run_id"], 0, "ci")
+        gate(ci["run_id"], 1)
+        gate(ci["run_id"], 1, "ci-lint")
+        lint = self.prepare("run", "lint", "--phase", "ci")
+        gate(lint["run_id"], 0, "ci-lint")
+        gate(lint["run_id"], 1, "ci")
+        full = self.prepare("run", "all", "--phase", "pr")
+        rid = full["run_id"]
+        gate(rid, 0)
+        path = self.repo.artifact_dir / "runs" / rid / "record.json"
+        raw = path.read_bytes()
+        for damage in ("missing", "skipped", "scenarios", "expired", "fingerprint"):
+            with self.subTest(damage=damage):
+                record = json.loads(raw)
+                if damage == "missing":
+                    record["groups"].pop()
+                elif damage == "skipped":
+                    for case in record["groups"][0]["cases"]:
+                        case["status"] = "skipped"
+                elif damage == "scenarios":
+                    record["groups"][-1]["scenarios"].pop()
+                elif damage == "fingerprint":
+                    record["input"]["at_end"]["fingerprint"] = None
+                else:
+                    record["ended_at"] = "2020-01-01T00:00:00+00:00"
+                path.write_text(json.dumps(record), encoding="utf-8")
+                gate(rid, 1)
+        path.write_bytes(raw)
+        gate(rid, 0)
+        self.repo.write("README.md", "# 下一提交\n")
+        gate(rid, 1)
+        self.repo.commit_all("合成后续提交")
+        gate(rid, 1)
+        self.assertEqual(self.repo.run_verify("report", "--run", rid).returncode, 0)
+        self.assertEqual(path.read_bytes(), raw)
+
     def test_report_of_a_failed_run_is_not_a_success(self):
         self.unit(UNIT_PASS.replace("self.assertEqual(1 + 1, 2)", "self.assertEqual(1 + 1, 3)"))
         self.repo.commit_all("合成失败")
@@ -3721,6 +3773,30 @@ class SelectionBuiltinMapTests(unittest.TestCase):
                 self.assertEqual({item["path"] for item in selection["doc_exempt"]} & set(paths), set())
                 self.assertTrue(selection["suggested"]["runs_tests"])
 
+    def test_document_plan_matches_actual_scope_and_report_with_or_without_forcing(self):
+        repo = self.builtin_repo("verify-doc-pr-scope-")
+        repo.write("README.md", "# 合成说明\n")
+        repo.write("docs/assets/banner.zh.svg", "<svg/>")
+        for extra in ([], ["--no-reuse"]):
+            with self.subTest(extra=extra):
+                args = ["--group", "all", "--group", "lint", "--phase", "pr", "--json", *extra]
+                proposal = repo.run_verify("plan", *args)
+                self.assertEqual(proposal.returncode, 0, proposal.stderr)
+                plan = json.loads(proposal.stdout)
+                executed = repo.run_verify("run", *args)
+                self.assertEqual(executed.returncode, 0, executed.stderr)
+                record = json.loads(executed.stdout)
+                report = repo.run_verify("report", "--latest", "--json")
+                self.assertEqual(report.returncode, 0, report.stderr)
+                checked = json.loads(report.stdout)
+                expected = ["unit", "serve-check", "browser", "lint"] if extra else ["lint"]
+                self.assertEqual(plan["applicable"], expected)
+                self.assertEqual(plan["not_applicable"], [] if extra else ["unit", "serve-check", "browser"])
+                for actual in (record, checked):
+                    self.assertEqual(plan["selection"], actual["context"]["selection"])
+                    self.assertEqual(plan["input"]["fingerprint"], actual["input"]["fingerprint"])
+                    self.assertEqual(expected, actual["shadow"]["executed_groups"])
+
     def test_document_only_pr_records_a_gate_without_executing_product_tests(self):
         for readme in DOC_FIXTURES["readmes"]:
             with self.subTest(readme=readme):
@@ -3764,7 +3840,15 @@ class SelectionBuiltinMapTests(unittest.TestCase):
                 self.assertEqual(summary["comparison_groups"], [])
 
     def test_pr_gate_executes_all_groups_for_every_non_document_change(self):
+        mixed = {
+            "glossary": DOC_FIXTURES["term_document"],
+            "adr": DOC_FIXTURES["decision_document"],
+            "skill": "skill/annotation-everything/SKILL.md",
+            "fixture": "fixtures/sample/synthetic.md",
+            "workflow": ".github/workflows/synthetic.yml",
+        }
         for change in (
+            *mixed,
             "mapped-code",
             "guarded-doc",
             "untracked",
@@ -3778,7 +3862,9 @@ class SelectionBuiltinMapTests(unittest.TestCase):
                 repo.commit_all("合成改名前基线")
                 baseline = repo.git("rev-parse", "HEAD").stdout.strip()
                 repo.write("README.md", "# 合成说明\n混合改动。\n")
-                if change == "mapped-code":
+                if change in mixed:
+                    repo.write(mixed[change], "# 合成变动\n")
+                elif change == "mapped-code":
                     repo.write("ae.py", "# 合成 CLI 改动\n")
                     repo.git("add", "ae.py")
                 elif change == "guarded-doc":
@@ -3825,6 +3911,23 @@ class SelectionBuiltinMapTests(unittest.TestCase):
                 record = json.loads(result.stdout)
                 self.assertEqual(record["shadow"]["executed_groups"], ["unit", "serve-check", "browser"])
                 self.assertEqual([group["outcome"] for group in record["groups"]], ["passed"] * 3)
+
+    def test_current_gate_rechecks_doc_exemption_against_base_and_guard(self):
+        repo = self.builtin_repo("verify-gate-doc-")
+        repo.git("branch", "-M", "main")
+        repo.git("checkout", "-b", "synthetic-doc")
+        repo.write("README.md", "# 合成说明\n")
+        repo.commit_all("合成文档")
+        run = repo.run_verify("run", "all", "--phase", "pr", "--json")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["shadow"]["executed_groups"], [])
+        args = ("report", "--latest", "--gate", "pr")
+        self.assertEqual(repo.run_verify(*args).returncode, 0)
+        guard = repo.artifact_dir / "efficiency" / "selection-guard.json"
+        guard.write_text("损坏的守卫", encoding="utf-8")
+        self.assertEqual(repo.run_verify(*args).returncode, 1)
+        guard.unlink()
+        self.assertEqual(repo.run_verify(*args).returncode, 0)
 
     def test_report_rejects_document_exemption_with_a_non_document_path(self):
         repo = self.builtin_repo("verify-doc-pr-invalid-")
@@ -3893,6 +3996,9 @@ class SelectionBuiltinMapTests(unittest.TestCase):
             (("context", "selection"), [1]),
             (("context", "selection", "policy_guard"), "broken"),
             (("context", "selection", "available"), 1),
+            (("context", "selection", "baseline"), {}),
+            (("context", "selection", "strategy_version"), None),
+            (("context", "selection", "changes", "modified"), ["docs/assets/../synthetic.py"]),
             (("context", "selection", "changes", "renamed"), [{}]),
             (("context", "selection", "changes", "renamed"), ["broken"]),
             (("context", "selection", "changes", "staged"), [{}]),
@@ -4473,6 +4579,40 @@ class EvidenceReuseTests(VerifyEntryTestCase):
         self.assertIn("策略版本不同", item["reason"])
         self.assertEqual(self.trace(self.serve_touch), 2)
 
+    def test_broken_unit_details_cannot_extend_coverage_or_back_a_reference(self):
+        args = ["run", "unit-related", "tests/test_synth.py"]
+        self.assertEqual(self.verify(*args, "--phase", "development").returncode, 0)
+        source = self.repo.artifact_dir / "runs" / self.repo.latest_run_id()
+        self.assertEqual(self.verify(*args, "--phase", "review").returncode, 0)
+        self.assertEqual(self.trace(self.unit_touch), 1)
+        reference_id = self.repo.latest_run_id()
+        details = source / "unit-related.cases.json"
+        saved = details.read_bytes()
+        for damage in ("scope", "empty", "missing"):
+            with self.subTest(damage=damage):
+                payload = json.loads(saved)
+                if damage == "missing":
+                    details.unlink()
+                else:
+                    payload["targets" if damage == "scope" else "cases"] = []
+                    details.write_text(json.dumps(payload), encoding="utf-8")
+                report = self.verify("report", "--run", reference_id, "--json")
+                details.write_bytes(saved)
+                self.assertEqual(report.returncode, 1, report.stderr)
+                self.assertFalse(json.loads(report.stdout)["result"]["usable_as_evidence"])
+        self.assertEqual(self.verify("report", "--run", reference_id).returncode, 0)
+        details.unlink()
+        self.assertEqual(self.verify(*args, "--phase", "review").returncode, 0)
+        self.assertEqual(self.trace(self.unit_touch), 2)
+
+    def test_missing_baselines_do_not_match_each_other(self):
+        args = ["run", "--group", "serve-check", "--baseline", "missing-synthetic-ref"]
+        self.assertEqual(self.verify(*args, "--phase", "development").returncode, 0)
+        self.repo.write("README.md", "# 合成说明\n")
+        self.assertEqual(self.verify(*args, "--phase", "review").returncode, 0)
+        self.assertEqual(self.trace(self.serve_touch), 2)
+        self.assertIn("基线", self.decision(self.record(), "serve-check")["reason"])
+
     def test_scope_not_covered_reruns(self):
         self.repo.write("tests/test_extra.py", UNIT_TOUCH)
         self.repo.commit_all("新增合成模块")
@@ -4604,7 +4744,7 @@ class EvidenceReuseTests(VerifyEntryTestCase):
         second = self.repo.latest_run_id()
         source_path = self.repo.artifact_dir / "runs" / first / "record.json"
         original = source_path.read_text(encoding="utf-8")
-        for change in ("freshness", "environment", "session", "scope", "policy"):
+        for change in ("freshness", "environment", "session", "scope", "policy", "snapshot", "host-state"):
             with self.subTest(change=change):
                 payload = json.loads(original)
                 if change == "freshness":
@@ -4617,6 +4757,10 @@ class EvidenceReuseTests(VerifyEntryTestCase):
                     payload["context"]["session"] = {"id": "synthetic-other-session"}
                 elif change == "scope":
                     payload["context"]["selectors_effective"] = ["tests/test_synth.py"]
+                elif change == "snapshot":
+                    payload["input"]["at_start"]["fingerprint"] = "sha256:" + "0" * 64
+                elif change == "host-state":
+                    payload["groups"][0]["resources"] = ["host-state"]
                 else:
                     payload["reuse"]["policy_version"] = 0
                 source_path.write_text(json.dumps(payload), encoding="utf-8")
