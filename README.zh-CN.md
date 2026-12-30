@@ -408,6 +408,8 @@ python ae.py doctor --target "D:\AgentSkills" --json
 
 `install --link` 与 `upgrade --link` 会保留已经指向所选技能副本的链接。后续链接创建失败时，命令恢复本次替换的旧链接，并仅移除本次新建的链接；恢复旧链接不需要创建符号链接的权限。
 
+- **安装范围**。仓库的 `skill/annotation-everything/evals/` 保存评测样例和模拟技能。`install`（含 `--target`）、`upgrade`、自动更新和 `repair` 重同步都排除顶层 `evals/`，安装记录也不登记它。嵌套同名目录及其他运行文件照常安装。旧更新器首次更新后可能仍带有样例，可用新版 `ae.py repair` 清理，即使版本号相同也适用。工具先核对旧安装记录，发现样例有本地改动或未知文件时会保留原副本并提示。重装和修复仍会覆盖其他运行文件的手工改动。
+
 - **版本更新**：Agent 按 `SKILL.md` 使用技能时，每份技能副本至多每天检查一次安装来源 `origin` 的正式版本标签（`v主.次.修订`），发现更高版本后自动更新并提示；预发布标签不会自动安装。自动更新只替换正在执行更新脚本的那一份副本，不扫描其他宿主目录，也不安装尚未发布的本地提交。离线、认证失败、来源不可用时保留当前版本并继续审阅；技能副本有本地改动，或审阅服务、批注进程仍在运行时，先提示并推迟更新。停止后可运行 `update.py now`；自定义安装位置请把命令中的路径换成当前技能副本的路径。设置 `AE_AUTO_UPDATE=0` 可关闭自动检查，手动命令仍可使用。
 - 更新只替换技能副本，保留指向它的软链接、审阅台账与审阅目录，不修改来源仓库的检出。正式版本的本地来源通常保存在 `${XDG_DATA_HOME:-~/.local/share}/annotation-everything/updates/`，若与技能副本重叠则存到副本旁的独立目录；这些文件供后续体检、修复和更新使用，不要在仍使用该副本时删除。首次获得更新功能仍需先用包含此功能的版本运行一次 `ae.py install`。升级已有审阅时，停止旧服务、重建对照页、启动新服务并刷新浏览器。
 - 更新需要 Git、来源仓库的访问权限、本机进程枚举权限，以及文件系统支持原子目录交换（macOS 的 `renamex_np`，或 Linux C 库提供的 `renameat2`）。受限环境无法确认或交换时会提示并保留当前版本；可在具备权限的终端手动运行 `update.py now`。成功切换后，旧副本保留在技能目录根下的 `.ae-update-*` 中，便于找回切换期间的并发改动。
@@ -540,7 +542,7 @@ flowchart LR
 ## 项目结构
 
 ```text
-skill/annotation-everything/       技能本体，安装时整体复制
+skill/annotation-everything/       技能本体，安装时复制除顶层 evals/ 外的运行时文件
 ├── SKILL.md                       中英文发现入口，按请求语言加载流程
 ├── LICENSE、NOTICE                 随技能副本分发的许可证与归属声明
 ├── references/
@@ -603,7 +605,7 @@ skill/annotation-everything/       技能本体，安装时整体复制
 │   ├── skill_sources.py           发现本机的技能目录
 │   ├── fsutil.py                  原子写入、文件锁和 CSP 脚本哈希的公共小工具
 │   └── check_pptx_fonts.py        PPTX 与 PDF 字体核查
-└── evals/                         技能评测用例，含生成、核验与改稿（供 skill-creator 使用）
+└── evals/                         技能评测用例，含生成、核验与改稿（仅供源码评测，不装入正式技能副本）
 ae.py                             统一管理命令：install 安装技能副本，upgrade 手动升级，doctor 体检，repair 修复，uninstall 卸载，vault 管理 macOS 保险箱
 verify.py                         统一验证入口：plan 解释范围，run 执行并记录，report 只读记录
 verify_fix.py                     预览改动、校验独占范围与 Python 修复结果

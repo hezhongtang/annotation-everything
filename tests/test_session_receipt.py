@@ -442,8 +442,34 @@ class SessionReceiptTests(unittest.TestCase):
 
     def test_killed_claim_is_continued_by_confirm_and_one_listener_returns(self):
         store.handoff_submit(self.review, "Synthetic after kill")
+        # claimed 先于领取日志落盘。只在真实领取返回后暂停，让父进程能确定地杀掉尚未交付的等待者。
+        ready = self.review / "claim-complete"
+        runner = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+import notes
+ready = Path(sys.argv.pop(1))
+claim = notes.store.handoff_claim
+def pause_after_claim(*args, **kwargs):
+    item = claim(*args, **kwargs)
+    if item is not None:
+        ready.touch()
+        sys.stdin.read(1)
+    return item
+notes.store.handoff_claim = pause_after_claim
+sys.exit(notes.main())
+"""
         proc = subprocess.Popen(
-            self.wait_cmd("--timeout", "5", "--interval", "0.1"),
+            [
+                sys.executable,
+                "-c",
+                runner,
+                str(SCRIPTS),
+                str(ready),
+                *self.wait_args("--timeout", "5", "--interval", "0.1"),
+            ],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -451,11 +477,13 @@ class SessionReceiptTests(unittest.TestCase):
         )
         self.addCleanup(self.reap, proc)
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and self.batch()["status"] != "claimed":
+        while time.monotonic() < deadline and not ready.exists() and proc.poll() is None:
             time.sleep(0.05)
+        self.assertTrue(ready.exists(), "等待者未完成领取")
+        self.assertIsNone(proc.poll())
         self.assertEqual(self.batch()["status"], "claimed")
-        if proc.poll() is None:
-            proc.kill()
+        self.assertEqual(self.claims(), 1)
+        proc.kill()
         proc.wait(timeout=5)
         self.assertEqual(wakeup.receiver_status(self.review)["state"], "unconfirmed")
         confirmed = self.notes("confirm")
@@ -685,10 +713,8 @@ class SessionReceiptTests(unittest.TestCase):
     def status_of(self, seq):
         return next(item["status"] for item in store.handoff_load(self.review)["items"] if item["seq"] == seq)
 
-    def wait_cmd(self, *args):
+    def wait_args(self, *args):
         return [
-            sys.executable,
-            str(SCRIPTS / "notes.py"),
             "wait",
             *args,
             str(self.review),
