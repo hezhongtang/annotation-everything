@@ -529,6 +529,32 @@ class VideoPagePureTests(unittest.TestCase):
             result, {"replay": [[True, 6], [True, 6]], "interrupted": [False, 6.1], "scrubbed": [False, 6.1]}
         )
 
+    def test_replay_ignores_old_seek_pair_but_releases_on_a_second_delayed_scrub(self):
+        result = run_video("""
+            const v=Object.assign(new EventTarget(),{currentTime:0,paused:true,seeking:false,
+              pause(){this.paused=true},play(){this.paused=false}});
+            videoWatchInterval(v);
+            const play=()=>videoPlayInterval(v,{startFrame:120,endFrame:179,fps:30});
+            const cross=()=>{v.currentTime=6.1;videoRangeTick(v);return [v.paused,v.currentTime]};
+
+            // 预定位的整对事件晚于重播请求派发，本次的起点也已定位完毕。
+            const previous=['seeking','seeked'].map(name=>
+              Object.defineProperty(new Event(name),'timeStamp',{value:0}));
+            await play();
+            v.currentTime=4.004;
+            for(const event of previous)v.dispatchEvent(event);
+            v.dispatchEvent(new Event('seeking'));v.dispatchEvent(new Event('seeked'));
+            const replay=cross();
+
+            // 播放器收到自己的 seeking 后，用户在 seeked 前改了目标。
+            // 第二个 seeking 排到用户定位结束后才派发，不能再认作区间起点。
+            await play();v.seeking=true;v.dispatchEvent(new Event('seeking'));
+            v.currentTime=4.5;v.seeking=false;v.dispatchEvent(new Event('seeking'));
+            v.dispatchEvent(new Event('seeked'));
+            return {replay,interrupted:cross()};
+        """)
+        self.assertEqual(result, {"replay": [True, 5.966667], "interrupted": [False, 6.1]})
+
     def test_seek_frame_96_and_play_half_open_four_to_six_seconds_with_sound(self):
         actual = run_video(
             "const calls=[],player={currentTime:0,muted:true,pause(){calls.push('pause')},play(){calls.push('play');return Promise.resolve()}};"
@@ -996,6 +1022,23 @@ def playback_page(expression, locale="en"):
 
 
 class VideoPlaybackTests(unittest.TestCase):
+    def test_play_requested_before_metadata_seeks_to_the_start_only_once(self):
+        result = playback_page("""
+            videoCompareOpen(range);
+            const positions=[];
+            const clock=Object.getOwnPropertyDescriptor(Player.prototype,'currentTime');
+            Object.defineProperty(after,'currentTime',{
+              get:clock.get,set(seconds){positions.push(seconds);clock.set.call(this,seconds)}
+            });
+            get('videoComparePlayAfter').click();
+            after.metadata();
+            const started=[after.paused,positions.slice()];
+            after.seeking=true;after.emit('seeking');after.seeking=false;after.emit('seeked');
+            after.currentTime=1.6;after.emit('timeupdate');
+            return [started,after.paused,after.currentTime,before.paused];
+        """)
+        self.assertEqual(result, [[False, [0.5]], True, 1.5, True])
+
     def test_late_start_seek_does_not_drop_interval_or_relocate_past_179(self):
         result = playback_page("""
             // 与浏览器合成稿相同，V2 有 192 帧，超过终点后不会被末帧钳制到 179。

@@ -2292,19 +2292,21 @@ function videoSeekFrame(player,frame,clockOrFps){
   videoIntervals.delete(player);player.pause();player.muted=false;
   videoSeekTime(player,videoFrameTime(frame,clockOrFps));return player.currentTime}
 async function videoPlayInterval(player,anchor,version){const times=videoRangeTimes(anchor,version||anchor);
+  const requestedAt=performance.now();
   const start=videoSeekFrame(player,times.startFrame,version||anchor);
-  videoIntervals.set(player,{start,end:times.endTime,sawStart:false});await player.play()}
+  videoIntervals.set(player,{start,end:times.endTime,requestedAt,sawStart:false});await player.play()}
 function videoWatchInterval(player){
   player.addEventListener("pause",()=>{if(player.paused&&!player.ended)videoIntervals.delete(player)});
-  player.addEventListener("seeking",()=>{const range=videoIntervals.get(player);
-    if(!range)return;
-    // 起点的 seeking 可能排到定位完成之后，此时 currentTime 已随播放前进。
-    // 只有定位仍在进行时才用目标位置识别中途拖动。起点完成后的拖动始终取消区间。
-    if(range.start==null||(player.seeking&&Math.abs(player.currentTime-range.start)>1e-6))videoIntervals.delete(player);
+  // 预定位或上一轮播放的事件可能在重播后才送达，按创建时间排除旧通知。
+  player.addEventListener("seeking",event=>{const range=videoIntervals.get(player);
+    if(!range||event.timeStamp<range.requestedAt)return;
+    // 仅首次 seeking 可能在起点定位已完成、播放时钟已前进后送达。
+    // 收到第二次不同目标的定位时，即便它也晚到，仍须尊重用户的拖动。
+    const delayedStart=!range.sawStart&&!player.seeking;
+    if(range.start==null||(!delayedStart&&Math.abs(player.currentTime-range.start)>1e-6))videoIntervals.delete(player);
     else range.sawStart=true});
-  player.addEventListener("seeked",()=>{const range=videoIntervals.get(player);
-    // 忽略上轮迟到的完成通知，等本轮起点的 seeking 到达且定位确已结束。
-    if(range?.sawStart&&!player.seeking)range.start=null})}
+  player.addEventListener("seeked",event=>{const range=videoIntervals.get(player);
+    if(range?.sawStart&&event.timeStamp>=range.requestedAt&&!player.seeking)range.start=null})}
 function videoRangeTick(player){const range=videoIntervals.get(player);
   if(!range||player.seeking||(player.paused&&!player.ended)||player.currentTime+1e-6<range.end)return;
   videoIntervals.delete(player);player.pause();videoSeekTime(player,range.end)}
@@ -2746,7 +2748,10 @@ function videoCompareLoadSide(el,url,spec,onReady){
   videoCancelSelection(el);el.controls=!spec||spec.kind!=="frame";
   if(!url){el.pause();if(el.getAttribute("src")){el.removeAttribute("src");el.load()}if(onReady)onReady();return}
   videoLoadMedia(el,url);
-  const apply=()=>{el.pause();el.muted=false;videoSeekTime(el,spec?spec.seekTime:0);if(onReady)onReady()};
+  const apply=()=>{
+    // 元数据到达前已点击播放时，由播放回调定位一次。若用户已取消播放，仍展示预览帧。
+    if(!videoPendingPlays.has(el)){el.pause();el.muted=false;videoSeekTime(el,spec?spec.seekTime:0)}
+    if(onReady)onReady()};
   videoAfterMetadata(el,apply)}
 function videoRelocateKindSync(){
   const kind=(sr.getElementById("videoRelocateKind")||{}).value||"frame";

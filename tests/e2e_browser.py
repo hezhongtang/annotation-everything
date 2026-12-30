@@ -12967,7 +12967,10 @@ def video_check_endpoint_frame(page, note_id):
             """([playerId,readoutId]) => {
               const root=document.querySelector('#host').shadowRoot,video=root.getElementById(playerId);
               const field=root.getElementById(readoutId);
+              // V1 最后一帧也是 179，直接播到片尾时角标与截断后的读数仍可能都正确。
+              const endpoint=Math.ceil(179*1e6/30)/1e6;
               if(!video.paused || video.seeking || video.readyState<2 ||
+                 Math.abs(video.currentTime-endpoint)>=.000002 ||
                  (field.value ?? field.textContent.replace('Current frame ',''))!=='179')return false;
               const canvas=document.createElement('canvas');canvas.width=1;canvas.height=1;
               const ctx=canvas.getContext('2d');ctx.drawImage(video,15,15,1,1,0,0,1,1);
@@ -12976,7 +12979,7 @@ def video_check_endpoint_frame(page, note_id):
             }""",
             6,
             arg=[player_id, readout_id],
-            condition=f"{player_id} 实际呈现第 179 帧的绿色角标，读数同为 179",
+            condition=f"{player_id} 在 5.966667 秒呈现第 179 帧的绿色角标，读数同为 179",
         )
 
     jump = f"[data-act='video-jump-orig'][data-id='{note_id}']"
