@@ -148,6 +148,8 @@ LINK_AGENTS = ("codex", "claude-code") + tuple(name for name, _parts in _SKILL_R
 EXCLUDED_DIRS = {"__pycache__"}
 EXCLUDED_NAMES = {".DS_Store"}
 EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
+# 技能根下的顶层排除目录：评测用例只留在仓库，不进入正式安装副本与分发指纹
+EXCLUDED_TOP_LEVEL_DIRS = {"evals"}
 
 # 体检的级别与类别（文字即对用户的输出，勿改为英文）
 LEVEL_PASS, LEVEL_WARN, LEVEL_FAIL = "通过", "警告", "失败"
@@ -571,8 +573,11 @@ def copy_skill(src: Path, dst: Path) -> None:
 
     def ignore(directory, names):
         kept = []
+        at_root = Path(directory) == Path(src)
         for name in names:
             path = Path(directory) / name
+            if at_root and name in EXCLUDED_TOP_LEVEL_DIRS:
+                continue
             if path.is_dir() and name in EXCLUDED_DIRS:
                 continue
             suffix = Path(name).suffix
@@ -582,6 +587,12 @@ def copy_skill(src: Path, dst: Path) -> None:
         return [name for name in names if name not in kept]
 
     if dst.exists():
+        manifest = skill_module("content_manifest")
+        if manifest.has_evals(dst):
+            # 重装和 repair 会重建运行文件。对退出分发的样例，先单独核实归属和内容。
+            tree = (read_record(dst) or {}).get("tree")
+            if not isinstance(tree, dict) or not manifest.matches_installed_evals(dst, tree):
+                raise CommandError(T("cli.ae.copy.unverifiedEvals", path=dst / "evals"))
         shutil.rmtree(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dst, ignore=ignore)
@@ -961,7 +972,7 @@ def cmd_upgrade(args) -> int:
         if not isinstance(expected, dict):
             print(T("cli.ae.upgrade.unverifiedCopy", path=dst, command=install_fix(repo, target)), file=sys.stderr)
             return 1
-        if manifest_mod.snapshot(dst) != expected:
+        if not manifest_mod.matches_installed_tree(dst, expected):
             print(T("cli.ae.upgrade.modified", path=dst), file=sys.stderr)
             return 1
 
@@ -1027,6 +1038,9 @@ def cmd_upgrade(args) -> int:
             missing = manifest_mod.missing_required(stage)
             if missing:
                 return incomplete(missing)
+            if not force and not manifest_mod.matches_installed_tree(dst, expected):
+                print(T("cli.ae.upgrade.modified", path=dst), file=sys.stderr)
+                return 1
             try:
                 os.replace(dst, backup)
                 moved_old = True
@@ -1184,7 +1198,9 @@ def install_fix(repo: Optional[Path], target: Optional[Path] = None) -> str:
 
 
 def _excluded_rel(rel: Path) -> bool:
-    """比对时忽略的相对路径：缓存文件与安装记录（后者只存在于副本）。"""
+    """比对时忽略的相对路径：顶层评测目录、缓存文件与安装记录（后者只存在于副本）。"""
+    if rel.parts and rel.parts[0] in EXCLUDED_TOP_LEVEL_DIRS:
+        return True
     if EXCLUDED_DIRS.intersection(rel.parts[:-1]):
         return True
     return rel.name in EXCLUDED_NAMES or rel.suffix in EXCLUDED_SUFFIXES or rel.as_posix() == RECORD_NAME
@@ -3026,6 +3042,10 @@ def cmd_repair(args) -> int:
     ctx = _fresh_context(getattr(args, "target", None))
     results = run_doctor(ctx)
     plan = plan_from_results(results)
+    # 旧更新器可能已安装同版本运行文件，同时仍分发了样例。这种迁移不算运行文件漂移。
+    if ctx.repo and not any(item.kind == "resync-copy" for item in plan):
+        if skill_module("content_manifest").has_evals(ctx.skill_copy):
+            plan.insert(0, PlanItem("resync-copy", T("cli.ae.plan.retireEvals"), T("cli.ae.plan.resync")))
     print_plan(
         plan,
         forget_stale=args.forget_stale,

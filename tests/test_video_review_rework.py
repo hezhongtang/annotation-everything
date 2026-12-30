@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -46,7 +47,8 @@ from tests.test_video_review import run_video_cli, synthetic_mp4  # noqa: E402
 
 class VideoReviewReworkBase(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="ae-video-rework-")
+        # 源工程路径也会出现在 show 输出中，固定带上两个批注 ID，覆盖随机目录名碰撞。
+        self.temp = tempfile.TemporaryDirectory(prefix="ae-video-rework-n1-n3-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.v1_bytes = synthetic_mp4(frames=180, fps=30, width=640, height=360)
@@ -1351,10 +1353,8 @@ class VideoReturnReplyReworkAndImmutabilityTests(VideoReviewReworkBase):
         # show --batch 2 只包含 n2，不含已通过的 n1 与未提交的答复 n3
         sc, sout, serr = self._run_cli(["show", str(self.review), "--batch", "2"])
         self.assertEqual(sc, 0, serr)
-        self.assertIn("n2", sout)
+        self.assertEqual(re.findall(r"^- `([^`\n]+)` ", sout, re.MULTILINE), ["n2"], sout)
         self.assertIn("音乐还是太响，请再降 3dB", sout)
-        self.assertNotIn("n1", sout)
-        self.assertNotIn("n3", sout)
 
         # 第 2 批交回 V3 修复结果，同一批注 ID n2 保留完整 V1 -> V2 退回 -> V3 证据历史
         v3_file = self._movie(self.v3_bytes, "v3.mp4")

@@ -484,7 +484,7 @@
       "outcome": "passed",
       "exit_status": 0,
       "fallback": "incomplete_manifest",
-      "fallback_reason": "新增或改名进来的测试未纳入任何映射规则：tests/test_new_area.py",
+      "fallback_reason": "测试清单变化（新增或改名）：tests/test_new_area.py",
       "matched_rules": [],
       "suggested_groups": [
         "unit"

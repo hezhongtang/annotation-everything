@@ -967,7 +967,7 @@ def _manifest_problems(
         if new_tests & selectors:
             problems.append("测试清单变化（新增，已纳入映射）：%s" % "、".join(sorted(new_tests & selectors)))
         if new_tests - selectors:
-            problems.append("新增或改名进来的测试未纳入任何映射规则：%s" % "、".join(sorted(new_tests - selectors)))
+            problems.append("测试清单变化（新增或改名）：%s" % "、".join(sorted(new_tests - selectors)))
     if classified["manifest"]["deleted_tests"]:
         problems.append("测试清单变化（删除）：%s" % "、".join(classified["manifest"]["deleted_tests"]))
     if classified["manifest"]["renamed_tests"]:

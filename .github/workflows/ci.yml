@@ -17,7 +17,8 @@ jobs:
   test:
     name: 单元测试与服务安全自检（Python ${{ matrix.python-version }}）
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    # 完整单元在较慢的运行器上可能超过 15 分钟，给安全自检与证据上传留出时间。
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:

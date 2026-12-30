@@ -88,7 +88,34 @@ def missing_required(root: Path) -> list[str]:
     return [name for name in REQUIRED_FILES if not (root / name).is_file() or (root / name).is_symlink()]
 
 
-def snapshot(root: Path) -> dict:
+# 正式安装与更新排除的顶层目录：只按传入技能根下的顶层路径排除，不波及嵌套同名目录。
+TOP_LEVEL_EXCLUDED_DIRS = ("evals",)
+
+
+def _excluded_key(rel: str) -> bool:
+    return rel.split("/", 1)[0] in TOP_LEVEL_EXCLUDED_DIRS
+
+
+def has_evals(root: Path) -> bool:
+    """包括断开的链接，避免把未知条目当作不存在。"""
+    return any(os.path.lexists(root / name) for name in TOP_LEVEL_EXCLUDED_DIRS)
+
+
+def matches_installed_tree(root: Path, expected: dict) -> bool:
+    """新旧记录均核对完整磁盘内容，避免漏掉未登记的样例或并发改动。"""
+    return snapshot(root, include_evals=True) == expected
+
+
+def matches_installed_evals(root: Path, expected: dict) -> bool:
+    """重装和修复可重建运行文件，只允许移除与旧记录相符的样例。"""
+    actual = snapshot(root, include_evals=True)
+    return {k: v for k, v in actual.items() if _excluded_key(k)} == {
+        k: v for k, v in expected.items() if _excluded_key(k)
+    }
+
+
+def snapshot(root: Path, include_evals: bool = False) -> dict:
+    """默认跳过技能根直属的 evals/。校验旧副本时保留它，直接快照 evals/ 时仍遍历其内容。"""
     result = {".": ["dir", stat.S_IMODE(root.stat().st_mode)]}
 
     def visit(directory: Path) -> None:
@@ -96,6 +123,8 @@ def snapshot(root: Path) -> dict:
             for item in sorted(items, key=lambda entry: entry.name):
                 path = Path(item.path)
                 rel = path.relative_to(root).as_posix()
+                if not include_evals and _excluded_key(rel):
+                    continue
                 if rel == ".install-record.json" or item.name == ".DS_Store":
                     continue
                 if item.is_symlink():

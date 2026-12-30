@@ -163,6 +163,7 @@ See the [English format reference](skill/annotation-everything/references/format
 | `verify.py run --group text-trial --phase development --no-reuse` | [Read-only trial for 16 tracked text categories](docs/verify/text-trial.md). Inspect the group plan first. Findings, exceptions and unavailable tools appear separately from required checks |
 | `verify.py fix --baseline HEAD` / `verify.py text-gate` | The first command previews changes. Follow the [ownership and verification steps](docs/verify/text-policy.md) before applying safe Python fixes with `--owned` and `--apply`. The second command enforces the final LF on nonempty tracked SVG files in scope. Other text rules remain in trial |
 | `python3 tools/grade_iteration.py <iteration-dir>` | Grades existing runs only. Check [skill evaluation evidence](docs/verify/skill-evidence.md) for execution, automated assertions and pending grades separately |
+| `python3 tools/verify_pptx_powerpoint.py` | Manual real-machine acceptance on macOS with local Microsoft PowerPoint using a synthetic deck; skips with exit code 0 on non-macOS and stays out of `verify.py` and CI. See [real-machine acceptance](docs/verify/real-machine-acceptance.md) |
 | `build_viewer.py --report … [--script …] --out <review-dir>` | Build a review from HTML, DOCX, PPTX, a local MP4, or a single-engine video project. Documents accept optional speaker notes; `--rebuild <review-dir>` rebuilds it with the recorded options; `--locale auto`, `zh-CN`, or `en` sets the interface language. Omit it and a new review stays in Chinese; a rebuild keeps the saved choice |
 | `build_viewer.py --report deck.pptx --pptx-pdf slides.pdf --out deck-review` | Use an exported PDF for slide images. `--rebuild deck-review` reuses it. Pass `--pptx-pdf updated.pdf` to switch files. A page-count or aspect-ratio mismatch stops the build. |
 | `build_viewer.py --report deck.pptx --pptx-renderer powerpoint --out deck-review` | Export slide images with local PowerPoint on macOS (ask the reviewer first; it opens PowerPoint). `--rebuild` keeps the source: a changed PPTX is exported again, an unchanged one is reused; `--pptx-renderer libreoffice` returns to the default. |
@@ -407,6 +408,8 @@ If `--link` fails on Windows because the account lacks symlink privilege, no ele
 
 `install --link` and `upgrade --link` preserve existing links that already point to the selected skill copy. If a later link fails, the command restores replaced links and removes only links created by that attempt. Restoring an existing link does not require symlink creation privilege.
 
+- **Installed files**. Evaluation cases and mock skills live in `skill/annotation-everything/evals/` in the source checkout. `install` (including `--target`), `upgrade`, automatic updates and `repair` exclude top-level `evals/` from the copy and its install record. Nested directories with that name and other runtime files still ship. An older updater may include the samples on its first update. Run the new `ae.py repair` to remove them, even at the same version. The tools check the previous install record and preserve the copy if they find edited samples or unknown files in `evals/`. Reinstalling or repairing still overwrites edits to other runtime files.
+
 - **Release updates**: when an agent follows `SKILL.md`, each skill copy checks its install source's `origin` for stable version tags (`vMAJOR.MINOR.PATCH`) at most once a day, and automatically installs and announces a newer release. Prerelease tags are ignored. Automatic updates replace only the copy that is running the update script. They do not scan other host directories and do not install unreleased local commits. Offline, authentication, and source errors leave the current version usable. Local changes in the skill copy or a running review server or annotation process defer the update with a notice. Stop them and run `update.py now` to retry. For a custom installation, substitute that skill copy's path in the commands above. Set `AE_AUTO_UPDATE=0` to disable automatic checks; manual commands still work.
 - Updates replace only the skill copy: its symlinks, review ledger, review directories, and source checkout are preserved. The release checkout used for later checks, repairs, and updates normally lives in `${XDG_DATA_HOME:-~/.local/share}/annotation-everything/updates/`; if that overlaps the copy, it lives in a separate directory beside it. Keep it while using that skill copy. To get the updater for the first time, run `ae.py install` once from a version that contains it. When upgrading an existing review, stop its old service, rebuild the review page, start the new service, and refresh the browser.
 - Updating requires Git, access to the source repository, permission to enumerate local processes, and filesystem support for atomic directory exchange (`renamex_np` on macOS or a Linux C library that provides `renameat2`). A restricted environment leaves the current version in place and reports the limitation; run `update.py now` in a terminal with the required permissions. After a successful exchange, the old copy stays in `.ae-update-*` beside the installed copy so concurrent changes can be recovered.
@@ -539,7 +542,7 @@ flowchart LR
 ## Project layout
 
 ```text
-skill/annotation-everything/       the skill itself, copied as a whole on install
+skill/annotation-everything/       the skill itself; install copies runtime files except top-level evals/
 ├── SKILL.md                       bilingual discovery and on-demand workflow entry
 ├── LICENSE, NOTICE                 license and attribution notice shipped with the skill copy
 ├── references/
@@ -602,7 +605,7 @@ skill/annotation-everything/       the skill itself, copied as a whole on instal
 │   ├── skill_sources.py           discovers skill directories on this machine
 │   ├── fsutil.py                  shared helper for atomic writes, file locks and CSP script hashes
 │   └── check_pptx_fonts.py        PPTX and PDF font check
-└── evals/                         skill evaluations, including generation, verification and revisions (used with skill-creator)
+└── evals/                         skill evaluations, including generation, verification and revisions (source-only, excluded from installed skill copies)
 ae.py                             unified management command: install the skill copy, upgrade it manually, doctor checks it, repair fixes it, uninstall removes it, vault manages the macOS vault
 verify.py                         unified verification entry: plan explains the scope, run executes and records, report only reads
 verify_fix.py                     change preview, exclusive ownership and safe Python fixes
@@ -659,6 +662,7 @@ tools/
 ├── setup-dev.sh                   enables the repository's git hooks and configures blame.ignoreRevsFile
 ├── collect_verify_history.py      reads existing verification artifacts and merge events from GitHub without running tests
 ├── grade_iteration.py             reports skill runs and assertion outcomes separately in grading.json
+├── verify_pptx_powerpoint.py      manual macOS PowerPoint acceptance with synthetic input; skips on non-macOS (see docs/verify/real-machine-acceptance.md)
 ├── text-web/                      Web trial parser and locked dependencies for development and CI
 ├── release.py                     tag a version, backfill Releases and close the milestone after CI passes
 └── git-hooks/                     refuse commits on main, pushes to main and deleting main
