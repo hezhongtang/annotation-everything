@@ -4,7 +4,7 @@
 用法：
     python3 tools/verify_pptx_powerpoint.py
     python3 tools/verify_pptx_powerpoint.py --list-checks
-    python3 tools/verify_pptx_powerpoint.py --hang-step export_pdf --max-call-seconds 1.0
+    python3 tools/verify_pptx_powerpoint.py --hang-step export_pdf --max-call-seconds 2.0
     python3 tools/verify_pptx_powerpoint.py --inject-fault pdf_valid
 
 流程：在 PowerPoint 沙箱容器 `tmp` 下建 `ae-accept-<pid>-<随机>` 目录，用仓库自带 `pptx_build` 生成合成两页 PPTX
@@ -165,7 +165,7 @@ def evaluate_checks(metrics: dict, expectations: dict) -> list[Check]:
 
 def apply_fault_injection(expectations: dict, fault_names) -> dict:
     modified = dict(expectations)
-    for name in fault_names:
+    for name in set(fault_names):
         value = modified[name]
         if isinstance(value, bool):
             modified[name] = not value
@@ -277,11 +277,13 @@ def script_close_copy(bundle: str, copy: Path) -> str:
         + '\treturn "closed"\n'
     )
     refs = f"set |file0| to POSIX file {_q(posix)}\nset |hfs0| to (|file0| as text)\n"
-    return refs + _tell(bundle, body)
+    guard = f'if not (running of application id {_q(bundle)}) then return "absent"\n'
+    return guard + refs + _tell(bundle, body)
 
 
 def script_quit_if_idle(bundle: str) -> str:
-    return _tell(bundle, "\tif (count of presentations) is 0 then quit\n")
+    guard = f'if not (running of application id {_q(bundle)}) then return "absent"\n'
+    return guard + _tell(bundle, '\tif (count of presentations) is not 0 then return "busy"\n\tquit\n')
 
 
 def script_running(bundle: str) -> str:
@@ -299,13 +301,14 @@ def _run_osascript(executable: str, script: str, timeout: float) -> str:
     )
     try:
         out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
         if hasattr(os, "killpg"):
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
         with contextlib.suppress(OSError):
             proc.kill()
-        proc.communicate(timeout=10)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=2)
         raise
     stdout = out.decode("utf-8", errors="replace")
     stderr = err.decode("utf-8", errors="replace")
@@ -397,7 +400,10 @@ def _parse_delays(values: list[str]) -> dict[str, float]:
         step, raw = item.split("=", 1)
         if step not in MAIN_STEP_NAMES:
             raise ValueError("unknown_delay_step")
-        seconds = float(raw)
+        try:
+            seconds = float(raw)
+        except ValueError:
+            raise ValueError("invalid_delay_seconds") from None
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError("invalid_delay_seconds")
         delays[step] = delays.get(step, 0.0) + seconds
@@ -421,11 +427,13 @@ class AcceptanceRunner:
         self.bundle = DEFAULT_BUNDLE_ID
         self.container_tmp: Path | None = None
         self.work: Path | None = None
-        self.work_created = False
         self.copy: Path | None = None
         self.pdf: Path | None = None
         self.may_be_open = False
         self.was_running = False
+        self.state_known = False
+        self.cleanup_timeout = None
+        self.cleanup_failed = False
         self.needs_double_absent = False
         self.delays = _parse_delays(args.step_delay)
         if args.hang_step:
@@ -453,11 +461,11 @@ class AcceptanceRunner:
         end = time.monotonic() + seconds
         while True:
             now = time.monotonic()
-            if now >= end:
-                return
             if now >= self.deadline:
                 raise _StepTimeout(step, "total_deadline")
-            time.sleep(min(0.05, end - now))
+            if now >= end:
+                return
+            time.sleep(min(0.05, end - now, self.deadline - now))
 
     def _call(self, step: str, script: str, timeout: float | None = None) -> str:
         remaining_total = self.deadline - time.monotonic()
@@ -485,7 +493,11 @@ class AcceptanceRunner:
     def _run_step(self, step: str, fn) -> bool:
         started = time.monotonic()
         try:
+            if started >= self.deadline:
+                raise _StepTimeout(step, "total_deadline")
             fn()
+            if time.monotonic() >= self.deadline:
+                raise _StepTimeout(step, "total_deadline")
         except _StepTimeout:
             elapsed = time.monotonic() - started
             self.step_seconds[step] = elapsed
@@ -517,6 +529,8 @@ class AcceptanceRunner:
         if app is None:
             raise _StepFailed("precheck", "no_powerpoint")
         self.bundle = _bundle_id(app)
+        if self.bundle.lower() != DEFAULT_BUNDLE_ID.lower():
+            raise _StepFailed("precheck", "invalid_bundle")
         container = Path.home() / "Library" / "Containers" / self.bundle / "Data"
         if not container.is_dir():
             self.metrics["sandbox_tmp_available"] = False
@@ -527,7 +541,7 @@ class AcceptanceRunner:
         self.metrics["sandbox_tmp_available"] = tmp_dir.is_dir()
         self.metrics["ae_tmp_dirs_before"] = _count_prefix_entries(tmp_dir, PREFIX)
 
-    def _read_state_counts(self, step: str, timeout: float) -> tuple[bool, int, int]:
+    def _read_state_counts(self, step: str, timeout: float | None = None) -> tuple[bool, int, int]:
         out = self._call(step, script_state_counts(self.bundle), timeout=timeout).strip()
         parts = out.split()
         if len(parts) != 3:
@@ -536,13 +550,16 @@ class AcceptanceRunner:
             running_flag, total, ae_count = (int(part) for part in parts)
         except ValueError:
             raise _StepFailed(step, "bad_count_reply") from None
+        if running_flag not in (0, 1) or not 0 <= ae_count <= total or (not running_flag and total):
+            raise _StepFailed(step, "bad_count_reply")
         return running_flag == 1, total, ae_count
 
     def _step_state_before(self) -> None:
         delay = self._delay("state_before")
         if delay:
             self._sleep_local("state_before", delay)
-        running, total, ae_count = self._read_state_counts("state_before", self.main_call_timeout)
+        running, total, ae_count = self._read_state_counts("state_before")
+        self.state_known = True
         self.metrics["powerpoint_running_before"] = running
         self.metrics["docs_total_before"] = total
         self.metrics["ae_open_docs_before"] = ae_count
@@ -558,7 +575,6 @@ class AcceptanceRunner:
         work = self.container_tmp / f"ae-accept-{os.getpid()}-{token}"
         work.mkdir(mode=0o700)
         self.work = work
-        self.work_created = True
         copy = work / f"ae-{token}.pptx"
         _load_pptx_build().build_deck(_synthetic_spec(), copy)
         copy.chmod(0o600)
@@ -570,13 +586,17 @@ class AcceptanceRunner:
         if self.copy is None:
             raise _StepFailed("open_copy", "no_copy")
         self.may_be_open = True
-        self._call("open_copy", script_open_copy(self.bundle, self.copy, self._delay("open_copy")))
+        reply = self._call("open_copy", script_open_copy(self.bundle, self.copy, self._delay("open_copy")))
+        if reply.strip() != "opened":
+            raise _StepFailed("open_copy", "bad_open_reply")
         self.metrics["copy_opened"] = True
 
     def _step_export_pdf(self) -> None:
         if self.copy is None or self.pdf is None:
             raise _StepFailed("export_pdf", "no_copy")
-        self._call("export_pdf", script_export_pdf(self.bundle, self.copy, self.pdf, self._delay("export_pdf")))
+        reply = self._call("export_pdf", script_export_pdf(self.bundle, self.copy, self.pdf, self._delay("export_pdf")))
+        if reply.strip() != "saved":
+            raise _StepFailed("export_pdf", "bad_export_reply")
         self.metrics["export_completed"] = True
 
     def _step_verify_pdf(self) -> None:
@@ -590,134 +610,99 @@ class AcceptanceRunner:
                 valid = fh.read(5) == b"%PDF-"
         self.metrics["pdf_valid"] = valid
 
-    def _close_copy_once(self, timeout: float) -> str:
-        assert self.copy is not None
-        try:
-            return _run_osascript(
-                self.osascript,
-                _wrap_timeout(script_close_copy(self.bundle, self.copy), timeout),
-                timeout,
-            ).strip()
-        except subprocess.TimeoutExpired:
-            return "timeout"
-        except (_OsascriptError, OSError):
-            return "error"
-
-    def _powerpoint_running_now(self, timeout: float) -> bool:
-        try:
-            out = _run_osascript(self.osascript, script_running(self.bundle), timeout).strip()
-            return out == "true"
-        except (subprocess.TimeoutExpired, _OsascriptError, OSError):
-            return False
-
     def _cleanup_close(self) -> None:
-        started = time.monotonic()
-        timed_out = False
-        attempts = 0
-        if self.copy is not None and self.may_be_open:
-            budget = self.cleanup_call_timeout * CLOSE_ATTEMPTS + CLOSE_RETRY_SECONDS * CLOSE_ATTEMPTS + 5.0
-            close_deadline = started + budget
-            if self._powerpoint_running_now(
-                min(self.cleanup_call_timeout, max(0.5, close_deadline - time.monotonic()))
-            ):
-                absent = 0
-                required_absent = 2 if self.needs_double_absent else 1
-                for _ in range(CLOSE_ATTEMPTS):
-                    now = time.monotonic()
-                    if now >= close_deadline:
-                        timed_out = True
-                        break
-                    attempts += 1
-                    timeout = min(self.cleanup_call_timeout, max(0.1, close_deadline - now))
-                    state = self._close_copy_once(timeout)
-                    if state == "timeout":
-                        timed_out = True
-                        absent = 0
-                    elif state == "closed":
-                        self.metrics["close_confirmed"] = True
-                        break
-                    elif state == "absent":
-                        absent += 1
-                        if absent >= required_absent:
-                            self.metrics["close_confirmed"] = True
-                            break
-                    else:
-                        absent = 0
-                    remaining = close_deadline - time.monotonic()
-                    if remaining > 0:
-                        time.sleep(min(CLOSE_RETRY_SECONDS, remaining))
-            else:
-                self.metrics["close_confirmed"] = True
-        else:
+        if self.copy is None or not self.may_be_open:
             self.metrics["close_confirmed"] = True
-        elapsed = time.monotonic() - started
-        ok = bool(self.metrics["close_confirmed"])
-        self._print(f"step close_copy ok={_format_value(ok)} timeout={_format_value(timed_out)} seconds={elapsed:.3f}")
+            return
+        # 在同一段 AppleScript 内检查运行态和完整路径，查询失败不能当成应用已退出。
+        script = script_close_copy(self.bundle, self.copy)
+        confirmations = 0
+        required = 2 if self.needs_double_absent else 1
+        for attempt in range(CLOSE_ATTEMPTS):
+            if attempt:
+                time.sleep(CLOSE_RETRY_SECONDS)
+            try:
+                state = self._call("close_copy", script, self.cleanup_call_timeout).strip()
+            except _StepTimeout as exc:
+                self.cleanup_timeout = self.cleanup_timeout or exc
+                state = "unknown"
+            except _StepFailed:
+                state = "unknown"
+            if state == "closed":
+                # 刚才还打开着，之前的缺席记录失效。关闭后已按完整路径查过一次。
+                confirmations = 1
+            elif state == "absent":
+                confirmations += 1
+            else:
+                confirmations = 0
+            if confirmations >= required:
+                self.metrics["close_confirmed"] = True
+                return
+        raise _StepFailed("close_copy", "unconfirmed_close")
 
     def _cleanup_remove(self) -> None:
-        started = time.monotonic()
-        removed_ok = True
         if self.work is not None and self.work.exists():
-            if self.metrics["close_confirmed"]:
-                try:
-                    shutil.rmtree(self.work)
-                except OSError:
-                    pass
-            removed_ok = not self.work.exists()
-        self.metrics["workdir_removed"] = removed_ok
-        elapsed = time.monotonic() - started
-        self._print(f"step remove_workdir ok={_format_value(removed_ok)} timeout=False seconds={elapsed:.3f}")
+            if not self.metrics["close_confirmed"]:
+                raise _StepFailed("remove_workdir", "unconfirmed_close")
+            shutil.rmtree(self.work)
+        self.metrics["workdir_removed"] = self.work is None or not self.work.exists()
 
     def _cleanup_quit_idle(self) -> None:
-        started = time.monotonic()
-        timed_out = False
-        if not self.was_running and self.metrics["close_confirmed"] and self.copy is not None:
-            try:
-                _run_osascript(
-                    self.osascript,
-                    script_quit_if_idle(self.bundle),
-                    self.cleanup_call_timeout,
-                )
-            except subprocess.TimeoutExpired:
-                timed_out = True
-            except (_OsascriptError, OSError):
-                pass
-            poll_deadline = time.monotonic() + QUIT_WAIT_SECONDS
-            while time.monotonic() < poll_deadline:
-                if not self._powerpoint_running_now(min(2.0, self.cleanup_call_timeout)):
-                    break
-                time.sleep(0.25)
-        elapsed = time.monotonic() - started
-        self._print(f"step quit_idle ok=True timeout={_format_value(timed_out)} seconds={elapsed:.3f}")
+        if self.was_running or not self.may_be_open or not self.metrics["close_confirmed"]:
+            return
+        reply = self._call("quit_idle", script_quit_if_idle(self.bundle), self.cleanup_call_timeout).strip()
+        if reply == "absent":
+            return
+        if reply == "busy":
+            raise _StepFailed("quit_idle", "other_presentations")
+        deadline = time.monotonic() + QUIT_WAIT_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _StepTimeout("quit_idle")
+            running = self._call("quit_idle", script_running(self.bundle), min(self.cleanup_call_timeout, remaining))
+            if running.strip() == "false":
+                return
+            if running.strip() != "true":
+                raise _StepFailed("quit_idle", "bad_running_reply")
+            time.sleep(min(0.25, remaining))
 
     def _cleanup_state_after(self) -> None:
-        started = time.monotonic()
-        timed_out = False
-        if self.container_tmp is not None and self.metrics["powerpoint_installed"]:
-            timeout = self.cleanup_call_timeout
-            try:
-                running, total, ae_count = self._read_state_counts("state_after", timeout)
-                self.metrics["powerpoint_running_after"] = running
-                self.metrics["docs_total_after"] = total
-                self.metrics["ae_open_docs_after"] = ae_count
-            except _StepTimeout:
-                timed_out = True
-                self.metrics["ae_open_docs_after"] = -1
-                self.metrics["other_docs_delta"] = -1
-            except _StepFailed:
-                self.metrics["ae_open_docs_after"] = -1
+        # 未采集到的值用 -1 表示，布尔值和计数的判定均不得据此通过。
+        self.metrics.update(
+            powerpoint_running_after=-1,
+            docs_total_after=-1,
+            ae_open_docs_after=-1,
+            ae_tmp_dirs_after=-1,
+            other_docs_delta=-1,
+        )
+        if self.container_tmp is not None:
             self.metrics["ae_tmp_dirs_after"] = _count_prefix_entries(self.container_tmp, PREFIX)
-        else:
-            self.metrics["powerpoint_running_after"] = self.metrics["powerpoint_running_before"]
-            self.metrics["ae_tmp_dirs_after"] = self.metrics["ae_tmp_dirs_before"]
-            self.metrics["docs_total_after"] = self.metrics["docs_total_before"]
+        if not self.state_known:
+            raise _StepFailed("state_after", "missing_baseline")
+        running, total, ae_count = self._read_state_counts("state_after", self.cleanup_call_timeout)
+        self.metrics["powerpoint_running_after"] = running
+        self.metrics["docs_total_after"] = total
+        self.metrics["ae_open_docs_after"] = ae_count
         other_before = self.metrics["docs_total_before"] - self.metrics["ae_open_docs_before"]
-        other_after = self.metrics["docs_total_after"] - self.metrics["ae_open_docs_after"]
-        if not timed_out and self.metrics["ae_open_docs_after"] >= 0:
-            self.metrics["other_docs_delta"] = other_after - other_before
+        self.metrics["other_docs_delta"] = (total - ae_count) - other_before
+
+    def _cleanup_step(self, step: str, fn) -> None:
+        started = time.monotonic()
+        ok = False
+        try:
+            fn()
+            ok = True
+        except _StepTimeout as exc:
+            self.cleanup_timeout = self.cleanup_timeout or exc
+        except _StepFailed as exc:
+            self._print(f"error step={step} code={exc.code}")
+        except Exception as exc:
+            self._print(f"error step={step} code={type(exc).__name__}")
+        self.cleanup_failed |= not ok
+        timed_out = self.cleanup_timeout is not None and self.cleanup_timeout.step == step
         elapsed = time.monotonic() - started
-        ok = not timed_out and self.metrics["ae_open_docs_after"] >= 0
-        self._print(f"step state_after ok={_format_value(ok)} timeout={_format_value(timed_out)} seconds={elapsed:.3f}")
+        self._print(f"step {step} ok={ok} timeout={timed_out} seconds={elapsed:.3f}")
 
     def _cleanup(self) -> None:
         blocked = False
@@ -729,10 +714,10 @@ class AcceptanceRunner:
             except OSError:
                 blocked = False
         try:
-            self._cleanup_close()
-            self._cleanup_remove()
-            self._cleanup_quit_idle()
-            self._cleanup_state_after()
+            self._cleanup_step("close_copy", self._cleanup_close)
+            self._cleanup_step("remove_workdir", self._cleanup_remove)
+            self._cleanup_step("quit_idle", self._cleanup_quit_idle)
+            self._cleanup_step("state_after", self._cleanup_state_after)
         finally:
             if blocked and old_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
@@ -748,6 +733,7 @@ class AcceptanceRunner:
         )
         timeout_exc: _StepTimeout | None = None
         interrupted = False
+        completed = False
         try:
             for step, fn in main_steps:
                 try:
@@ -761,14 +747,19 @@ class AcceptanceRunner:
                     if step in ("open_copy", "export_pdf"):
                         self.needs_double_absent = True
                     break
+            else:
+                completed = True
         except KeyboardInterrupt:
             interrupted = True
             self.needs_double_absent = True
         finally:
             try:
                 self._cleanup()
+            except KeyboardInterrupt:
+                interrupted = True
             except Exception:
-                self.metrics["close_confirmed"] = False
+                self.cleanup_failed = True
+        timeout_exc = timeout_exc or self.cleanup_timeout
         for key in (
             "powerpoint_installed",
             "sandbox_tmp_available",
@@ -784,14 +775,16 @@ class AcceptanceRunner:
         ):
             self._print(f"metric {key}={_format_value(self.metrics[key])}")
         expectations = default_expectations(self.metrics)
-        expectations = apply_fault_injection(expectations, self.args.inject_fault)
+        # 校准只破坏原本通过的判定，不能反过来掩盖真实故障。
+        passing = {c.name for c in evaluate_checks(self.metrics, expectations) if c.ok}
+        expectations = apply_fault_injection(expectations, passing.intersection(self.args.inject_fault))
         checks = evaluate_checks(self.metrics, expectations)
         for check in checks:
             self._print(
                 f"check {check.name} expected={_format_value(check.expected)} "
                 f"actual={_format_value(check.actual)} ok={_format_value(check.ok)}"
             )
-        all_ok = all(check.ok for check in checks) and not interrupted
+        all_ok = completed and not self.cleanup_failed and not interrupted and all(check.ok for check in checks)
         total_seconds = time.monotonic() - self.started
         if timeout_exc is not None:
             self._print(

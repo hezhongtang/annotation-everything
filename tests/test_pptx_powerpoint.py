@@ -977,17 +977,23 @@ if "close every" in text or "active presentation" in text:
 delay_match = re.search(r"^\tdelay ([0-9]+\.[0-9]{3})$", text, re.MULTILINE)
 delay_seconds = float(delay_match.group(1)) if delay_match else 0.0
 
-if "running of application id" in text and "count of presentations" not in text:
+if "running of application id" in text and "count of presentations" not in text and "|thePres|" not in text:
     log({"action": "running"})
     print("true" if state.get("running") else "false")
-elif "then quit" in text:
+elif "\tquit\n" in text:
     log({"action": "quit", "open_count": len(state.get("open", []))})
+    if config.get("on_quit") == "fail":
+        fail("quit failed")
     if not state.get("open"):
         state["running"] = False
         save()
     print("ok")
 elif 'whose name begins with "ae-"' in text:
     log({"action": "counts"})
+    if config.get("on_counts") == "hang":
+        time.sleep(60)
+    if config.get("after_close") == "fail" and state.get("closed"):
+        fail("unable to get final counts")
     if not state.get("running"):
         print("0 0 0")
     else:
@@ -1012,6 +1018,7 @@ elif "close (item 1 of |thePres|) saving no" in text and "as save as PDF" not in
         print("stuck")
         sys.exit(0)
     state["open"] = [item for item in state.get("open", []) if item != deck]
+    state["closed"] = True
     save()
     print("closed")
 elif "as save as PDF" in text:
@@ -1063,12 +1070,6 @@ class VerifyPowerpointScriptTests(unittest.TestCase):
         self.home = self.root / "home"
         self.container_tmp = self.home / "Library" / "Containers" / BUNDLE_ID / "Data" / "tmp"
         self.container_tmp.mkdir(parents=True)
-        for patcher in (
-            mock.patch.object(sys, "platform", "darwin"),
-            mock.patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
         self.write_scene()
 
     def write_scene(self, running: bool = True, open_decks=None, **config) -> None:
@@ -1088,11 +1089,22 @@ class VerifyPowerpointScriptTests(unittest.TestCase):
 
     def cli(self, *args: str, outer_timeout: float = 20.0):
         env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        # 新解释器不会继承父进程的 mock。仅替换被测模块的 sys，保留标准库的真实平台。
+        runner = """
+import sys
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv.pop(1))
+import verify_pptx_powerpoint as tool
+tool.sys = SimpleNamespace(platform="darwin", stdout=sys.stdout)
+sys.exit(tool.main(sys.argv[1:]))
+"""
         started = time.monotonic()
         done = subprocess.run(
             [
                 sys.executable,
-                str(ACCEPTANCE_TOOL),
+                "-c",
+                runner,
+                str(ACCEPTANCE_TOOL.parent),
                 "--osascript",
                 str(self.fake_osascript),
                 "--app",
@@ -1233,6 +1245,7 @@ class VerifyPowerpointScriptTests(unittest.TestCase):
         self.assertEqual(code, 2, stdout + stderr)
         self.assertIn("step open_copy ok=False timeout=True", stdout)
         self.assertIn("timeout_step=open_copy", stdout)
+        self.assertEqual(sum(e["action"] == "close_attempt" for e in self.events()), 2)
         self.assertEqual(self.read_state()["open"], [self.SECRET_USER_DECK], "打开阶段超时遗留的副本也被关掉")
         self.assertEqual(self.leftover_dirs(), [])
         self.assert_no_secret_leak(stdout, stderr)
@@ -1249,6 +1262,54 @@ class VerifyPowerpointScriptTests(unittest.TestCase):
         self.assertIn("timeout_step=export_pdf timeout_kind=total_deadline", stdout)
         self.assertEqual(self.read_state()["open"], [])
         self.assertEqual(self.leftover_dirs(), [])
+
+    def test_first_count_is_also_bounded_by_total_deadline(self):
+        self.write_scene(on_counts="hang")
+        code, stdout, stderr, _ = self.cli("--total-seconds", "0.6", outer_timeout=8.0)
+        self.assertEqual(code, 2, stdout + stderr)
+        self.assertIn("timeout_step=state_before timeout_kind=total_deadline", stdout)
+        self.assertEqual([e["action"] for e in self.events()], ["counts"])
+        self.assertEqual(self.leftover_dirs(), [])
+
+    def test_cleanup_timeout_keeps_copy_and_reports_the_failed_step(self):
+        self.write_scene(on_close="hang")
+        code, stdout, stderr, _ = self.cli("--cleanup-call-seconds", "0.5")
+        self.assertEqual(code, 2, stdout + stderr)
+        self.assertIn("timeout_step=close_copy", stdout)
+        self.assertIn("step close_copy ok=False timeout=True", stdout)
+        self.assertEqual(len(self.leftover_dirs()), 1)
+        self.assertTrue(Path(self.read_state()["open"][0]).is_file())
+
+    def test_failed_count_and_failed_quit_cannot_report_success(self):
+        self.write_scene(after_close="fail")
+        code, stdout, stderr, _ = self.cli()
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("check other_docs_untouched expected=0 actual=-1 ok=False", stdout)
+        self.assertIn("step state_after ok=False", stdout)
+        self.write_scene(running=False, on_quit="fail")
+        code, stdout, stderr, _ = self.cli()
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("step quit_idle ok=False", stdout)
+
+    def test_interrupt_reaps_osascript_before_cleanup(self):
+        with (
+            mock.patch.object(VERIFY_TOOL.subprocess, "Popen") as popen,
+            mock.patch.object(VERIFY_TOOL.os, "killpg", create=True) as killpg,
+        ):
+            child = popen.return_value
+            child.communicate.side_effect = [KeyboardInterrupt(), (b"", b"")]
+            with self.assertRaises(KeyboardInterrupt):
+                VERIFY_TOOL._run_osascript("synthetic", "synthetic", 1)
+            killpg.assert_called_once_with(child.pid, signal.SIGKILL)
+            self.assertEqual(child.communicate.call_count, 2)
+
+    def test_failed_close_query_never_counts_as_absence(self):
+        self.write_scene(on_close="fail")
+        code, stdout, stderr, _ = self.cli("--inject-fault", "own_copy_closed")
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("check own_copy_closed expected=True actual=False ok=False", stdout)
+        self.assertTrue(Path(self.read_state()["open"][0]).is_file())
+        self.assert_no_secret_leak(stdout, stderr)
 
     def test_open_refused_failure_still_runs_cleanup_and_reports_step(self):
         self.write_scene(running=True, open_decks=[self.SECRET_USER_DECK], on_open="fail")
@@ -1322,7 +1383,7 @@ class VerifyPowerpointScriptTests(unittest.TestCase):
 
         for name in ("pdf_valid", "ae_open_docs_restored"):
             with self.subTest(check=name):
-                code, stdout, stderr, _ = self.cli("--inject-fault", name)
+                code, stdout, stderr, _ = self.cli("--inject-fault", name, "--inject-fault", name)
                 self.assertEqual(code, 1, stdout + stderr)
                 check_lines = [line for line in stdout.splitlines() if line.startswith("check ")]
                 failed = [line for line in check_lines if line.endswith("ok=False")]

@@ -21,7 +21,7 @@ PowerPoint 导出的具体协议以 [ADR 0011](../adr/0011-pptx-images-from-powe
 
 ## 3. 最小化输出与隐私
 
-- **输出白名单。** 默认 stdout/stderr 只包含：步骤名、`ok=True/False`、`timeout=True/False`、耗时秒数、整数计数、布尔值指标、判定名及其期望值/实际值（同样只有整数或布尔值）、固定错误类别码、最终总结布尔值。不读取也不写出使用者已打开文稿的名称或路径；连本脚本自己临时目录的绝对路径也不打印（出问题时用步骤名、计数与 `leftover` 布尔标记定位）。
+- **输出白名单。** 默认 stdout/stderr 只包含：步骤名、`ok=True/False`、`timeout=True/False`、耗时秒数、整数计数、布尔值指标、判定名及其期望值/实际值（同样只有整数或布尔值）、固定错误类别码、最终总结布尔值。不读取也不写出使用者已打开文稿的名称或路径；连本脚本自己临时目录的绝对路径也不打印（出问题时用步骤名、计数与 `workdir_removed` 判定定位）。
 - **统计只让服务端返回整数或布尔值。** 用只返回数字的表达式计数，不把文稿列表拉到 Python 再筛。真机 PowerPoint 16.118.1 上要注意一个实测细节：无匹配文稿时 `count (every presentation whose name begins with "ae-")` 返回的是 `missing value`（退出码仍为 0），不是 `0`；`count of presentations` 在空列表时返回 `0`。因此计数脚本要在 AppleScript 内处理 `missing value` 并保证返回纯整数，例如：
 
   ```applescript
@@ -113,24 +113,24 @@ python3 tools/verify_pptx_powerpoint.py
 | `--hang-step <step>` | 无 | 让指定主流程步骤额外等待 `--hang-seconds`（在 AppleScript 里插入 `delay` 或本地切片等待），仅限主流程步骤，不能指向清理步骤 |
 | `--hang-seconds <float>` | `60` | `--hang-step` 的挂住时长（秒） |
 | `--step-delay <step>=<seconds>` | 无，可重复 | 给指定主流程步骤追加等待秒数，例如 `--step-delay export_pdf=5` |
-| `--inject-fault <name>` | 无，可重复 | 反向校准用：把指定判定（见 `--list-checks`）的期望值改错，只改判定不改清理 |
+| `--inject-fault <name>` | 无，可重复 | 只改变原本通过的判定的期望值。重复指定同一项仅注入一次，不影响清理 |
 | `--list-checks` | 关 | 只打印全部判定名并返回 0，不检查平台、不接触 PowerPoint |
 
 超时与清理耗时上限：
 
 - 正常步骤超时在设定的 `--max-call-seconds`（或总期限剩余预算）处由 Python 强杀整个 `osascript` 进程组。
-- 超时后跳过剩余主流程步骤直接进入清理。清理单次超时默认为 `max(5, min(20, 主流程单次超时))`，最多尝试关闭 `4` 次、每次间隔最多 `0.5` 秒，另有查询运行状态、退出空闲应用与末尾计数的有限超时，因此清理宽限是有界的。例如 `--hang-step export_pdf --max-call-seconds 0.8` 的保守预期上限约为「超时前步骤耗时 + 0.8 秒 + 清理预算上限（数十秒级）」，实测通常在数秒内结束。清理期间屏蔽 SIGINT，避免第二次 Ctrl+C 打断「先关后删」。
+- 超时后跳过剩余主流程步骤直接进入清理。清理单次超时默认为 `max(5, min(20, 主流程单次超时))`，最多尝试关闭 `4` 次、每次间隔最多 `0.5` 秒，另有查询运行状态、退出空闲应用与末尾计数的有限超时，因此清理宽限是有界的。主流程的总期限也约束第一次文稿计数。超时或 Ctrl+C 时先终止并回收子进程，再执行关闭。若关闭查询失败或返回未知状态，脚本会重试，仍无法确认时保留副本。清理期间屏蔽 SIGINT，避免第二次 Ctrl+C 打断「先关后删」。
 
 ### 非 macOS 跳过行为与退出码
 
-- 非 macOS（`sys.platform != "darwin"`）：在任何参数校验、建目录或 PowerPoint 调用之前，输出一行 `skip platform=<平台> ok=True reason=non_macos` 并返回退出码 `0`（`--list-checks` 同样可在任意平台只读执行）。
+- 非 macOS（`sys.platform != "darwin"`）在解析命令行后、建目录或 PowerPoint 调用之前，输出一行 `skip platform=<平台> ok=True reason=non_macos` 并返回退出码 `0`（`--list-checks` 同样可在任意平台只读执行）。
 - 退出码 `0`：全部判定 `ok=True` 且主流程无超时/中断；非 macOS 跳过同样返回 `0`。
 - 退出码 `1`：前置条件不满足、业务步骤非超时失败、任一判定 `ok=False`（含故障注入）、或 Ctrl+C 中断（完成清理后）。
-- 退出码 `2`：单次调用超时（含 Apple event 超时 `-1712`）或总期限超时，summary 行带 `timeout=True` 与 `timeout_step=<步骤名>`。
+- 退出码 `2`：主流程或清理调用超时（含 Apple event 超时 `-1712`）或总期限超时，summary 行带 `timeout=True` 与 `timeout_step=<步骤名>`。
 
 ### 输出、清理与隐私保证
 
-- 默认输出只有 `step ...`、`metric ...`（整数或布尔值）、`check ... expected=<整数或布尔> actual=<整数或布尔> ok=<bool>` 和 `summary ok=...` 行。不打印任何文稿名称或文件路径，也不打印 `osascript` 原始 stderr。
+- 默认输出只有 `step ...`、`metric ...`（整数或布尔值）、`check ... expected=<整数或布尔> actual=<整数或布尔> ok=<bool>` 和 `summary ok=...` 行。未能取得的结束状态以 `-1` 表示，对应检查失败。不打印任何文稿名称或文件路径，也不打印 `osascript` 原始 stderr。
 - 只按本脚本生成的副本全路径（POSIX/HFS）匹配并关闭该副本，绝不用 `close every document`、活动文稿、序号或按 `ae-` 前缀批量关闭；绝不动使用者原本打开的文稿或原本就运行的 PowerPoint。
 - 先确认副本关闭（超时/中断后需连续两次确认不在文稿列表），再 `shutil.rmtree` 本脚本创建的临时目录；确认不了关闭就保留目录并报失败，绝不制造幽灵副本。若 PowerPoint 由本脚本启动且副本已关、无其他文稿，则让它退出并核对运行状态回到基线。
 
@@ -140,28 +140,33 @@ PowerPoint 升级或导出协议改动后应重跑本脚本。真机验收结果
 
 1. **环境与基线**：macOS 版本（`sw_vers -productVersion`）、PowerPoint 版本；运行前 PowerPoint 是否在运行、总文稿计数、`ae-` 文稿计数、沙箱 `tmp` 下 `ae-` 目录计数（基线应为 0；若因历史残留非 0，先核实并只清理确认的 `ae-` 残留后再测）。若运行前已有使用者文稿打开（总文稿计数 > 0），同时说明本次覆盖了「非空文稿列表」边界；若总文稿计数为 0，则说明覆盖了「空文稿列表、非空应用进程」边界（文档列表为空的边界）。
 2. **正常完整运行**：完整命令（`python3 tools/verify_pptx_powerpoint.py`）、stdout 全文（确认只有步骤名、计数、布尔值与耗时）、退出码（应为 0）、实际耗时，以及运行后独立只读命令的输出（见下）。
-3. **人为挂住自终止**：命令（例如 `python3 tools/verify_pptx_powerpoint.py --hang-step export_pdf --max-call-seconds 0.8`，挂在 `open_copy` 已成功之后的 `export_pdf` 步骤，保证超时时自己的文稿已打开）、stdout（应看到 `step export_pdf ... timeout=True` 与 `timeout_step=export_pdf`）、非 0 退出码、预期耗时上限与实际耗时、清理项判定（`own_copy_closed`、`workdir_removed`、`ae_open_docs_restored` 等应为 `ok=True`），以及独立计数命令确认 `ae-` 文稿数与 `ae-` 目录数回到基线、总文稿计数不变。
+3. **人为挂住自终止**：命令（例如 `python3 tools/verify_pptx_powerpoint.py --hang-step export_pdf --max-call-seconds 2.0 --hang-seconds 30`，先确认 `open_copy` 已成功。若打开步骤先超时，按实测应答时间调高单次上限，保持上限短于挂起时间）、stdout（应看到 `step export_pdf ... timeout=True` 与 `timeout_step=export_pdf`）、非 0 退出码、预期耗时上限与实际耗时、清理项判定（`own_copy_closed`、`workdir_removed`、`ae_open_docs_restored` 等应为 `ok=True`），以及独立计数命令确认 `ae-` 文稿数与 `ae-` 目录数回到基线、总文稿计数不变。
 4. **反向校准实测**：对 `--list-checks` 的每条判定用 `--inject-fault <name>` 在真机上各跑一次（或贴出循环汇总与代表性完整输出），证明每次只有对应那条 `check ... ok=False`、其余 `ok=True`、退出码非 0；随后再跑一次无注入正常验收确认恢复全 `ok=True`、退出码 0、无残留。
 5. **不进入自动验证的证据**：`python3 verify.py plan --group all --phase pr --json` 的实际验证组、`fallback` 回退类型，以及验证组与浏览器场景列表均不含 `tools/verify_pptx_powerpoint.py` 的核对结果。
 
-运行后独立只读核验命令（只输出整数，不列出或打印任何文稿名/目录名；贴进 PR 前确认输出本身只有数字）：
+运行前后分别执行下列独立只读核验。四列依次表示 PowerPoint 运行状态（1 或 0）、文稿总数、`ae-` 文稿数、`ae-` 临时目录数。超时、权限受阻或无法读取时只报告核验失败，不能记为零。
 
 ```bash
-# PowerPoint 正在运行时统计 ae- 文稿数（无匹配也返回 0）；未运行时直接视为 0
-osascript -e 'if not (running of application id "com.microsoft.Powerpoint") then return 0' \
-          -e 'tell application id "com.microsoft.Powerpoint"' \
-          -e 'set |aeDocs| to (every presentation whose name begins with "ae-")' \
-          -e 'set |aeCount| to 0' \
-          -e 'if |aeDocs| is not missing value then set |aeCount| to (count of |aeDocs|)' \
-          -e 'return (|aeCount| as text)' \
-          -e 'end tell'
-
-# 总文稿计数（核对使用者文稿份数未变；PowerPoint 未运行时同理为 0）
-osascript -e 'if not (running of application id "com.microsoft.Powerpoint") then return 0' \
-          -e 'tell application id "com.microsoft.Powerpoint" to return (count of presentations) as text'
-
-# 沙箱 tmp 下 ae- 前缀目录计数（只统计并打印整数，不打印任何目录名）
-python3 -c 'import os, pathlib; p = pathlib.Path.home() / "Library/Containers/com.microsoft.Powerpoint/Data/tmp"; print(sum(1 for n in os.listdir(p) if n.startswith("ae-")) if p.is_dir() else 0)'
+python3 - <<'PY'
+import pathlib, subprocess
+script = '''
+if not (running of application id "com.microsoft.Powerpoint") then return "0 0 0"
+tell application id "com.microsoft.Powerpoint"
+    set |aeDocs| to (every presentation whose name begins with "ae-")
+    set |aeCount| to 0
+    if |aeDocs| is not missing value then set |aeCount| to (count of |aeDocs|)
+    return "1 " & ((count of presentations) as text) & " " & (|aeCount| as text)
+end tell
+'''
+try:
+    result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, timeout=8, check=True)
+    running, total, samples = map(int, result.stdout.split())
+    tmp = pathlib.Path.home() / "Library/Containers/com.microsoft.Powerpoint/Data/tmp"
+    dirs = sum(1 for p in tmp.iterdir() if p.name.startswith("ae-") and p.is_dir())
+except (OSError, ValueError, subprocess.SubprocessError):
+    raise SystemExit("check_failed=True") from None
+print(running, total, samples, dirs)
+PY
 ```
 
 文档与 PR 示例里统一用 `$HOME`、`<临时目录>`、`<副本路径>` 等占位写法，不写真实使用者主目录路径（如 `$HOME` 展开后的绝对路径）或真实文稿名。
