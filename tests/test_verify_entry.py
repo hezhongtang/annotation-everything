@@ -3618,7 +3618,9 @@ class SelectionPlanTests(VerifyEntryTestCase):
         )
         plan = self.selection("--phase", "development")
         self.assertEqual(
-            plan["fallback"]["kind"], "incomplete_manifest", "新增测试未纳入映射，触发清单覆盖检查并保守回退"
+            plan["fallback"]["kind"],
+            "incomplete_manifest",
+            "新增测试即触发清单覆盖检查并保守回退，与是否列入 selectors 无关",
         )
         self.assertIn("tests/test_new_area.py", plan["manifest_check"]["new_tests"])
         self.repo.git("add", "-A")
@@ -3633,6 +3635,59 @@ class SelectionPlanTests(VerifyEntryTestCase):
         plan3 = self.selection("--phase", "development")
         self.assertEqual(plan3["fallback"]["kind"], "incomplete_manifest")
         self.assertIn("tests/test_synth.py", plan3["manifest_check"]["deleted_tests"])
+
+    def test_new_test_listed_in_override_selectors_still_falls_back_for_manifest(self):
+        import unittest.mock as mock
+
+        new_test = "tests/test_new_mapped_area.py"
+        self.repo.write(
+            new_test,
+            UNIT_PASS.replace("AlphaTests", "NewMappedAreaTests").replace("test_alpha_ok", "test_new_mapped_area_ok"),
+        )
+        payload = {
+            "schema": "ae-verify-selection/1",
+            "version": 7,
+            "doc_allowlist": [{"prefix": "README.md", "category": "仓库说明"}],
+            "rules": [
+                {
+                    "id": "r-new-area",
+                    "prefixes": ["tools/new_area/"],
+                    "selectors": [new_test],
+                    "why": "合成覆盖映射把新增测试列入选择器",
+                }
+            ],
+        }
+        # 该词用转义写出，避免测试源码本身被字面 grep 命中
+        forbidden_wording = "\u672a\u7eb3\u5165"
+        previous_env = os.environ.get("AE_SELECTION_MAP")
+        with tempfile.TemporaryDirectory(prefix="ae-override-map-") as map_dir:
+            map_path = Path(map_dir) / "override.json"
+            map_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AE_SELECTION_MAP": str(map_path)}):
+                result = self.repo.run_verify("plan", "--phase", "development", "--json")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                selection = json.loads(result.stdout)["selection"]
+                self.assertEqual(selection["strategy_source"], "override")
+                self.assertEqual(selection["fallback"]["kind"], "incomplete_manifest")
+                reason = selection["fallback"]["reason"]
+                self.assertIn("新增", reason)
+                self.assertIn("测试清单", reason)
+                self.assertNotIn(forbidden_wording, reason)
+                self.assertIn(new_test, selection["manifest_check"]["new_tests"])
+
+                payload["rules"][0]["selectors"] = ["tests/test_synth.py"]
+                map_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                control = self.repo.run_verify("plan", "--phase", "development", "--json")
+                self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+                control_selection = json.loads(control.stdout)["selection"]
+                self.assertEqual(control_selection["strategy_source"], "override")
+                self.assertEqual(control_selection["fallback"]["kind"], "incomplete_manifest")
+                control_reason = control_selection["fallback"]["reason"]
+                self.assertIn("新增", control_reason)
+                self.assertIn("测试清单", control_reason)
+                self.assertNotIn(forbidden_wording, control_reason)
+                self.assertIn(new_test, control_selection["manifest_check"]["new_tests"])
+        self.assertEqual(os.environ.get("AE_SELECTION_MAP"), previous_env)
 
     def test_modified_test_suggests_itself(self):
         self.repo.write("tests/test_synth.py", UNIT_PASS + "\n# 改动\n")
@@ -4150,9 +4205,15 @@ class SelectionBuiltinMapTests(unittest.TestCase):
                 self.assertEqual(selection["suggested"]["groups"], ["unit"])
                 manifest = selection["manifest_check"]
                 self.assertEqual(manifest["new_tests"], paths)
-                missing = [issue for issue in manifest["problems"] if "未纳入" in issue]
-                self.assertNotIn(mapped, " ".join(missing))
-                self.assertEqual(unmapped in " ".join(missing), unmapped in paths)
+                mapped_entries = [issue for issue in manifest["problems"] if "已纳入映射" in issue]
+                self.assertEqual(bool(mapped_entries), mapped in paths)
+                if mapped in paths:
+                    self.assertIn(mapped, " ".join(mapped_entries))
+                self.assertNotIn(unmapped, " ".join(mapped_entries))
+                unmapped_entries = [
+                    issue for issue in manifest["problems"] if unmapped in issue and "测试清单变化" in issue
+                ]
+                self.assertEqual(bool(unmapped_entries), unmapped in paths)
 
     def test_video_sources_and_fixtures_select_all_video_tests_and_playback(self):
         repo = self.builtin_repo("verify-video-review-")
