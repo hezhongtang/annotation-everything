@@ -163,6 +163,7 @@ See the [English format reference](skill/annotation-everything/references/format
 | `verify.py run --group text-trial --phase development --no-reuse` | [Read-only trial for 16 tracked text categories](docs/verify/text-trial.md). Inspect the group plan first. Findings, exceptions and unavailable tools appear separately from required checks |
 | `verify.py fix --baseline HEAD` / `verify.py text-gate` | The first command previews changes. Follow the [ownership and verification steps](docs/verify/text-policy.md) before applying safe Python fixes with `--owned` and `--apply`. The second command enforces the final LF on nonempty tracked SVG files in scope. Other text rules remain in trial |
 | `python3 tools/grade_iteration.py <iteration-dir>` | Grades existing runs only. Check [skill evaluation evidence](docs/verify/skill-evidence.md) for execution, automated assertions and pending grades separately |
+| `python3 tools/verify_pptx_powerpoint.py` | Manual real-machine acceptance on macOS with local Microsoft PowerPoint using a synthetic deck; skips with exit code 0 on non-macOS and stays out of `verify.py` and CI. See [real-machine acceptance](docs/verify/real-machine-acceptance.md) |
 | `build_viewer.py --report … [--script …] --out <review-dir>` | Build a review from HTML, DOCX, PPTX, a local MP4, or a single-engine video project. Documents accept optional speaker notes; `--rebuild <review-dir>` rebuilds it with the recorded options; `--locale auto`, `zh-CN`, or `en` sets the interface language. Omit it and a new review stays in Chinese; a rebuild keeps the saved choice |
 | `build_viewer.py --report deck.pptx --pptx-pdf slides.pdf --out deck-review` | Use an exported PDF for slide images. `--rebuild deck-review` reuses it. Pass `--pptx-pdf updated.pdf` to switch files. A page-count or aspect-ratio mismatch stops the build. |
 | `build_viewer.py --report deck.pptx --pptx-renderer powerpoint --out deck-review` | Export slide images with local PowerPoint on macOS (ask the reviewer first; it opens PowerPoint). `--rebuild` keeps the source: a changed PPTX is exported again, an unchanged one is reused; `--pptx-renderer libreoffice` returns to the default. |
@@ -661,6 +662,7 @@ tools/
 ├── setup-dev.sh                   enables the repository's git hooks and configures blame.ignoreRevsFile
 ├── collect_verify_history.py      reads existing verification artifacts and merge events from GitHub without running tests
 ├── grade_iteration.py             reports skill runs and assertion outcomes separately in grading.json
+├── verify_pptx_powerpoint.py      manual macOS PowerPoint acceptance with synthetic input; skips on non-macOS (see docs/verify/real-machine-acceptance.md)
 ├── text-web/                      Web trial parser and locked dependencies for development and CI
 ├── release.py                     tag a version, backfill Releases and close the milestone after CI passes
 └── git-hooks/                     refuse commits on main, pushes to main and deleting main

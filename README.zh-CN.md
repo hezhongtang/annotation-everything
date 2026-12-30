@@ -163,6 +163,7 @@ python "$S\serve.py" "$env:TEMP\ae-demo"
 | `verify.py run --group text-trial --phase development --no-reuse` | [16 类受控文本的只读试行](docs/verify/text-trial.md)。先查看同组计划。告警、例外、工具受阻与正式检查分列 |
 | `verify.py fix --baseline HEAD` / `verify.py text-gate` | 前者默认只读，按[独占声明与核对步骤](docs/verify/text-policy.md)使用 `--owned` 和 `--apply` 修复安全范围内的 Python 改动。后者要求受控范围内的非空 SVG 以 LF 结尾，其他文本规则继续试行 |
 | `python3 tools/grade_iteration.py <迭代目录>` | 仅判分。按[技能评测说明](docs/verify/skill-evidence.md)分别查看执行、自动断言与待判分范围 |
+| `python3 tools/verify_pptx_powerpoint.py` | macOS + 本机 Microsoft PowerPoint 手动真机验收，只用合成稿件；非 macOS 跳过并返回 0，不进 `verify.py` 自动验证组与 CI。见[真机验收做法](docs/verify/real-machine-acceptance.md) |
 | `build_viewer.py --report … [--script …] --out 审阅目录` | 从 HTML、DOCX、PPTX、本地 MP4 或单引擎视频工程生成对照页，文档可附讲稿。`--rebuild 审阅目录` 按上次记录的参数重新生成；`--locale auto`、`zh-CN` 或 `en` 设定界面语言，省略时新审阅保持中文，重建沿用已保存的选择 |
 | `build_viewer.py --report 演示.pptx --pptx-pdf 画面.pdf --out 演示审阅` | 用导出的 PDF 提供画面。`--rebuild 演示审阅` 沿用原 PDF，可加 `--pptx-pdf 新画面.pdf` 更换文件。页数或宽高比不符时停止构建。 |
 | `build_viewer.py --report 演示.pptx --pptx-renderer powerpoint --out 演示审阅` | macOS 上由本机 PowerPoint 导出画面（需先征得审阅人同意，会打开 PowerPoint）。`--rebuild` 沿用该来源：PPTX 变了自动重新导出，没变则复用；改回默认画面用 `--pptx-renderer libreoffice`。 |
@@ -661,6 +662,7 @@ tools/
 ├── setup-dev.sh                   启用仓库自带的 git 钩子并配置 blame.ignoreRevsFile
 ├── collect_verify_history.py      只读 GitHub 上已有的验证构件与合并事件，不启动测试
 ├── grade_iteration.py             分列技能评测执行与断言结果，写入 grading.json
+├── verify_pptx_powerpoint.py      macOS PowerPoint 手动真机验收（合成稿，非 macOS 跳过，见 docs/verify/real-machine-acceptance.md）
 ├── text-web/                      Web 试行解析器和锁定依赖，仅开发与 CI 使用
 ├── release.py                     CI 通过后打版本标签、补全 Release 并关闭里程碑
 └── git-hooks/                     拒绝在 main 上提交、推送到 main、删除 main
