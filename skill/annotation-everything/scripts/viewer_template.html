@@ -1615,7 +1615,7 @@ function pptxDragSelection(e){
     pptxSel=[];pptxPageOn=false;updatePptxChip();pptxPaintSelection()}
   const end=pptxSlidePoint(e);
   let r=pptxCanvasTextSelect(d.slide,...d.start,...end);
-  // PDF 仍可能含被图片遮住的文字。两端和中间字符都应命中同一个最上层元素。
+  // 字框可能来自被图片遮住的文字。拖选两端和中间字符都应命中同一个最上层元素。
   if(r.ok&&(r.key!==d.hit?.key||pptxHit(d.slide,...end)!==d.hit||
     r.rects.some(({box:[l,t,x,y]})=>pptxHit(d.slide,(l+x)/2,(t+y)/2)!==d.hit))){
     r={ok:false,reason:"ambiguous"}}
