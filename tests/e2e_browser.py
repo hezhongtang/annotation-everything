@@ -86,19 +86,30 @@ def ok(cond, label):
 
 
 def describe_page(page):
-    """超时诊断用的「最后观察到的状态」快照：徽标、提示条、提交状态与批注列表。"""
+    """仅在等待超时时读取页面状态。视频只附带数值和播放状态，不输出媒体地址。"""
     try:
         state = page.evaluate("""() => {
             const g = id => { const el = document.getElementById(id); return el ? el.textContent : null };
+            const root = document.getElementById('host')?.shadowRoot, media = {};
+            for (const id of ['videoPlayer', 'videoCompareBefore', 'videoCompareAfter']) {
+                const v = root?.getElementById(id);
+                if (!v?.currentSrc) continue;
+                const label = root.getElementById(id === 'videoPlayer' ? 'videoFrame' : id + 'Frame');
+                const readout = (label?.value ?? label?.textContent ?? '').match(/[0-9]+$/);
+                media[id] = {currentTime:v.currentTime, duration:v.duration, paused:v.paused, seeking:v.seeking,
+                             ended:v.ended, readyState:v.readyState, error:v.error?.code ?? 0,
+                             frame:readout ? Number(readout[0]) : null};
+            }
             return {mode: g('mode'), toast: g('toast'), hand: g('handState'),
-                    notes: (g('nlist') || '').slice(0, 120)};
+                    notes: (g('nlist') || '').slice(0, 120), media};
         }""")
-        return "mode=%r toast=%r handState=%r nlist=%r" % (
+        snapshot = "mode=%r toast=%r handState=%r nlist=%r" % (
             state.get("mode"),
             state.get("toast"),
             state.get("hand"),
             state.get("notes"),
         )
+        return snapshot + (" media=%r" % state["media"] if state.get("media") else "")
     except Exception as exc:  # 页面已关闭等：快照失败不能掩盖等待超时本身
         return "（页面快照失败：%s: %s）" % (type(exc).__name__, exc)
 
@@ -12956,7 +12967,10 @@ def video_check_endpoint_frame(page, note_id):
             """([playerId,readoutId]) => {
               const root=document.querySelector('#host').shadowRoot,video=root.getElementById(playerId);
               const field=root.getElementById(readoutId);
+              // V1 最后一帧也是 179，直接播到片尾时角标与截断后的读数仍可能都正确。
+              const endpoint=Math.ceil(179*1e6/30)/1e6;
               if(!video.paused || video.seeking || video.readyState<2 ||
+                 Math.abs(video.currentTime-endpoint)>=.000002 ||
                  (field.value ?? field.textContent.replace('Current frame ',''))!=='179')return false;
               const canvas=document.createElement('canvas');canvas.width=1;canvas.height=1;
               const ctx=canvas.getContext('2d');ctx.drawImage(video,15,15,1,1,0,0,1,1);
@@ -12965,7 +12979,7 @@ def video_check_endpoint_frame(page, note_id):
             }""",
             6,
             arg=[player_id, readout_id],
-            condition=f"{player_id} 实际呈现第 179 帧的绿色角标，读数同为 179",
+            condition=f"{player_id} 在 5.966667 秒呈现第 179 帧的绿色角标，读数同为 179",
         )
 
     jump = f"[data-act='video-jump-orig'][data-id='{note_id}']"

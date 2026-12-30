@@ -2292,14 +2292,21 @@ function videoSeekFrame(player,frame,clockOrFps){
   videoIntervals.delete(player);player.pause();player.muted=false;
   videoSeekTime(player,videoFrameTime(frame,clockOrFps));return player.currentTime}
 async function videoPlayInterval(player,anchor,version){const times=videoRangeTimes(anchor,version||anchor);
+  const requestedAt=performance.now();
   const start=videoSeekFrame(player,times.startFrame,version||anchor);
-  videoIntervals.set(player,{start,end:times.endTime});await player.play()}
+  videoIntervals.set(player,{start,end:times.endTime,requestedAt,sawStart:false});await player.play()}
 function videoWatchInterval(player){
   player.addEventListener("pause",()=>{if(player.paused&&!player.ended)videoIntervals.delete(player)});
-  player.addEventListener("seeking",()=>{const range=videoIntervals.get(player);
-    // 第一次 seeking 也可能来自区间自己的起点定位。
-    if(range&&(range.start==null||Math.abs(player.currentTime-range.start)>1e-6))videoIntervals.delete(player)});
-  player.addEventListener("seeked",()=>{const range=videoIntervals.get(player);if(range)range.start=null})}
+  // 预定位或上一轮播放的事件可能在重播后才送达，按创建时间排除旧通知。
+  player.addEventListener("seeking",event=>{const range=videoIntervals.get(player);
+    if(!range||event.timeStamp<range.requestedAt)return;
+    // 仅首次 seeking 可能在起点定位已完成、播放时钟已前进后送达。
+    // 收到第二次不同目标的定位时，即便它也晚到，仍须尊重用户的拖动。
+    const delayedStart=!range.sawStart&&!player.seeking;
+    if(range.start==null||(!delayedStart&&Math.abs(player.currentTime-range.start)>1e-6))videoIntervals.delete(player);
+    else range.sawStart=true});
+  player.addEventListener("seeked",event=>{const range=videoIntervals.get(player);
+    if(range?.sawStart&&event.timeStamp>=range.requestedAt&&!player.seeking)range.start=null})}
 function videoRangeTick(player){const range=videoIntervals.get(player);
   if(!range||player.seeking||(player.paused&&!player.ended)||player.currentTime+1e-6<range.end)return;
   videoIntervals.delete(player);player.pause();videoSeekTime(player,range.end)}
@@ -2741,7 +2748,10 @@ function videoCompareLoadSide(el,url,spec,onReady){
   videoCancelSelection(el);el.controls=!spec||spec.kind!=="frame";
   if(!url){el.pause();if(el.getAttribute("src")){el.removeAttribute("src");el.load()}if(onReady)onReady();return}
   videoLoadMedia(el,url);
-  const apply=()=>{el.pause();el.muted=false;videoSeekTime(el,spec?spec.seekTime:0);if(onReady)onReady()};
+  const apply=()=>{
+    // 元数据到达前已点击播放时，由播放回调定位一次。若用户已取消播放，仍展示预览帧。
+    if(!videoPendingPlays.has(el)){el.pause();el.muted=false;videoSeekTime(el,spec?spec.seekTime:0)}
+    if(onReady)onReady()};
   videoAfterMetadata(el,apply)}
 function videoRelocateKindSync(){
   const kind=(sr.getElementById("videoRelocateKind")||{}).value||"frame";
@@ -2929,6 +2939,8 @@ async function videoComparePlay(side){
   const url=el.getAttribute("src"),spec=url===info.url?info.spec:null,ver=info.version;
   videoLoadMedia(el,url);
   return videoAfterMetadata(el,()=>{
+    // readyState 可能先于 loadedmetadata 就绪，不能让尚在排队的预览稍后暂停播放。
+    videoPendingPositions.get(el)?.();
     el.muted=false;
     if(spec&&spec.playRange)return videoPlayInterval(el,spec.playRange,ver);
     videoIntervals.delete(el);
