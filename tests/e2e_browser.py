@@ -7542,11 +7542,47 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
         }""",
             boxes,
         )
+        # PDF 仍可能含有图片下的文字。把较高层级的图片盖在第三个字上，分别拖到它和拖过它。
+        canvas_page.evaluate(
+            """([x0,y0,x1,y1]) => {
+                const picture=PPTX.slides[1].elements.find(el => el.kind==="picture");
+                PPTX.slides[0].elements.push({...picture,z:999,geo:{x:x0,y:y0,width:x1-x0,height:y1-y0}});
+            }""",
+            boxes[2],
+        )
+        go_page(canvas_page, 2)
+        go_page(canvas_page, 1)
+        ok(canvas_page.is_visible('#host .pptx-el[data-key="e11"]'), "重进页面后遮挡图片具有独立命中框")
+        for end, label in ((2, "终点被遮挡"), (4, "中间文字被遮挡")):
+            drag_char_centers(0, end, highlight=False)
+            ok(
+                canvas_page.is_hidden("#selbar")
+                and canvas_page.is_hidden("#qbox")
+                and canvas_page.is_visible("#pptxTextList"),
+                f"{label}回退到元素文本，不能改写被挡住的原文",
+            )
+            note = save_comment(label)
+            anchor = note.get("pptx") or {}
+            ok(
+                report_only(note)
+                and anchor.get("kind") == "elements"
+                and [el["key"] for el in anchor.get("elements", [])] == ["e2"],
+                f"{label}只保留起始文本框定位",
+            )
+        canvas_page.evaluate("() => {PPTX.slides[0].elements.pop()}")
+        go_page(canvas_page, 2)
+        go_page(canvas_page, 1)
         for key, label in (("Escape", "取消选区"), ("r", "取消改写"), ("p", "切换点标注")):
+            if key == "r":
+                canvas_page.focus("#jump")
             drag_char_centers(0, 3, highlight=True)
             ok(canvas_page.is_visible("#selbar"), f"{label}前已选中文字")
             canvas_page.keyboard.press(key)
             if key == "r":
+                ok(
+                    canvas_page.is_visible("#repbox") and canvas_page.input_value("#repText") == "相同😀&",
+                    "页码下拉框原先有焦点，拖选后 R 仍能改写所选文字",
+                )
                 canvas_page.click("#repCancel")
             ok(
                 canvas_page.is_hidden("#selbar")
@@ -7655,6 +7691,19 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
         drag_char_centers(0, 1, highlight=True)
         ok(wait_toast(canvas_page, "只读"), "画面选中单元格后提示只读")
         cell = save_sel_comment("表格画面")
+        # 直交按钮在 file 模式只保存到本地，不连接接收方。
+        if not canvas_page.url.startswith("file:") or not canvas_page.evaluate("() => FILE"):
+            raise AssertionError("画面选区直交回归仅在本地文件模式执行")
+        canvas_page.fill("#ntext", "先写意见再选单元格")
+        drag_char_centers(0, 1, highlight=True)
+        canvas_page.click("#addHandBtn")
+        direct = next((n for n in local_notes(canvas_page) if n["text"] == "先写意见再选单元格"), {})
+        ok(
+            direct.get("quote") == "相同"
+            and direct.get("pptx") == cell.get("pptx")
+            and canvas_page.evaluate('() => addHand?.problem === "file"'),
+            "画面拖选后直接点击添加并交接，文件模式仅在本地保存引用、单元格与只读限制",
+        )
         canvas_page.evaluate("() => {delete PPTX.slides[5].elements[0].paragraphs[2].boxes}")
         drag_char_centers(0, 1, highlight=False)
         ok(canvas_page.is_visible("#pptxTextList"), "普通模式无字框时也自动定位到元素文本")
@@ -7960,7 +8009,7 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
         region_a.get("kind") == "region" and abs(region_a.get("region", {}).get("w", -1) - 0.3) < 0.002,
         "区域标注的 pptx 定位按画布归一化（宽 0.3）",
     )
-    exchange = local_notes(page)
+    exchange = [*local_notes(page), cell]  # 纳入画面选中的表格批注，往返与原审阅去重均核对 cell。
     extra = [
         {"v": 1, "kind": "point", "via": "point", "slide": "s260", "point": {"x": 0.1234, "y": 0.9999}},
         {
@@ -8026,7 +8075,7 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
                     ensure_ascii=False,
                 ),
             )
-        ok(actual == expected, f"{lang} 浏览器 Markdown 往返保留五类 PPT 定位、SmartArt、小区域与未知版本")
+        ok(actual == expected, f"{lang} 浏览器 Markdown 往返保留五类 PPT 定位、表格单元格、SmartArt、小区域与未知版本")
         page.evaluate("items => {notes=items;mirror()}", exchange)
         original_ids = [n["id"] for n in local_notes(page)]
         page.click("#openImp")

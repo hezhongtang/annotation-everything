@@ -724,6 +724,36 @@ class PptxTextMappingTests(unittest.TestCase):
         for bad in (zero, [10, 0, 0, 10], [float("nan"), 0, 10, 10]):
             self.assertIsNone(pt.page_chars_from_layout("甲", [bad]))
 
+    def test_palindromes_cannot_prove_left_to_right_order(self):
+        parts = mp.sample_parts()
+        for text, props in (("ABBA", '<a:bodyPr rot="10800000"/>'), ("אבא", "<a:bodyPr/>")):
+            with self.subTest(text=text):
+                parts["ppt/slides/slide10.xml"] = mp.slide_xml(text).replace("<a:bodyPr/>", props)
+                shape = pr.read(mp.write_package(tmp() / "reverse.pptx", parts))["slides"][0]["elements"][0]
+                chars = [{"ch": ch, "rect": [80 + 12 * i, 80, 90 + 12 * i, 100]} for i, ch in enumerate(text)]
+                self.assertEqual(self.boxes(shape, chars, 960, 540), {})
+                self.assertEqual(shape["text"], text)
+
+    def test_a_visual_line_must_not_straddle_paragraphs_or_explicit_breaks(self):
+        parts = mp.sample_parts()
+        for separator, paragraph, offset in (("</a:p><a:p>", 1, 0), ("<a:br/>", 0, 3)):
+            with self.subTest(separator=separator):
+                body = f"<a:p>{mp.text_run('AB')}{separator}{mp.text_run('BC')}</a:p>"
+                parts["ppt/slides/slide10.xml"] = mp.slide_xml(paragraphs=body)
+                shape = pr.read(mp.write_package(tmp() / "dense.pptx", parts))["slides"][0]["elements"][0]
+                # 过密的两行会被聚类成一行，横向排序后两个 B 交换位置，仍能拼成 ABBC。
+                for y in (89, 105):
+                    chars = [
+                        {"ch": ch, "rect": [x, top, x + 10, top + 20]}
+                        for ch, x, top in (("A", 80, 80), ("B", 100, 80), ("B", 80, y), ("C", 100, y))
+                    ]
+                    mapped = self.boxes(shape, chars, 960, 540)
+                    if y == 89:
+                        self.assertEqual(mapped, {})
+                    else:
+                        self.assertEqual(mapped[0][1][0], 100 / 960)
+                        self.assertEqual(mapped[paragraph][offset][0], 80 / 960)
+
     def test_whitespace_soft_wrap_and_conservative_fallbacks(self):
         def el_with(text, geometry=True, rotated=False):
             e = {
@@ -780,6 +810,10 @@ class PptxTextMappingTests(unittest.TestCase):
         self.assertEqual(got[0][0][0], 80 / 960)
         self.assertEqual(got[2][0][0], 368 / 960, "两格同文，第二列取右侧的字框")
         self.assertEqual(got[4][0][1], 130 / 540, "第二行取下方的字框")
+        parts = mp.sample_parts()
+        parts["ppt/slides/slide2.xml"] = mp.table_slide_xml().replace("<a:tcPr/>", '<a:tcPr vert="vert270"/>', 1)
+        mixed = pr.read(mp.write_package(tmp() / "mixed.pptx", parts))["slides"][1]["elements"][0]
+        self.assertEqual(sorted(self.boxes(mixed, chars, 960, 540)), [2, 3, 4], "仅首格竖排时，其他格仍可选")
         chars.append({"ch": "杂", "rect": [135, 80, 145, 90]})
         self.assertEqual(sorted(self.boxes(table, chars, 960, 540)), [2, 3, 4], "一格多出 PDF 文字不污染其他格")
 

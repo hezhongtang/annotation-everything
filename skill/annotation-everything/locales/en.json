@@ -1713,6 +1713,7 @@
     "cli.notes.format.unknown": "This is neither JSON nor recognizable annotation Markdown. Use a marked export or legacy Chinese annotation Markdown.",
     "cli.notes.format.version": "Export format v{version} is unsupported; this tool supports v{supported}. Upgrade notes.py and the review page together.",
     "cli.notes.format.language": "Unsupported export language {language}; supported languages are zh-CN and en.",
+    "cli.notes.format.pptxCell": "The table cell location in the PowerPoint annotation is invalid.",
     "cli.notes.import.badFormat": "No annotations found in {path}: {reason}",
     "cli.notes.import.otherLocation": "; its ledger directory is {path}",
     "cli.notes.import.wrongReview": "Error: this file belongs to another review ({source}), not {path} ({target}){other}. Import it into its own review; use --force only after confirming this different destination.",

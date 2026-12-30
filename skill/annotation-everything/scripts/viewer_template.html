@@ -1608,11 +1608,17 @@ function pptxDragSelection(e){
   if(!d.active){
     if(Math.abs(e.clientX-d.x)+Math.abs(e.clientY-d.y)<=6)return null;
     d.active=true;
-    if($("nform").contains(document.activeElement))document.activeElement.blur();
+    // mousedown 阻止了浏览器的默认聚焦。开始拖选后，快捷键应交给选区而非上一处输入框或下拉框。
+    const focus=document.activeElement;
+    if(focus?.matches("input,textarea,select")||focus?.isContentEditable)focus.blur();
     hideSelbar();sel=null;pptxResetQuote();
     pptxSel=[];pptxPageOn=false;updatePptxChip();pptxPaintSelection()}
-  let r=pptxCanvasTextSelect(d.slide,...d.start,...pptxSlidePoint(e));
-  if(r.ok&&r.key!==d.hit?.key)r={ok:false,reason:"ambiguous"};
+  const end=pptxSlidePoint(e);
+  let r=pptxCanvasTextSelect(d.slide,...d.start,...end);
+  // PDF 仍可能含被图片遮住的文字。两端和中间字符都应命中同一个最上层元素。
+  if(r.ok&&(r.key!==d.hit?.key||pptxHit(d.slide,...end)!==d.hit||
+    r.rects.some(({box:[l,t,x,y]})=>pptxHit(d.slide,(l+x)/2,(t+y)/2)!==d.hit))){
+    r={ok:false,reason:"ambiguous"}}
   const span=r.ok?r.key+":"+r.para+":"+r.start+":"+r.end:"";
   if(d.span!==span){pptxDrawHighlight(r.ok?r.rects:[]);d.span=span}
   return r}
@@ -3347,7 +3353,7 @@ document.addEventListener("pointerdown",e=>{
   // 切换元素文本时保留正在改写的文字和定位，仍可在改写框里确认或取消。
   const keepRewrite=PPTX&&$("pptxTextToggle").contains(e.target)&&$("repbox").classList.contains("on");
   if(!keepRewrite&&!$("selbar").contains(e.target)&&!$("repbox").contains(e.target)){
-    if(sel?.canvas&&$("selbar").classList.contains("on")&&e.target.closest("#ntext,#nskills,#addBtn,#ntarget"))sel=null;
+    if(sel?.canvas&&$("selbar").classList.contains("on")&&e.target.closest("#ntext,#nskills,#addBtn,#addHandBtn,#ntarget"))sel=null;
     hideSelbar();if(PPTX)pptxCancelDrag()}
   if(!$("pinpop").contains(e.target))closePinPop();
   if(!$("stylemenu").contains(e.target)&&e.target.id!=="styleBtn"&&!e.target.closest("#styleBtn"))closeStyleMenu()});
@@ -4650,15 +4656,33 @@ function pptxExchangeGrammar(en){
   const reverse=map=>Object.fromEntries(Object.entries(map).map(([k,v])=>[v,k]));
   const kindIn=reverse(G_PPTX.kindZh),viaIn=reverse(en?G_PPTX.viaEn:G_PPTX.viaZh),roIn=reverse(G_PPTX.roZh);
   const pct=v=>String(Math.round((v||0)*10000)/100),norm=v=>Math.round(+v*100)/10000;
-  const pptx=new RegExp(en?"^\\s+PPT location: v(\\d+)(.*)$":"^\\s+PPT 定位：v(\\d+)(.*)$"),pptxBody=new RegExp(en?"^ (?<kind>page|elements|text|point|region) · slide (?<slide>\\S+)(?: · targets (?<targets>.+?))?(?: · paragraph (?<para>\\d+) \\(digest (?<paraDigest>[0-9a-f]{64})\\))?(?: · chars (?<start>\\d+)–(?<end>\\d+))?(?: · runs (?<runs>\\d+–\\d+(?:, \\d+–\\d+)*))?(?: · point x (?<px>[\\d.]+)%, y (?<py>[\\d.]+)%)?(?: · region x (?<rx>[\\d.]+)%, y (?<ry>[\\d.]+)%, width (?<rw>[\\d.]+)%, height (?<rh>[\\d.]+)%)? · source (?<via>thumbnail|click|selection|text match|point|region)(?: · fingerprint (?<fp>([0-9a-f]{16,64})))?(?<changed> · text changed)?(?: · quote (?<quote>.*))?$":"^ (?<kind>整页|元素|文本|点|区域) · 幻灯片 (?<slide>\\S+)(?: · 目标 (?<targets>.+?))?(?: · 段落 (?<para>\\d+)（摘要 (?<paraDigest>[0-9a-f]{64})）)?(?: · 字符 (?<start>\\d+)–(?<end>\\d+))?(?: · 运行 (?<runs>\\d+–\\d+(?:、\\d+–\\d+)*))?(?: · 点 x (?<px>[\\d.]+)%，y (?<py>[\\d.]+)%)?(?: · 区域 x (?<rx>[\\d.]+)%，y (?<ry>[\\d.]+)%，宽 (?<rw>[\\d.]+)%，高 (?<rh>[\\d.]+)%)? · 来源 (?<via>页缩略图|点选|选区|文本匹配|标注点|框选)(?: · 指纹 (?<fp>([0-9a-f]{16,64})))?(?<changed> · 文字已改动)?(?: · 引用 (?<quote>.*))?$"),pptxEl=new RegExp(en?"([\\w~][^\\s(,;]*) \\(id ([^,()]+), ([A-Za-z]+), z (\\d+), digest ([0-9a-f]{64})(?:, read-only ([a-z]+(?:, [a-z]+)*))?\\)":"([\\w~][^\\s（、]*)（标识 ([^，()]+)，([A-Za-z]+)，第 (\\d+) 层，摘要 ([0-9a-f]{64})(?:，只读 ([^）]+))?）","g");
+  const pptx=new RegExp(en?"^\\s+PPT location: v(\\d+)(.*)$":"^\\s+PPT 定位：v(\\d+)(.*)$");
+  const pptxBody=new RegExp(en?
+    "^ (?<kind>page|elements|text|point|region) · slide (?<slide>\\S+)(?: · targets (?<targets>.+?))?"+
+    "(?:(?: · cell \\(row (?<row>[0-9]{1,8}), column (?<column>[0-9]{1,8}), paragraph (?<cellPara>[0-9]{1,8})\\))?"+
+    " · paragraph (?<para>\\d+) \\(digest (?<paraDigest>[0-9a-f]{64})\\))?"+
+    "(?: · chars (?<start>\\d+)–(?<end>\\d+))?(?: · runs (?<runs>\\d+–\\d+(?:, \\d+–\\d+)*))?"+
+    "(?: · point x (?<px>[\\d.]+)%, y (?<py>[\\d.]+)%)?(?: · region x (?<rx>[\\d.]+)%, y (?<ry>[\\d.]+)%, width (?<rw>[\\d.]+)%, height (?<rh>[\\d.]+)%)?"+
+    " · source (?<via>thumbnail|click|selection|text match|point|region)(?: · fingerprint (?<fp>([0-9a-f]{16,64})))?(?<changed> · text changed)?(?: · quote (?<quote>.*))?$":
+    "^ (?<kind>整页|元素|文本|点|区域) · 幻灯片 (?<slide>\\S+)(?: · 目标 (?<targets>.+?))?"+
+    "(?:(?: · 单元格（行 (?<row>[0-9]{1,8})，列 (?<column>[0-9]{1,8})，段落 (?<cellPara>[0-9]{1,8})）)?"+
+    " · 段落 (?<para>\\d+)（摘要 (?<paraDigest>[0-9a-f]{64})）)?"+
+    "(?: · 字符 (?<start>\\d+)–(?<end>\\d+))?(?: · 运行 (?<runs>\\d+–\\d+(?:、\\d+–\\d+)*))?"+
+    "(?: · 点 x (?<px>[\\d.]+)%，y (?<py>[\\d.]+)%)?(?: · 区域 x (?<rx>[\\d.]+)%，y (?<ry>[\\d.]+)%，宽 (?<rw>[\\d.]+)%，高 (?<rh>[\\d.]+)%)?"+
+    " · 来源 (?<via>页缩略图|点选|选区|文本匹配|标注点|框选)(?: · 指纹 (?<fp>([0-9a-f]{16,64})))?(?<changed> · 文字已改动)?(?: · 引用 (?<quote>.*))?$");
+  const pptxEl=new RegExp(en?
+    "([\\w~][^\\s(,;]*) \\(id ([^,()]+), ([A-Za-z]+), z (\\d+), digest ([0-9a-f]{64})(?:, read-only ([a-z]+(?:, [a-z]+)*))?\\)":
+    "([\\w~][^\\s（、]*)（标识 ([^，()]+)，([A-Za-z]+)，第 (\\d+) 层，摘要 ([0-9a-f]{64})(?:，只读 ([^）]+))?）","g");
   return {pptx,pptxIn:(version,body)=>{
     if(+version>1)return {v:+version};
     const match=+version===1?body.match(pptxBody):null;if(!match)return null;
     const m=match.groups,out={v:1,kind:kindIn[m.kind]||m.kind,slide:m.slide};
+    if(m.targets?.includes(en?" · cell (":" · 单元格（"))throw new Error(tMsg("cli.notes.format.pptxCell"));
     if(m.targets)out.elements=Array.from(m.targets.matchAll(pptxEl),e=>{
       const el={key:e[1],id:e[2],name:"",kind:e[3],z:+e[4],digest:e[5]};
       if(e[6])el.ro=e[6].split(en?",":"、").map(x=>x.trim()).filter(Boolean).map(x=>roIn[x]||x);return el});
     if(m.para!==undefined){const t={para:+m.para,paraDigest:m.paraDigest,quote:m.quote||""};
+      if(m.row!==undefined)t.cell={row:+m.row,column:+m.column,paragraph:+m.cellPara};
       if(m.start!==undefined){t.start=+m.start;t.end=+m.end;
         t.runs=(m.runs||"").split(en?",":"、").filter(x=>x.includes("–")).map(x=>{const [start,end]=x.split("–").map(Number);return {start,end}})}
       out.text=t}
@@ -4673,6 +4697,8 @@ function pptxExchangeGrammar(en){
         if((e.ro||[]).length)b+=(en?", read-only ":"，只读 ")+e.ro.map(x=>en?x:G_PPTX.roZh[x]||x).join(en?", ":"、");
         return b+(en?")":"）")}).join(en?"; ":"、"));
       const t=a.text&&typeof a.text==="object"?a.text:null;
+      if(t?.cell){const c=t.cell;
+        parts.push(en?`cell (row ${c.row}, column ${c.column}, paragraph ${c.paragraph})`:`单元格（行 ${c.row}，列 ${c.column}，段落 ${c.paragraph}）`)}
       if(t){parts.push(en?`paragraph ${t.para||0} (digest ${t.paraDigest||""})`:`段落 ${t.para||0}（摘要 ${t.paraDigest||""}）`);
         if(t.start!=null&&t.end!=null){parts.push((en?"chars ":"字符 ")+`${t.start}–${t.end}`);
           if((t.runs||[]).length)parts.push((en?"runs ":"运行 ")+t.runs.map(r=>`${r.start||0}–${r.end||0}`).join(en?", ":"、"))}}
@@ -4820,12 +4846,22 @@ function importRid(text){try{const s=String(text||"").trim();if(s[0]!=="{")retur
   return typeof d.reviewId==="string"&&d.reviewId?{rid:d.reviewId,name:String(d.name||"")}:null}catch(e){return null}}
 function okToImport(text){const f=importRid(text);if(!f||f.rid===RID)return true;   // 导出文件带审阅标识：不是本审阅的先问
   return confirm(tMsg("import.wrongReview",{other:f.name?` “${f.name}”`:"",id:f.rid.slice(0,8),name:NAME}))}
+function cleanImportedPptxCells(items){
+  // 文件模式也按 notes_store 的单表格目标和非负整数上限校验，未知版本原样保留。
+  for(const item of items){const a=item?.pptx,c=a?.text?.cell;
+    if(a?.v!==1||c===undefined)continue;
+    if(a.kind!=="text"||!Array.isArray(a.elements)||a.elements.length!==1||a.elements[0]?.kind!=="table"||
+       !c||typeof c!=="object"||Array.isArray(c)||
+       ![c.row,c.column,c.paragraph].every(v=>Number.isInteger(v)&&v>=0&&v<=10000000))
+      throw new Error(tMsg("cli.notes.format.pptxCell"));
+    a.text.cell={row:c.row,column:c.column,paragraph:c.paragraph}}
+  return items}
 function parseImport(text){const s=String(text||"").trim();if(!s)return[];
-  if(s[0]==="{"||s[0]==="["){const d=JSON.parse(s);return Array.isArray(d)?d:(d.notes||[])}
+  if(s[0]==="{"||s[0]==="["){const d=JSON.parse(s);return cleanImportedPptxCells(Array.isArray(d)?d:(d.notes||[]))}
   const marked=expMdGrammar(s);   // 按格式标记选文法：与导入界面的语言无关
   const items=parseMdGrammar(s,marked||G_ZH);
   if(!items.length&&!marked)throw new Error(tMsg("export.badFormat"));   // 没标记又不是旧中文格式
-  return items}
+  return cleanImportedPptxCells(items)}
 async function runImport(items,label){
   if(docxBlocked()||pptxBlocked()||videoBlocked()){docxBlocked()?docxBlockToast():pptxBlocked()?pptxBlockToast():videoBlockToast();return}
   items=items.filter(x=>x&&+x.page>0&&String(x.text||"").trim()).map(cleanItem);   // 先定好 id，离线补传后与服务端一致

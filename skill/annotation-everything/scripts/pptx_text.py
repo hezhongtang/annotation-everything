@@ -15,6 +15,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 EXTRACT_TIMEOUT = 15
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
@@ -103,13 +104,27 @@ def _norm_geo(geo) -> tuple[float, float, float, float] | None:
 def _region_boxes(paragraphs: list, norm_chars: list[dict], region: tuple[float, float, float, float]) -> dict:
     rx, ry, rw, rh = region
     inside = [c for c in norm_chars if rx <= c["cx"] <= rx + rw and ry <= c["cy"] <= ry + rh]
-    slots = [(p["index"], i, ch) for p in paragraphs for i, ch in enumerate(p["text"]) if not ch.isspace()]
+    slots = []
+    for p in paragraphs:
+        line_start = True
+        for i, ch in enumerate(p["text"]):
+            if ch in "\n\r\v\f\u2028\u2029":
+                line_start = True
+            elif not ch.isspace():
+                # 即使 XML 没有显式方向，强 RTL 字符也能改变同文字符的视觉次序。
+                if unicodedata.bidirectional(ch) in ("R", "AL", "RLE", "RLO", "RLI"):
+                    return {}
+                slots.append((p["index"], i, ch, line_start))
+                line_start = False
     if not slots or len(inside) != len(slots):
         return {}
     out = {}
     lengths = {p["index"]: len(p["text"]) for p in paragraphs}
-    ordered = (c for line in _visual_lines(inside) for c in line)
-    for (index, pos, ch), c in zip(slots, ordered):
+    ordered = (item for line in _visual_lines(inside) for item in enumerate(line))
+    for (index, pos, ch, line_start), (column, c) in zip(slots, ordered):
+        # 一段可自动折为多行，但新段落或显式换行后必须另起一行。
+        if line_start and column != 0:
+            return {}
         if ch != c["ch"] or not all(0 <= v <= 1 for v in c["rect"]):
             return {}
         if index not in out:
@@ -119,7 +134,7 @@ def _region_boxes(paragraphs: list, norm_chars: list[dict], region: tuple[float,
 
 
 def _element_boxes_norm(element: dict, norm_chars: list[dict]) -> dict:
-    if element.get("rotated") or element.get("parent") is not None:
+    if element.get("rotated") or element.get("unsupportedTextLayout") or element.get("parent") is not None:
         return {}
     kind = element.get("kind")
     if kind == "shape":
@@ -137,7 +152,7 @@ def _element_boxes_norm(element: dict, norm_chars: list[dict]) -> dict:
         out = {}
         for cell in element["cells"]:
             cg = _norm_geo((cell.get("geometry") or {}).get("normalized"))
-            if cg is not None:
+            if cg is not None and not cell.get("unsupportedTextLayout"):
                 out.update(_region_boxes(by_cell.get((cell["row"], cell["column"]), []), norm_chars, cg))
         return out
     return {}

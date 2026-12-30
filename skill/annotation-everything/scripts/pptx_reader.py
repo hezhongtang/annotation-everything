@@ -353,6 +353,20 @@ def _has_rotation_or_flip(shape: ET.Element) -> bool:
     )
 
 
+def _unsupported_text_layout(node: ET.Element) -> bool:
+    """画面选字只支持逐行从左到右的排版。文字方向可独立于形状变换。"""
+    off = ("0", "false", "off")
+    for prop in node.iter():
+        if prop.tag in (_q(A, "bodyPr"), _q(A, "tcPr")):
+            if prop.get("rot", "0") != "0" or prop.get("vert", "horz") != "horz" or prop.get("numCol", "1") != "1":
+                return True
+        if prop.get("rtl", "0").lower() not in off:
+            return True
+        if prop.tag == _q(A, "rtl") and prop.get("val", "1").lower() not in off:
+            return True
+    return False
+
+
 def _attach_table_cell_geometry(shape: ET.Element, cells: list[dict], transform, width: int, height: int) -> None:
     """仅为完整且未合并的网格提供命中框，缺少行列尺寸时仍可在元素文本区选字。"""
     tbl = next(shape.iter(_q(A, "tbl")), None)
@@ -472,6 +486,7 @@ def _elements(
                             "text": cell_text,
                             "digest": _digest(cell_text),
                             "paragraphs": cell_paragraphs,
+                            **({"unsupportedTextLayout": True} if _unsupported_text_layout(cell) else {}),
                             "capabilities": {
                                 "display": True,
                                 "select": True,
@@ -497,7 +512,14 @@ def _elements(
         else:
             text = "\n".join(p["text"] for p in paragraphs)
         evidence_text = text
-        if kind == "group":
+        if kind == "table":
+            # 展示文字中的换行无法区分换格和分段。把行列、段落边界纳入证据，
+            # 防止换了网格后再次重建时，待确认的批注被另一格同文重新认领。
+            evidence_text = json.dumps(
+                [[c["row"], c["column"], [p["digest"] for p in c["paragraphs"]]] for c in cells],
+                separators=(",", ":"),
+            )
+        elif kind == "group":
             evidence_text = "\n".join(
                 "".join(t.text or "" for t in p.iter(_q(A, "t"))) for p in shape.findall(".//" + _q(A, "p"))
             )
@@ -529,6 +551,8 @@ def _elements(
             element["cells"] = cells
         if _has_rotation_or_flip(shape):
             element["rotated"] = True
+        if kind == "shape" and _unsupported_text_layout(shape):
+            element["unsupportedTextLayout"] = True
         result.append(element)
         if kind == "unknown":
             diagnostics.append(
@@ -697,18 +721,16 @@ def _relocate_text(selection: dict, element: dict, target: dict, previous_table:
         cell = selection.get("cell")
         if "cell" in selection and not isinstance(cell, dict):
             return ambiguous
-        if previous_table is not None and _table_layout(previous_table, cell) != _table_layout(element, cell):
-            return ambiguous
+        if target.get("digest") != element.get("evidenceDigest"):
+            if previous_table is None or target.get("digest") != previous_table.get("evidenceDigest"):
+                return ambiguous  # 必须有与批注匹配的上一版证据，不能只比较最近两次重建。
+            if _table_layout(previous_table, cell) != _table_layout(element, cell):
+                return ambiguous
+            if cell is None and previous_table["textDigest"] != element["textDigest"]:
+                return ambiguous  # 无格坐标的旧版只在文字和网格都未变时沿用原序号。
         if cell is not None:
-            if target.get("digest") != element.get("evidenceDigest") and (
-                previous_table is None or target.get("digest") != previous_table.get("evidenceDigest")
-            ):
-                return ambiguous  # 缺少该批注对应的上一版网格，无法判断是否增删过行列
             paragraphs = [p for p in paragraphs if p.get("cell") == cell]
         else:
-            # 旧锚点只有展平序号，整表证据或原段不一致时不能在别处找同文。
-            if target.get("digest") != element.get("evidenceDigest"):
-                return ambiguous
             paragraphs = [p for p in paragraphs if p["index"] == selection.get("para") and p["digest"] == want]
     same = [p for p in paragraphs if p["digest"] == want] if want else []
     if len(same) == 1:
@@ -717,8 +739,9 @@ def _relocate_text(selection: dict, element: dict, target: dict, previous_table:
     if hit is not None:  # 摘要撞车（重复段落）：序号一致才认
         return {"para": hit["index"], "changed": False, "why": None}
     quote = str(selection.get("quote") or "")
-    hits = [p for p in paragraphs if quote and p.get("text", "").count(quote) == 1]
-    if len(same) > 1 or not quote:
+    hits = [p for p in paragraphs if quote and quote in p.get("text", "")]
+    # count 不计重叠的候选，例如「哈哈哈」中有两处「哈哈」。
+    if len(same) > 1 or not quote or any(p["text"].find(quote) != p["text"].rfind(quote) for p in hits):
         return {"para": None, "changed": False, "why": "textAmbiguous"}
     if len(hits) == 1:
         return {"para": hits[0]["index"], "changed": True, "why": None}

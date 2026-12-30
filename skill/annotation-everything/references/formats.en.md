@@ -195,7 +195,9 @@ python3 "$S/video_engines.py" inspect source-project    # read-only report: engi
 
 On macOS and Linux, AE uses `pdfinfo` to check page rotation and bounds during the build. It uses Poppler GLib to match PDF character positions to the original PPTX text. The existing `pdftoppm` tool can render slides on its own. If either optional tool is missing, the page is rotated, the crop and render bounds differ, the image is stale or the match is uncertain, dragging opens **Element text**. AE leaves full screen first if needed. Press Esc to cancel a drag.
 
-Table comments also keep the row, column and paragraph within the cell. The `row`, `column` and `paragraph` fields in `pptx.text.cell` start at zero. Row and column labels start at one. Rebuilds check the text only in the original cell and paragraph. Check the comment manually if rows or columns were added or removed, or if AE cannot confirm the cell. Rebuild existing reviews to enable this feature. Annotations need no migration.
+Use **Element text** for vertical, rotated, multi-column or right-to-left text, or when another element covers the selection.
+
+Comments on table text also keep the row, column and paragraph within the cell. The English and Chinese Markdown location lines and the `row`, `column` and `paragraph` fields in `pptx.text.cell` start at zero. Row and column labels start at one. Rebuilds check the text only in the original cell and paragraph. Check the comment manually if rows or columns were added or removed, or if AE cannot confirm the cell. Rebuild existing reviews to enable this feature. Annotations need no migration.
 
 **Element text** starts collapsed below the slide. Click the heading or focus it and press Enter or Space. This browser remembers your choice across slides, reloads and rebuilds for each regular review. In a private review, reloading collapses the panel again. Click a text element to reveal and scroll to its highlighted text without changing your preference. Full screen hides the panel until you exit. Slides without selectable text omit the heading. You can still select elements and mark points or regions. Use the rendered slide for visual checks.
 

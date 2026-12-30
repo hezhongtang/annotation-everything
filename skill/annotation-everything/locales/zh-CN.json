@@ -1505,6 +1505,7 @@
     "cli.notes.format.unknown": "既不是 JSON，也不是可识别的批注 Markdown；请使用带格式标记的导出或旧中文导出。",
     "cli.notes.format.version": "不支持导出格式 v{version}，当前支持 v{supported}；请同时升级 notes.py 和对照页。",
     "cli.notes.format.language": "不支持导出内容语言 {language}，当前支持 zh-CN 和 en。",
+    "cli.notes.format.pptxCell": "PPT 表格批注的单元格位置无效。",
     "cli.notes.import.badFormat": "{path} 里没找到批注：{reason}",
     "cli.notes.import.otherLocation": "；台账里它在 {path}",
     "cli.notes.import.wrongReview": "错误：这个文件属于另一份审阅（标识 {source}），不是 {path}（标识 {target}）{other}。请导入到它自己的审阅目录；确认就要导进这里，加 --force。",
