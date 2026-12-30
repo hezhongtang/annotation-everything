@@ -915,13 +915,16 @@ class StrategyFingerprintTests(unittest.TestCase):
             ("布尔版本不算整数", ((True, fingerprint),), "整数"),
             ("空指纹", ((version, ""),), "hex"),
             ("非 hex 指纹", ((version, "xyz-not-hex"),), "hex"),
+            ("历史指纹截断", ((version - 1, "a" * 63), (version, fingerprint)), "64"),
+            ("历史指纹超长", ((version - 1, "a" * 65), (version, fingerprint)), "64"),
+            ("历史指纹大写", ((version - 1, "A" * 64), (version, fingerprint)), "小写"),
             ("空记录", (), "非空"),
             ("条目不是二元组", ((version,),), "二元组"),
         ]
         for label, record, keyword in cases:
             with self.subTest(case=label):
                 problems = verify_selection.check_strategy_version_record(version=version, record=record)
-                self.assertTrue(problems, label)
+                self.assert_sync_guidance(problems, fingerprint)
                 self.assertIn(keyword, "\n".join(problems))
                 self.assertIn("STRATEGY_RULE_FINGERPRINTS", "\n".join(problems))
 

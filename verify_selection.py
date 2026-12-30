@@ -452,18 +452,15 @@ def _is_rule_version(value) -> bool:
 
 
 def _is_hex_fingerprint(value) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]+", value) is not None
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 def _strategy_record_sync_hint(version, actual_fingerprint: str) -> str:
     new_version = version + 1 if _is_rule_version(version) else "新版本号"
     return (
-        "需要同步处理：① 若修改了 SELECTION_RULES 映射/判定规则，先递增 STRATEGY_VERSION（当前为 %r）；"
-        "② 用新规则算出的具体指纹将 (新 STRATEGY_VERSION, 新指纹) 追加到 STRATEGY_RULE_FINGERPRINTS 末尾"
-        "（当前规则实际指纹为 %s，递增后的新版本记录形如 (%s, %s)）；"
-        "③ 若只是版本号改了而规则没变，请在 STRATEGY_RULE_FINGERPRINTS 末尾追加 (%r, %s) 同步版本记录，"
-        "或修正误改的 STRATEGY_VERSION"
-        % (version, actual_fingerprint, new_version, actual_fingerprint, version, actual_fingerprint)
+        "修改 SELECTION_RULES 后要递增 STRATEGY_VERSION，并在 STRATEGY_RULE_FINGERPRINTS 末尾追加记录。"
+        "若当前版本 %r 尚未递增，请追加 (%s, %r)。若版本已递增，请追加 (%r, %r) 或修正误改的版本号。"
+        % (version, new_version, actual_fingerprint, version, actual_fingerprint)
     )
 
 
@@ -488,7 +485,7 @@ def check_strategy_version_record(rules=None, version=None, record=None) -> list
 
     if not isinstance(record, (tuple, list)) or not record:
         problems.append("STRATEGY_RULE_FINGERPRINTS 必须是非空的 (版本号, 规则指纹) 记录序列，不能为 %r" % (record,))
-        return problems
+        return [*problems, hint]
 
     previous_version = None
     for index, entry in enumerate(record):
@@ -509,7 +506,8 @@ def check_strategy_version_record(rules=None, version=None, record=None) -> list
             previous_version = entry_version
         if not _is_hex_fingerprint(entry_fingerprint):
             problems.append(
-                "STRATEGY_RULE_FINGERPRINTS[%d] 的指纹必须是非空 hex 字符串（实际为 %r）" % (index, entry_fingerprint)
+                "STRATEGY_RULE_FINGERPRINTS[%d] 的指纹必须是 64 位小写 hex 字符串（实际为 %r）"
+                % (index, entry_fingerprint)
             )
 
     last_version, last_fingerprint = None, None
@@ -528,7 +526,7 @@ def check_strategy_version_record(rules=None, version=None, record=None) -> list
             % (actual_fingerprint, last_fingerprint)
         )
 
-    return ["%s；%s" % (problem, hint) for problem in problems]
+    return [*problems, hint] if problems else []
 
 
 # ── 覆盖映射与环境变量 ─────────────────────────────────────────────────────
