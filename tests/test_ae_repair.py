@@ -185,6 +185,47 @@ class ExecutePlanTests(unittest.TestCase):
         self.assertEqual(new_record["version"], "9.9.10")
         self.assertEqual([e["path"] for e in new_record["links"]], [entry["path"]], "重装保留安装记录里仍有效的链接")
 
+    def test_resync_removes_legacy_evals_and_keeps_nested_evals_dirs(self):
+        src = self.repo / "skill" / "annotation-everything"
+        legacy_entry = src / "evals" / "legacy-case" / "files" / "SKILL.md"
+        legacy_entry.parent.mkdir(parents=True)
+        legacy_entry.write_text("legacy eval skill", encoding="utf-8")
+        nested = src / "references" / "evals" / "nested.txt"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("nested keep", encoding="utf-8")
+
+        # 旧版安装会把顶层 evals/ 一并复制并写进 tree；直接模拟该磁盘与记录状态。
+        shutil.copytree(src, self.copy)
+        cm = ae.skill_module("content_manifest")
+        record = {
+            "repo": str(self.repo),
+            "commit": "0" * 40,
+            "version": "9.9.8",
+            "installed_at": "2026-12-01T00:00:00+00:00",
+            "links": [],
+            "tree": cm.snapshot(self.copy, include_evals=True),
+        }
+        (self.copy / ae.RECORD_NAME).write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.assertTrue((self.copy / "evals").is_dir())
+        self.assertTrue(any(k.startswith("evals/") for k in record["tree"]))
+
+        lines, acted = ae.execute_plan([ae.PlanItem("resync-copy", "不一致", "重新同步技能副本")], self.ctx(record))
+        self.assertTrue(acted, lines)
+        self.assertFalse((self.copy / "evals").exists(), "repair 重同步移除旧样例")
+        self.assertTrue(legacy_entry.is_file(), "仓库源码 evals/ 保留")
+        self.assertEqual((self.copy / "references" / "evals" / "nested.txt").read_text(encoding="utf-8"), "nested keep")
+        digests = ae._digests(self.copy)
+        self.assertEqual(digests, ae._digests(src), "升级后自校验 _digests 两侧口径一致")
+        self.assertIn("references/evals/nested.txt", digests)
+        self.assertFalse(any(k == "evals" or k.startswith("evals/") for k in digests))
+        self.assertTrue(ae._excluded_rel(Path("evals/a/b.md")))
+        self.assertFalse(ae._excluded_rel(Path("references/evals/b.md")))
+
+        new_record = ae.read_record(self.copy)
+        self.assertFalse(any(k == "evals" or k.startswith("evals/") for k in new_record["tree"]))
+        self.assertTrue(cm.matches_installed_tree(self.copy, new_record["tree"]))
+        self.assertEqual(ae.check_copy_sync(self.ctx(new_record)).level, PASS)
+
     def test_resync_recreates_copy_and_self_heals_dangling_links(self):
         entry = self.make_link("codex")
         record = self.install_state([entry])
