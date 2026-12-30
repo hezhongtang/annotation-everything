@@ -2293,13 +2293,18 @@ function videoSeekFrame(player,frame,clockOrFps){
   videoSeekTime(player,videoFrameTime(frame,clockOrFps));return player.currentTime}
 async function videoPlayInterval(player,anchor,version){const times=videoRangeTimes(anchor,version||anchor);
   const start=videoSeekFrame(player,times.startFrame,version||anchor);
-  videoIntervals.set(player,{start,end:times.endTime});await player.play()}
+  videoIntervals.set(player,{start,end:times.endTime,sawStart:false});await player.play()}
 function videoWatchInterval(player){
   player.addEventListener("pause",()=>{if(player.paused&&!player.ended)videoIntervals.delete(player)});
   player.addEventListener("seeking",()=>{const range=videoIntervals.get(player);
-    // 第一次 seeking 也可能来自区间自己的起点定位。
-    if(range&&(range.start==null||Math.abs(player.currentTime-range.start)>1e-6))videoIntervals.delete(player)});
-  player.addEventListener("seeked",()=>{const range=videoIntervals.get(player);if(range)range.start=null})}
+    if(!range)return;
+    // 起点的 seeking 可能排到定位完成之后，此时 currentTime 已随播放前进。
+    // 只有定位仍在进行时才用目标位置识别中途拖动。起点完成后的拖动始终取消区间。
+    if(range.start==null||(player.seeking&&Math.abs(player.currentTime-range.start)>1e-6))videoIntervals.delete(player);
+    else range.sawStart=true});
+  player.addEventListener("seeked",()=>{const range=videoIntervals.get(player);
+    // 忽略上轮迟到的完成通知，等本轮起点的 seeking 到达且定位确已结束。
+    if(range?.sawStart&&!player.seeking)range.start=null})}
 function videoRangeTick(player){const range=videoIntervals.get(player);
   if(!range||player.seeking||(player.paused&&!player.ended)||player.currentTime+1e-6<range.end)return;
   videoIntervals.delete(player);player.pause();videoSeekTime(player,range.end)}

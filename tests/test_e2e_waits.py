@@ -197,6 +197,36 @@ class WaitDomTests(unittest.TestCase):
         self.assertIn("页面应用新的服务端修订", text)
         self.assertIn("mode=server; rev=7", text)
 
+    def test_video_timeout_reports_position_and_readout_without_media_urls(self):
+        from tests.test_analysis_page import interaction_program
+
+        # 只执行快照函数和它的页面表达式，浏览器入口本身会启动宿主隔离。
+        tree = ast.parse((TESTS / "e2e_browser.py").read_text(encoding="utf-8"))
+        snapshot = next(
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "describe_page"
+        )
+        scope = {}
+        exec(compile(ast.Module(body=[snapshot], type_ignores=[]), "<describe_page>", "exec"), scope)
+        page = StubPage()
+        dom = """
+            const video = {currentSrc:'file:///synthetic-private.mp4',currentTime:6.1,duration:6.4,paused:false,
+              seeking:false,ended:false,readyState:4,error:null};
+            const fields = {videoPlayer:video,videoFrame:{value:'179'},videoCompareAfter:video,
+              videoCompareAfterFrame:{textContent:'当前帧 183'}};
+            const host = {shadowRoot:{getElementById:id=>fields[id]}};
+            const document = {getElementById:id=>id==='host'?host:null};
+        """
+        page.evaluate = mock.Mock(return_value={})
+        scope["describe_page"](page)
+        expression = page.evaluate.call_args.args[0]
+        page.evaluate.return_value = interaction_program([], dom, f"return ({expression})();")
+        with capture_output() as out:
+            self.assertFalse(e2e_waits.wait_dom(page, "() => false", 6, describe=lambda: scope["describe_page"](page)))
+        diagnostic = out.getvalue()
+        for field in ("videoPlayer", "videoCompareAfter", "'currentTime': 6.1", "'frame': 179", "'frame': 183"):
+            self.assertIn(field, diagnostic)
+        self.assertNotIn("synthetic-private", diagnostic)
+
     def test_non_timeout_page_errors_propagate(self):
         page = StubPage(error=RuntimeError("expression is invalid"))
         with self.assertRaises(RuntimeError):

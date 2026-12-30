@@ -499,6 +499,36 @@ class VideoPagePureTests(unittest.TestCase):
         self.assertIsNone(actual["letterbox"])
         self.assertEqual(actual["resized"], {"x": 0.5, "y": 0.5})
 
+    def test_interval_survives_queued_start_event(self):
+        result = run_video("""
+            const v=Object.assign(new EventTarget(),{currentTime:0,paused:true,seeking:false,
+              pause(){this.paused=true},play(){this.paused=false}});
+            videoWatchInterval(v);
+            const play=()=>videoPlayInterval(v,{startFrame:120,endFrame:180,fps:30});
+            const cross=()=>{v.currentTime=6.1;videoRangeTick(v);return [v.paused,v.currentTime]};
+            const seeked=()=>{v.seeking=false;v.dispatchEvent(new Event('seeked'))};
+            const seeking=()=>v.dispatchEvent(new Event('seeking'));
+
+            // 旧 seeked 到达时，新一轮的起点定位可能尚未完成，也可能只剩事件在排队。
+            const replay=[];
+            for(const pending of [true,false]){
+              await play();v.seeking=pending;
+              if(pending)seeking();else v.currentTime+=.004;
+              v.dispatchEvent(new Event('seeked'));seeking();seeked();
+              replay.push(cross());
+            }
+            // 用户在起点定位完成前就拖到了另一处。
+            await play();v.seeking=true;v.currentTime=4.5;seeking();seeked();
+            const interrupted=cross();
+            // 起点完成后，即便拖动事件送达时已经定位完毕，也必须取消区间。
+            await play();v.seeking=true;seeking();seeked();
+            v.currentTime=4.5;seeking();seeked();
+            return {replay,interrupted,scrubbed:cross()};
+        """)
+        self.assertEqual(
+            result, {"replay": [[True, 6], [True, 6]], "interrupted": [False, 6.1], "scrubbed": [False, 6.1]}
+        )
+
     def test_seek_frame_96_and_play_half_open_four_to_six_seconds_with_sound(self):
         actual = run_video(
             "const calls=[],player={currentTime:0,muted:true,pause(){calls.push('pause')},play(){calls.push('play');return Promise.resolve()}};"
@@ -966,6 +996,35 @@ def playback_page(expression, locale="en"):
 
 
 class VideoPlaybackTests(unittest.TestCase):
+    def test_late_start_seek_does_not_drop_interval_or_relocate_past_179(self):
+        result = playback_page("""
+            // 与浏览器合成稿相同，V2 有 192 帧，超过终点后不会被末帧钳制到 179。
+            Object.assign(VIDEO.versions[1],{frames:192,duration:6.4});
+            for(const target of [range.video,range.videoReview.target])
+              Object.assign(target,{startFrame:120,endFrame:179});
+            const replay=async(el,play)=>{
+              el.readyState=2;el.emit('loadeddata');
+              await play();
+              el.seeking=true;el.emit('seeking');el.seeking=false;el.emit('seeked');
+              el.pause();el.currentTime=5.99;
+              el.emit('seeking');el.emit('seeked');el.emit('timeupdate');
+              await play();
+              // 起点定位已完成，排队的 seeking 送达时播放时钟已前进了 4 ms。
+              el.currentTime+=.004;el.emit('seeking');el.emit('seeked');
+              el.currentTime=el===after?6.1:5.99;el.emit('timeupdate');el.emit('seeked');
+              return [el.paused,el.currentTime];
+            };
+            player.metadata();
+            const main=await replay(player,()=>videoShowNote(range));
+            videoCompareOpen(range);before.metadata();after.metadata();
+            const left=await replay(before,()=>get('videoComparePlayBefore').click());
+            const right=await replay(after,()=>get('videoComparePlayAfter').click());
+            get('videoCompareToggleRelocate').click();get('videoRelocateUseFrame').click();
+            return [main,left,right,get('videoCompareAfterFrame').textContent,get('videoRelocateFrame').value];
+        """)
+        stop = [True, 5.966667]
+        self.assertEqual(result, [stop, stop, stop, "Current frame 179", 179])
+
     def test_dimension_notice_names_the_displayed_cut_and_explains_mark_and_annotation_dimensions(self):
         for locale, decoded, registered in (("en", "decoded", "registered"), ("zh-CN", "解码", "登记")):
             with self.subTest(locale=locale):

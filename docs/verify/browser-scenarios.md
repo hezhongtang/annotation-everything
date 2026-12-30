@@ -80,6 +80,10 @@ uv run --no-project --with playwright python tests/e2e_browser.py --skills-only 
 
 ## 视频场景的媒体与证据
 
+区间停帧超时时，先看 `browser.log` 的 `media` 快照。按 `videoPlayer`、`videoCompareBefore` 和 `videoCompareAfter` 核对播放位置、时长、暂停和定位状态、是否播完、就绪状态、错误码及页面帧号。快照不记录媒体地址。帧号取自界面，实际解码画面仍以绿色角标的像素断言为准。
+
+可用 `python3 verify.py run unit-related tests.test_video_page.VideoPagePureTests.test_interval_survives_queued_start_event tests.test_video_page.VideoPlaybackTests.test_late_start_seek_does_not_drop_interval_or_relocate_past_179 --phase development` 回放起点事件延迟和上一次定位通知晚到的顺序。用例直接执行页面的播放器逻辑，媒体时钟和事件由合成数据控制。真实解码和带声播放由 PR review 的浏览器场景验证。
+
 `video-review` 需要本机 Chrome 和带 H.264、AAC 编码器的 FFmpeg。它从 `fixtures/video/make_demos.py` 生成的原图与 PCM 现场编码 V1（180 帧）、V2 与 V3（各 192 帧）。项目直入的一份审阅演示歧义、确认复用、剪口和人工重定位。另一份从 MP4 开始，先写五条批注再关联工程，实际提交三条，收回 V2、通过字幕、退回音量，随后只将音量重交至 V3。场景还用能登记但浏览器无法解码的合成 V4 验证失败回报，确认上一有效版可播放，再由同一接收会话在原批次补交 V5。
 
 只有 V1 时，场景先让媒体请求暂时返回 503，恢复请求后点击「重新加载成片」。对照已关闭时，即使两侧的媒体元数据到达也应保持暂停。主播放器与对照两侧分别播放区间并测试暂停后拖过终点。V1 和 V2 的第 179 帧各有一块独有的绿色角标。播放 `[120,179)` 后，浏览器同时核对实际像素、页面帧号、主播放器中新建的帧批注和对照页的重定位读数。其他断言覆盖字幕区域的解码像素、AAC 解码、原批注上的回执及人工决定。设置 `AE_DELIVERY_ARTIFACTS` 后，`video-review/video-mp4-review/` 下会保留字幕和音频对照截图、领取数据与最终批注历史。双引擎实际改源、使用各自引擎渲染及接收会话的交付记录见 [视频验收说明](../video-acceptance.zh-CN.md)。
