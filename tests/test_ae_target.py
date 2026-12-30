@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,16 +34,41 @@ import ae  # noqa: E402
 
 RECORD_NAME = ae.RECORD_NAME
 SKILL = "annotation-everything"
+EVAL_SKILL_ENTRIES = (
+    "evals/align-navigation-visual-external/files/installed-skills/synthetic-brief-kit/SKILL.md",
+    "evals/generate-method-specified/files/installed-skills/synthetic-brief-kit/SKILL.md",
+    "evals/generate-method-external-gaps/files/installed-skills/synthetic-brief-lite/SKILL.md",
+    "evals/english-apply-and-stop/files/installed-skills/synthetic-script-scope/SKILL.md",
+)
+
+
+def content_manifest_module():
+    spec = importlib.util.spec_from_file_location(
+        "ae_target_content_manifest", SKILL_SRC / "scripts" / "content_manifest.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def has_eval_tree_keys(tree: dict) -> bool:
+    return any(key == "evals" or key.startswith("evals/") for key in tree)
 
 
 def snapshot(root: Path) -> dict:
-    """目录内容快照：相对路径 -> 内容哈希；排除安装记录与缓存。"""
+    """目录内容快照：相对路径 -> 内容哈希；排除安装记录、缓存与顶层 evals/。"""
     entries = {}
     for path in sorted(root.rglob("*")):
         if path.is_dir():
             continue
         rel = path.relative_to(root).as_posix()
-        if rel == RECORD_NAME or "__pycache__" in path.parts or rel.endswith((".pyc", ".DS_Store")):
+        if (
+            rel == RECORD_NAME
+            or rel == "evals"
+            or rel.startswith("evals/")
+            or "__pycache__" in path.parts
+            or rel.endswith((".pyc", ".DS_Store"))
+        ):
             continue
         entries[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
     return entries
@@ -97,8 +124,56 @@ class TargetCliTests(unittest.TestCase):
         self.install_at_target()
         self.assertTrue((self.target_copy / "SKILL.md").is_file(), "副本应装到 --target 目录")
         self.assertTrue((self.target_copy / "scripts" / "serve.py").is_file())
-        self.assertEqual(snapshot(self.target_copy), snapshot(SKILL_SRC), "副本内容与技能本体一致")
+        self.assertFalse((self.target_copy / "evals").exists(), "--target 副本也不含顶层 evals/")
+        self.assertTrue((SKILL_SRC / "evals").is_dir(), "源码 evals/ 保留")
+        self.assertEqual(snapshot(self.target_copy), snapshot(SKILL_SRC), "除顶层 evals/ 外副本内容与技能本体一致")
         self.assertFalse(self.default_copy.exists(), "缺省位置不应被写入")
+
+    def test_install_target_excludes_evals_and_records_distribution_tree(self):
+        self.install_at_target()
+        self.assertFalse((self.target_copy / "evals").exists())
+        skill_md = sorted(p.relative_to(self.target_copy).as_posix() for p in self.target_copy.rglob("SKILL.md"))
+        self.assertEqual(skill_md, ["SKILL.md"])
+        for rel in EVAL_SKILL_ENTRIES:
+            self.assertFalse((self.target_copy / rel).exists(), f"--target 副本不含 {rel}")
+            self.assertTrue((SKILL_SRC / rel).is_file(), f"源码保留 {rel}")
+        record = json.loads((self.target_copy / RECORD_NAME).read_text(encoding="utf-8"))
+        self.assertFalse(has_eval_tree_keys(record["tree"]))
+        cm = content_manifest_module()
+        self.assertEqual(cm.missing_required(self.target_copy), [])
+        self.assertTrue(cm.matches_installed_tree(self.target_copy, record["tree"]))
+        self.assertTrue((SKILL_SRC / "evals" / "discovery-cases.json").is_file(), "仓库内评测仍可访问源码模拟技能")
+
+    def test_target_repair_removes_legacy_evals_without_false_drift(self):
+        self.target_copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(SKILL_SRC, self.target_copy, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
+        cm = content_manifest_module()
+        record = {
+            "repo": str(ROOT),
+            "commit": "0" * 40,
+            "version": ae.read_version(ROOT),
+            "installed_at": "2026-12-01T00:00:00+00:00",
+            "links": [],
+            "tree": cm.snapshot(self.target_copy, include_evals=True),
+        }
+        (self.target_copy / RECORD_NAME).write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.assertTrue((self.target_copy / "evals").is_dir())
+
+        _, before = self.doctor_json("--target", str(self.target))
+        sync = next(r for r in before["results"] if r["code"] == "skill-copy-sync")
+        self.assertEqual(sync["status"], "pass", "doctor 比对不因旧副本残留 evals/ 误报漂移")
+        version = next(r for r in before["results"] if r["code"] == "skill-copy-version")
+        self.assertEqual(version["status"], "pass", "同版本旧安装也可通过 repair 移除样例")
+
+        p = self.run_ae("repair", "--target", str(self.target))
+        self.assertIn(p.returncode, (0, 1), p.stdout + p.stderr)
+        self.assertFalse((self.target_copy / "evals").exists(), "repair 重新同步后旧样例退出且不再复制")
+        after_record = json.loads((self.target_copy / RECORD_NAME).read_text(encoding="utf-8"))
+        self.assertFalse(has_eval_tree_keys(after_record["tree"]))
+        self.assertEqual(cm.missing_required(self.target_copy), [])
+        _, after = self.doctor_json("--target", str(self.target))
+        install_items = self.install_results(after)
+        self.assertTrue(all(r["status"] == "pass" for r in install_items), after)
 
     def test_install_target_writes_record(self):
         self.install_at_target()
