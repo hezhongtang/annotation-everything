@@ -1410,7 +1410,7 @@ def pptx_warnings(meta: dict, locale: str | None) -> list[str]:
     return out
 
 
-def _pptx_view_element(e: dict) -> dict:
+def _pptx_view_element(e: dict, boxes: dict | None = None) -> dict:
     """元素模型瘦身到交互与定位所需：身份、几何、能力、文本段落与 run 边界（样式细节不进页面）。"""
     paragraphs = [
         {
@@ -1418,6 +1418,8 @@ def _pptx_view_element(e: dict) -> dict:
             "text": p["text"],
             "digest": p["digest"],
             "runs": [{"start": r["start"], "end": r["end"]} for r in p["runs"]],
+            **({"cell": p["cell"]} if "cell" in p else {}),
+            **({"boxes": boxes[p["index"]]} if boxes and p["index"] in boxes else {}),
         }
         for p in e.get("paragraphs") or []
         if p.get("text")
@@ -1446,6 +1448,7 @@ def pptx_view(meta: dict | None) -> dict | None:
     # 工具报错可包含本机或保险箱暂存路径，完整字体证据只留在清单。
     fonts = meta.get("fonts") or {}
     renderer = meta.get("renderer") or {}
+    boxes = {} if renderer.get("stale") else meta.get("_boxes", {})
     return {
         "v": pptx_report.FORMAT_VERSION,
         "fp": meta.get("fingerprint") or "",
@@ -1456,7 +1459,9 @@ def pptx_view(meta: dict | None) -> dict | None:
                 "key": s["key"],
                 "n": s["n"],
                 "notes": bool(s.get("notes")),
-                "elements": [_pptx_view_element(e) for e in s.get("elements") or []],
+                "elements": [
+                    _pptx_view_element(e, boxes.get(s["key"], {}).get(e["key"], {})) for e in s.get("elements") or []
+                ],
             }
             for s in meta.get("slides", [])
         ],
@@ -2127,6 +2132,7 @@ def _build(
         manifest["docx"] = docx_meta
     if pptx_meta is not None:
         manifest["format"] = {"report": "pptx", "version": pptx_report.FORMAT_VERSION}
+        pptx_meta.pop("_boxes", None)  # 坐标只随对应的画面嵌入页面，重建时从新画面提取
         manifest["pptx"] = pptx_meta
         if pptx_pdf is not None:
             pdf = pptx_pdf.resolve()
@@ -2193,6 +2199,12 @@ def _build(
         if pptx_meta is None
         else {
             "slides": pptx_meta["slides"],
+            "previousTables": {
+                (s["key"], e["key"]): e
+                for s in (preview.get("pptx") or {}).get("slides") or []
+                for e in s.get("elements") or []
+                if e.get("kind") == "table"
+            },
             "fingerprint": pptx_meta["fingerprint"],
             "keys": {pg["n"]: pg["key"] for pg in pages if pg["key"] not in dup},
         }

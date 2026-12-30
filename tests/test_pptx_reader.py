@@ -91,6 +91,23 @@ class PptxReaderTests(unittest.TestCase):
             },
         )
 
+    def test_non_horizontal_text_layout_is_flagged_independently_of_shape_geometry(self):
+        parts = mp.sample_parts()
+        for props, paragraph, unsupported in (
+            ('rot="0" vert="horz" numCol="1"', '<a:pPr rtl="0"/>', False),
+            ('rot="10800000"', "", True),
+            ('vert="eaVert"', "", True),
+            ('numCol="2"', "", True),
+            ("", '<a:pPr rtl="1"/>', True),
+        ):
+            with self.subTest(props=props, paragraph=paragraph):
+                xml = mp.slide_xml(paragraphs=f"<a:p>{paragraph}{mp.text_run('ABBA')}</a:p>")
+                parts["ppt/slides/slide10.xml"] = xml.replace("<a:bodyPr/>", f"<a:bodyPr {props}/>")
+                shape = pr.read(mp.write_package(self.root / "layout.pptx", parts))["slides"][0]["elements"][0]
+                self.assertEqual(shape.get("unsupportedTextLayout", False), unsupported)
+                self.assertNotIn("rotated", shape)
+                self.assertTrue(shape["capabilities"]["textWrite"])
+
     def test_line_break_counts_in_paragraph_text_and_unicode_offsets(self):
         parts = mp.sample_parts()
         parts["ppt/slides/slide10.xml"] = parts["ppt/slides/slide10.xml"].replace(
@@ -122,6 +139,28 @@ class PptxReaderTests(unittest.TestCase):
         )
         self.assertEqual(result["fingerprint"], hashlib.sha256(portrait.read_bytes()).hexdigest())
         self.assertFalse((self.root / "ppt").exists())
+
+    def test_table_grid_geometry_requires_reliable_column_positions(self):
+        parts = mp.sample_parts()
+        xml = mp.table_slide_xml()
+        for case, variant in (
+            ("regular", xml),
+            ("rtl", xml.replace("<a:tblPr/>", '<a:tblPr rtl="1"/>')),
+            ("narrow", xml.replace('w="3657600"', 'w="3000000"')),
+            ("short", xml.replace('h="600000"', 'h="500000"')),
+            ("merged", xml.replace("<a:tc>", '<a:tc gridSpan="2">', 1)),
+        ):
+            with self.subTest(case=case):
+                parts["ppt/slides/slide2.xml"] = variant
+                table = pr.read(mp.write_package(self.root / "table.pptx", parts))["slides"][1]["elements"][0]
+                self.assertEqual(
+                    [p["cell"] for p in table["paragraphs"]],
+                    [
+                        {"row": r, "column": c, "paragraph": p}
+                        for r, c, p in [(0, 0, 0), (0, 0, 1), (0, 1, 0), (1, 0, 0), (1, 1, 0)]
+                    ],
+                )
+                self.assertEqual(["geometry" in c for c in table["cells"]], [case == "regular"] * 4)
 
     def test_complex_elements_expose_geometry_text_relationships_and_read_only_capabilities(self):
         result = pr.read(mp.build_sample(self.root / "sample.pptx"))

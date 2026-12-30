@@ -194,6 +194,27 @@ class RelocateTests(unittest.TestCase):
         self.assertEqual(got["status"], "missing")
         self.assertIsNone(got["page"])
 
+    def test_table_selection_does_not_follow_new_grid_or_writable_shape_with_same_id(self):
+        parts = mp.sample_parts()
+        slide = "ppt/slides/slide2.xml"
+        parts[slide] = mp.table_slide_xml()
+        table = element_of(self.read(parts), "s257", "e20")
+        selection = {
+            "para": 2,
+            "paraDigest": para_digest("相同"),
+            "quote": "相同",
+            "cell": table["paragraphs"][2]["cell"],
+        }
+        loc = anchor("text", "selection", "s257", elements=[target_of(table)], text=selection)
+        for replacement, reason in (
+            (mp.table_slide_xml().replace("</a:tr>", "<a:tc/></a:tr>"), "textAmbiguous"),
+            (mp.slide_xml("相同").replace('id="2"', 'id="20"'), "elementGone"),
+        ):
+            with self.subTest(reason=reason):
+                parts[slide] = replacement
+                got = pr.relocate(loc, self.read(parts)["slides"], previous_tables={("s257", "e20"): table})
+                self.assertEqual((got["why"], got["targets"]), (reason, None))
+
     def element_anchor(
         self, parts: dict, slide_key: str = "s257", keys: tuple[str, ...] = ("e11",)
     ) -> tuple[dict, dict]:
@@ -285,6 +306,12 @@ class RelocateTests(unittest.TestCase):
         self.assertEqual((got["status"], got["changed"]), ("ok", True), "元素身份不变，引用仍在：跟随并标记文字已变")
         self.assertEqual(got["text"], {"para": 0, "changed": True})
 
+    def test_overlapping_quote_does_not_count_as_a_unique_match(self):
+        a, model = self.text_anchor(mp.sample_parts(), first_para="哈哈哈")
+        a["text"] = {"para": 0, "quote": "哈哈", "paraDigest": para_digest("哈哈")}
+        got = pr.relocate(a, model["slides"])
+        self.assertEqual((got["status"], got["why"]), ("ambiguous", "textAmbiguous"))
+
     def test_quote_gone_is_missing_not_attached_to_similar_text(self):
         a, model = self.text_anchor(mp.sample_parts(), first_para="完全不同的文字")
         got = pr.relocate(a, model["slides"])
@@ -349,6 +376,23 @@ class PptxRemapTests(unittest.TestCase):
         self.assertNotIn("orphan", n, "幻灯片还在，不算孤立")
         self.assertEqual(n["pptx"]["fp"], NEW_FP, "源文件换了版本：定位对当前版本有效")
         self.assertEqual([(m["from"], m["to"]) for m in result["moved"]], [(1, 2)])
+
+    def test_invalid_table_cell_coordinates_are_rejected(self):
+        model = pr.read(deck(mp.sample_parts()))
+        table = target_of(element_of(model, "s257", "e10"))
+        shape = target_of(element_of(model, "s260", "e2"))
+        cell = {"row": 0, "column": 0, "paragraph": 0}
+        selection = {"para": 0, "paraDigest": para_digest("合成单元格"), "quote": "单元格"}
+        d = review_dir()
+        for target, position in (
+            (table, {"row": 0, "column": 1}),
+            (table, {**cell, "column": -1}),
+            (table, {**cell, "paragraph": True}),
+            (shape, cell),
+        ):
+            with self.subTest(position=position), self.assertRaisesRegex(store.NoteError, "cell"):
+                loc = anchor("text", "selection", "s257", elements=[target], text={**selection, "cell": position})
+                self.add(d, 2, loc, key="s257")
 
     def test_fingerprint_change_alone_refreshes_the_anchor(self):
         d = review_dir()
@@ -495,6 +539,94 @@ def viewer_pages(out: Path) -> list[dict]:
 
 class PptxBuildRemapTests(unittest.TestCase):
     """公开构建入口的重建重映射：构建 → 批注 → 改源文件 → 重建。"""
+
+    @mock.patch("pptx_report.font_evidence", return_value={"installed": "ok"})
+    def test_same_text_in_two_cells_stays_on_second_cell_after_slide_reorder(self, _fonts):
+        parts = mp.sample_parts()
+        slide = "ppt/slides/slide2.xml"
+        parts[slide] = parts[slide].replace("第二列", "合成单元格")
+        source, out = deck(parts), tmp() / "rv"
+        code, _, err = build(source, out)
+        self.assertEqual(code, 0, err)
+        model = manifest(out)["pptx"]
+        table = element_of(model, "s257", "e10")
+        selection = {
+            "para": 1,
+            "paraDigest": para_digest("合成单元格"),
+            "quote": "单元格",
+            "start": 2,
+            "end": 5,
+            "runs": [{"start": 0, "end": 5}],
+        }
+        cell = {"row": 0, "column": 1, "paragraph": 0}
+        self.assertEqual(build_viewer.pptx_view(model)["slides"][1]["elements"][0]["paragraphs"][1]["cell"], cell)
+        loc = anchor("text", "selection", "s257", elements=[target_of(table)], text=selection, fp=model["fingerprint"])
+        note = {"page": 2, "key": "s257", "text": "只改右边这一格", "quote": "单元格", "pptx": loc}
+        legacy = store.add(out, note)[1]["id"]
+        loc["text"] = {**selection, "cell": cell}
+        current = store.add(out, note)[1]["id"]
+
+        def rebuild():
+            mp.write_package(source, reorder(parts))
+            code, _, err = build(source, out, rebuild=True)
+            self.assertEqual(code, 0, err)
+            return {n["id"]: n for n in store.load(out)["notes"]}
+
+        notes = rebuild()
+        for nid in (legacy, current):
+            self.assertEqual((notes[nid]["page"], notes[nid].get("orphan")), (1, None))
+            self.assertIn("text", notes[nid]["pptx"]["elements"][0]["ro"])
+        self.assertEqual(notes[legacy]["pptx"]["text"], selection)
+        self.assertEqual(notes[current]["pptx"]["text"], loc["text"])
+
+        # 前格增段改变展平序号，带格坐标的批注仍指向右格；旧格式证据不足。
+        extra = f"<a:p>{mp.text_run('新增')}</a:p></a:txBody>"
+        parts[slide] = parts[slide].replace("</a:txBody>", extra, 1)
+        notes = rebuild()
+        self.assertTrue(notes[legacy]["orphan"])
+        self.assertFalse(notes[current].get("orphan"))
+        self.assertEqual(notes[current]["pptx"]["text"], {**loc["text"], "para": 2})
+
+        # 右格改字。不能把批注迁移至仍有相同原文的左格。
+        parts[slide] = "新内容".join(parts[slide].rsplit("合成单元格", 1))
+        notes = rebuild()
+        self.assertTrue(notes[current]["orphan"])
+        self.assertEqual(notes[current]["pptx"]["text"]["cell"], cell)
+
+    @mock.patch("pptx_report.font_evidence", return_value={"installed": "ok"})
+    def test_repeated_rebuild_cannot_reattach_same_flattened_text_to_different_grid(self, _fonts):
+        # 2×2 → 4×1，展平文字完全相同。第三格原为第二行首列，改版后该位置是另一格同文。
+        parts = mp.sample_parts()
+        slide = "ppt/slides/slide2.xml"
+        xml = mp.table_slide_xml().replace("第三格", "相同")
+        parts[slide] = xml
+        source, out = deck(parts), tmp() / "rv"
+        code, _, err = build(source, out)
+        self.assertEqual(code, 0, err)
+        model = manifest(out)["pptx"]
+        table = element_of(model, "s257", "e20")
+        para = table["paragraphs"][3]
+        self.assertEqual(para["cell"], {"row": 1, "column": 0, "paragraph": 0})
+        for extra in ({}, {"cell": para["cell"]}):
+            text = {"para": 3, "paraDigest": para["digest"], "quote": "相同", **extra}
+            loc = anchor("text", "selection", "s257", elements=[target_of(table)], text=text, fp=model["fingerprint"])
+            store.add(out, {"page": 2, "key": "s257", "text": "第三格", "quote": "相同", "pptx": loc})
+        parts[slide] = (
+            xml.replace('<a:gridCol w="3657600"/>' * 2, '<a:gridCol w="7315200"/>')
+            .replace('h="600000"', 'h="300000"')
+            .replace("</a:tc><a:tc>", '</a:tc></a:tr><a:tr h="300000"><a:tc>')
+        )
+        mp.write_package(source, parts)
+        for _ in range(2):
+            code, _, err = build(source, out, rebuild=True)
+            self.assertEqual(code, 0, err)
+            notes = store.load(out)["notes"]
+            self.assertEqual(len(notes), 2)
+            self.assertTrue(all(n.get("orphan") for n in notes))
+            self.assertTrue(all(n["pptx"]["text"]["para"] == 3 for n in notes))
+        new_table = element_of(manifest(out)["pptx"], "s257", "e20")
+        self.assertEqual(new_table["textDigest"], table["textDigest"])
+        self.assertNotEqual(new_table["evidenceDigest"], table["evidenceDigest"])
 
     @mock.patch("pptx_report.font_evidence", return_value={"installed": "ok"})
     def test_manual_ranges_after_adding_and_removing_slides(self, _fonts):
@@ -732,6 +864,11 @@ class ExchangeTests(unittest.TestCase):
             "runs": [{"start": 0, "end": 2}, {"start": 2, "end": 4}],
         },
     )
+    TABLE = dict(
+        TEXT,
+        elements=[{**TEXT["elements"][0], "kind": "table", "name": "合成表格", "ro": ["text", "geometry", "style"]}],
+        text={**TEXT["text"], "para": 7, "cell": {"row": 0, "column": 1, "paragraph": 2}},
+    )
     POINT = anchor("point", "point", "s260", fp="ab" * 32, point={"x": 0.5, "y": 0.1})
     REGION = anchor("region", "region", "s260", fp="ab" * 32, region={"x": 0.25, "y": 0.1, "w": 0.3, "h": 0.2})
     CHANGED = dict(TEXT, changed=True)
@@ -798,6 +935,27 @@ class ExchangeTests(unittest.TestCase):
                     items, _always = ef.parse_markdown(ef.render(self.notes(a), title="合成", lang=lang))
                     self.assertEqual(items[0]["pptx"], self.portable(a))
 
+    def test_table_cell_round_trip_and_legacy_flat_paragraph(self):
+        for lang, cell in (
+            ("zh-CN", " · 单元格（行 0，列 1，段落 2）"),
+            ("en", " · cell (row 0, column 1, paragraph 2)"),
+        ):
+            with self.subTest(lang=lang):
+                md = ef.render(self.notes(self.TABLE), title="合成", lang=lang)
+                self.assertIn(cell, md)
+                items, _ = ef.parse_markdown(md)
+                self.assertEqual(items[0]["pptx"], self.portable(self.TABLE))
+                legacy, _ = ef.parse_markdown(md.replace(cell, ""))
+                old = self.portable(self.TABLE)
+                old["text"] = {**self.TEXT["text"], "para": 7}
+                self.assertEqual(legacy[0]["pptx"], old)
+                with self.assertRaises(ef.FormatError):
+                    ef.parse_markdown(md.replace(cell, cell.replace("0", "-1")))
+                for invalid in (md.replace("table", "shape"), md.replace(cell, cell.replace("0", "10000001"))):
+                    bad, _ = ef.parse_markdown(invalid)
+                    with self.assertRaisesRegex(store.NoteError, "cell"):
+                        store.import_notes(review_dir(), bad)
+
     def test_smartart_and_mixed_targets_round_trip_without_loss(self):
         smartart = {
             "key": "e15",
@@ -859,7 +1017,7 @@ class ExchangeTests(unittest.TestCase):
 
     def test_named_targets_reimport_into_the_same_review_without_duplicates(self):
         for lang in ("zh-CN", "en"):
-            for a in (self.ELEMENTS, self.TEXT):
+            for a in (self.ELEMENTS, self.TEXT, self.TABLE):
                 with self.subTest(lang=lang, kind=a["kind"]):
                     d = review_dir()
                     store.import_notes(d, self.notes(a))

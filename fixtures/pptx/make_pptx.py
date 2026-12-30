@@ -41,6 +41,30 @@ def graphic_frame(shape_id: int, name: str, uri: str, content: str) -> str:
     )
 
 
+def table_slide_xml() -> str:
+    """2x2 合成表格：首格两段，(0,0) 与 (0,1) 文字重复用于区分单元格。"""
+
+    def tc(texts) -> str:
+        if isinstance(texts, str):
+            texts = [texts]
+        paras = "".join(f"<a:p>{text_run(t)}</a:p>" for t in texts)
+        return f"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>{paras}</a:txBody><a:tcPr/></a:tc>"
+
+    rows = (
+        f'<a:tr h="600000">{tc(["相同", "首格第二段"])}{tc("相同")}</a:tr>'
+        f'<a:tr h="600000">{tc("第三格")}{tc("末格")}</a:tr>'
+    )
+    return f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="{P}" xmlns:a="{A}" xmlns:r="{R}"><p:cSld><p:spTree>
+<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>
+<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="20" name="选字表格"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+<p:xfrm><a:off x="914400" y="914400"/><a:ext cx="7315200" cy="1200000"/></p:xfrm>
+<a:graphic><a:graphicData uri="{A}/table"><a:tbl><a:tblPr/>
+<a:tblGrid><a:gridCol w="3657600"/><a:gridCol w="3657600"/></a:tblGrid>
+{rows}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>
+</p:spTree></p:cSld></p:sld>'''
+
+
 def element_slide_xml() -> str:
     table = graphic_frame(
         10,

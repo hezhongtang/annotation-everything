@@ -163,7 +163,9 @@ class Grammar:
             self.pptx_body = re.compile(
                 r"^ (?P<kind>page|elements|text|point|region) · slide (?P<slide>\S+)"
                 r"(?: · targets (?P<targets>.+?))?"
-                r"(?: · paragraph (?P<para>\d+) \(digest (?P<paraDigest>[0-9a-f]{64})\))?"
+                r"(?:(?: · cell \(row (?P<row>[0-9]{1,8}), column (?P<column>[0-9]{1,8}), "
+                r"paragraph (?P<cellPara>[0-9]{1,8})\))?"
+                r" · paragraph (?P<para>\d+) \(digest (?P<paraDigest>[0-9a-f]{64})\))?"
                 r"(?: · chars (?P<start>\d+)–(?P<end>\d+))?"
                 r"(?: · runs (?P<runs>\d+–\d+(?:, \d+–\d+)*))?"
                 r"(?: · point x (?P<px>[\d.]+)%, y (?P<py>[\d.]+)%)?"
@@ -208,7 +210,8 @@ class Grammar:
             self.pptx_body = re.compile(
                 r"^ (?P<kind>整页|元素|文本|点|区域) · 幻灯片 (?P<slide>\S+)"
                 r"(?: · 目标 (?P<targets>.+?))?"
-                r"(?: · 段落 (?P<para>\d+)（摘要 (?P<paraDigest>[0-9a-f]{64})）)?"
+                r"(?:(?: · 单元格（行 (?P<row>[0-9]{1,8})，列 (?P<column>[0-9]{1,8})，段落 (?P<cellPara>[0-9]{1,8})）)?"
+                r" · 段落 (?P<para>\d+)（摘要 (?P<paraDigest>[0-9a-f]{64})）)?"
                 r"(?: · 字符 (?P<start>\d+)–(?P<end>\d+))?"
                 r"(?: · 运行 (?P<runs>\d+–\d+(?:、\d+–\d+)*))?"
                 r"(?: · 点 x (?P<px>[\d.]+)%，y (?P<py>[\d.]+)%)?"
@@ -362,6 +365,9 @@ class Grammar:
         out: dict[str, Any] = {"v": 1, "kind": kinds[m.group("kind")], "slide": m.group("slide")}
         raw = m.group("targets")
         if raw:
+            if (" · 单元格（" if zh else " · cell (") in raw:
+                # 格坐标残缺时，不能把它吞进目标标签，退化为无坐标的旧定位。
+                raise FormatError("PPT 表格批注的单元格位置无效。", code="pptxCell")
             els = []
             for em in self.pptx_el.finditer(raw):
                 el: dict[str, Any] = {
@@ -387,6 +393,12 @@ class Grammar:
                 "paraDigest": m.group("paraDigest"),
                 "quote": m.group("quote") or "",
             }
+            if m.group("row") is not None:
+                text["cell"] = {
+                    "row": int(m.group("row")),
+                    "column": int(m.group("column")),
+                    "paragraph": int(m.group("cellPara")),
+                }
             if m.group("start") is not None:
                 text["start"], text["end"] = int(m.group("start")), int(m.group("end"))
                 runs = []
@@ -580,6 +592,13 @@ class Grammar:
             parts.append(("targets " if en else "目标 ") + ("; " if en else "、").join(items))
         text = a.get("text") if isinstance(a.get("text"), dict) else None
         if text is not None:
+            # 格内坐标与段落序号一样从零起。放在展平段落前，兼容只有段落序号的旧交换行。
+            if isinstance(cell := text.get("cell"), dict):
+                parts.append(
+                    f"cell (row {cell['row']}, column {cell['column']}, paragraph {cell['paragraph']})"
+                    if en
+                    else f"单元格（行 {cell['row']}，列 {cell['column']}，段落 {cell['paragraph']}）"
+                )
             parts.append(
                 (
                     f"paragraph {text.get('para', 0)} (digest {text.get('paraDigest', '')})"

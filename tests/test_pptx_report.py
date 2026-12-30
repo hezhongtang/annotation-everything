@@ -2,7 +2,7 @@
 
 fixture 由 fixtures/pptx/make_pptx.py 现场合成；渲染与字体工具输出全部受控注入
 （伪造图像字节 / 假工具脚本），不依赖本机 LibreOffice、Poppler 或 fontconfig。
-真实工具链的集成验证按 Testing Decision 6 留待 PR review 与 #153。
+仅逐字矩形用例在有 Poppler GLib 和 pdfinfo 时额外覆盖其原生接口。真实渲染工具链留待 PR review 与 #153。
 只用标准库：python3 -m unittest tests.test_pptx_report
 """
 
@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -32,7 +33,7 @@ os.environ.setdefault("USERPROFILE", _test_user)
 os.environ["AE_HOME"] = tempfile.mkdtemp(prefix="ae-test-home-")  # 测试不碰用户真实的审阅台账
 
 import build_viewer  # noqa: E402
-from fake_tools import blank_pdf, solid_png, write_python_tool
+from fake_tools import blank_pdf, solid_png, text_pdf, write_python_tool
 import ledger  # noqa: E402
 import make_pptx as mp  # noqa: E402
 import pptx_reader as pr  # noqa: E402
@@ -165,6 +166,116 @@ class PartsTests(ControlledRenderMixin, unittest.TestCase):
         self.assertNotIn("writeback", result["pages"][0]["html"])
         self.assertNotIn(str(self.root), result["pages"][0]["html"])
 
+    def test_all_image_sources_share_the_rendered_pdf_and_only_publish_positions(self):
+        import subprocess
+
+        data = text_pdf()
+        pdf = self.root / "external.pdf"
+        pdf.write_bytes(data)
+        parts = mp.sample_parts()
+        parts["ppt/slides/slide10.xml"] = mp.slide_xml("AB")
+        report = mp.write_package(self.root / "deck.pptx", parts)
+        images = [solid_png(16, 9)] * 2
+
+        def render(path, workdir):
+            (workdir / (path.stem + ".pdf")).write_bytes(data)
+            return images
+
+        def extract(cmd, *, stdout, timeout, cwd, **kwargs):
+            self.assertEqual(Path(cmd[-2]).parent, cwd.resolve())
+            self.assertEqual(Path(cmd[-2]).read_bytes(), data)
+            self.assertEqual(cmd[-1], "2")
+            self.assertGreater(timeout, 0)
+            pages = [
+                {
+                    "width": 960,
+                    "height": 540,
+                    "chars": [
+                        {"ch": "A", "rect": [80, 80, 90, 100]},
+                        {"ch": "B", "rect": [90, 80, 100, 100]},
+                        {"ch": "秘", "rect": [800, 400, 820, 420]},
+                    ],
+                },
+                None,
+            ]
+            stdout.write(json.dumps(pages).encode())
+            return subprocess.CompletedProcess(cmd, 0)
+
+        self.controlled()
+        with (
+            mock.patch.object(pp, "render_slides", render),
+            mock.patch.object(pp, "_powerpoint_export", return_value=(data, False)),
+            mock.patch.object(pp, "_rasterize", return_value=images),
+            mock.patch.object(pp.pptx_text, "sys", platform="linux", executable=sys.executable),
+            mock.patch.object(subprocess, "run", side_effect=extract) as worker,
+        ):
+            for kwargs in ({}, {"pptx_pdf": pdf}, {"powerpoint": {"cache": self.root / "export.pdf"}}):
+                with self.subTest(source=kwargs):
+                    meta = pp.parts(report, **kwargs)["meta"]
+                    view = build_viewer.pptx_view(meta)
+                    para = view["slides"][0]["elements"][0]["paragraphs"][0]
+                    self.assertEqual(para["text"], "AB")
+                    self.assertEqual(len(para["boxes"]), 2)
+                    self.assertNotIn("秘", json.dumps(view, ensure_ascii=False))
+                    meta["renderer"]["stale"] = True
+                    self.assertNotIn("boxes", build_viewer.pptx_view(meta)["slides"][0]["elements"][0]["paragraphs"][0])
+        self.assertEqual(worker.call_count, 3)
+
+    def test_layout_limits_source_text_including_whitespace_independently_of_pdf(self):
+        parts = mp.sample_parts()
+        parts["ppt/slides/slide10.xml"] = mp.slide_xml("A")
+        model = pr.read(mp.write_package(self.root / "deck.pptx", parts))
+        pages = [{"width": 960, "height": 540, "chars": [{"ch": "A", "rect": [80, 80, 90, 100]}]}, None]
+        self.assertTrue(pp.pptx_text.model_boxes(model, pages))
+        model["slides"][0]["elements"][0]["paragraphs"][0]["text"] += " " * pp.pptx_text.MAX_LAYOUT_PER_PAGE
+        self.assertEqual(pp.pptx_text.model_boxes(model, pages), {})
+
+    def test_layout_requires_matching_page_frames_and_explicit_zero_rotation(self):
+        def pdfinfo(cmd, *, stdout, **kwargs):
+            self.assertEqual(cmd[:6], ["pdfinfo", "-box", "-f", "1", "-l", "5"])
+            for n in range(1, 6):
+                stdout.write(f"Page   {n} MediaBox: 0 0 960 540\n".encode())
+                size = "480 270" if n == 2 else "960 540"
+                stdout.write(f"Page   {n} CropBox:  0 0 {size}\n".encode())
+                if n != 4:
+                    stdout.write(f"Page   {n} rot: {180 if n == 3 else 0}\n".encode())
+            stdout.write(b"Page   5 rot: 0\n")
+            return pp.pptx_text.subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(pp.pptx_text.subprocess, "run", side_effect=pdfinfo):
+            self.assertEqual(pp.pptx_text._aligned_pages(self.root / "demo.pdf", 5), {0})
+
+    def test_optional_extractor_failures_keep_element_text(self):
+        import subprocess
+
+        self.controlled()
+        report = mp.build_sample(self.root / "sample.pptx")
+        pdf = self.root / "external.pdf"
+        pdf.write_bytes(blank_pdf([(16, 9)] * 2))
+
+        def oversized(cmd, *, stdout, **kwargs):
+            stdout.seek(pp.pptx_text.MAX_OUTPUT_BYTES)
+            stdout.write(b"x")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            mock.patch.object(pp, "_rasterize", return_value=[solid_png(16, 9)] * 2),
+            mock.patch.object(pp.pptx_text, "sys", platform="linux", executable=sys.executable),
+        ):
+            for failure in (
+                FileNotFoundError(),
+                subprocess.TimeoutExpired("worker", 1),
+                lambda cmd, **kw: subprocess.CompletedProcess(cmd, -11),
+                oversized,
+                lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0),
+            ):
+                with self.subTest(failure=failure), mock.patch.object(subprocess, "run", side_effect=failure) as worker:
+                    meta = pp.parts(report, pptx_pdf=pdf)["meta"]
+                    worker.assert_called_once()
+                    para = build_viewer.pptx_view(meta)["slides"][0]["elements"][0]["paragraphs"][0]
+                    self.assertEqual(para["text"], "相同😀&<")
+                    self.assertNotIn("boxes", para)
+
     def test_reader_errors_surface_as_pptx_report_errors(self):
         self.controlled(slides=2)
         junk = self.root / "junk.pptx"
@@ -237,6 +348,58 @@ class BuildIntegrationTests(ControlledRenderMixin, unittest.TestCase):
         self.assertIn(base64.b64encode(solid_png()).decode(), page)
         self.assertIn("合成备注😀", page)
         self.assertNotIn(pdf.name, page)
+
+    def test_native_text_layout_handles_line_separators_and_stale_images(self):
+        # 两行可暴露矩形步长、空白占位和坐标原点错误。只调用可选布局库，出图仍走合成工具。
+        import ctypes.util
+
+        if sys.platform == "darwin":
+            if not any(Path(p, "libpoppler-glib.dylib").exists() for p in ("/opt/homebrew/lib", "/usr/local/lib")):
+                self.skipTest("未安装 Poppler GLib")
+        elif not sys.platform.startswith("linux") or not ctypes.util.find_library("poppler-glib"):
+            self.skipTest("本机无受支持的 Poppler GLib")
+        pdfinfo = shutil.which("pdfinfo")
+        if not pdfinfo:
+            self.skipTest("本机无 pdfinfo")
+        parts = mp.sample_parts()
+        parts["ppt/slides/slide10.xml"] = mp.slide_xml("ABCD")
+        report = mp.write_package(self.root / "deck.pptx", parts)
+        pdf = self.external_pdf()
+        (self.bin / "pdfinfo").symlink_to(Path(pdfinfo).resolve())
+        model = pr.read(report)
+        for case in ({"cropped": True}, {"rotated": True}):
+            with self.subTest(case=case):
+                pdf.write_bytes(text_pdf(**case))
+                self.assertEqual(pp.pptx_text.slide_boxes(pdf, model, workdir=self.root, env=None), {})
+        pdf.write_bytes(text_pdf())
+        out = self.root / "rv"
+
+        def paragraph():
+            html = (out / "index.html").read_text(encoding="utf-8")
+            manifest = (out / "review.json").read_text(encoding="utf-8")
+            self.assertNotIn("PDF-ONLY", html + manifest)
+            self.assertNotIn('"boxes"', manifest)
+            self.assertNotIn('"_boxes"', manifest)
+            view = json.JSONDecoder().raw_decode(html.split("const PPTX=", 1)[1])[0]
+            return view["slides"][0]["elements"][0]["paragraphs"][0]
+
+        code, _, err = self.build(report, out, "--pptx-pdf", str(pdf))
+        self.assertEqual(code, 0, err)
+        p = paragraph()
+        self.assertEqual(p["text"], "ABCD")
+        self.assertIn("boxes", p)
+        a, b, c, d = p["boxes"]
+        self.assertAlmostEqual(a[0], 80 / 960, places=4)
+        self.assertLess(a[0], b[0])
+        self.assertLess(c[0], d[0])
+        self.assertAlmostEqual(c[1] - a[1], 24 / 540, places=4)
+        # 只改另一页，原页仍可逐字匹配，但旧 PDF 已不能用来选字。
+        parts["ppt/slides/slide2.xml"] = mp.slide_xml("改动")
+        mp.write_package(report, parts)
+        code, _, err = self.cli("--rebuild", str(out))
+        self.assertEqual(code, 0, err)
+        self.assertTrue(ledger.read_manifest(out)["pptx"]["renderer"]["stale"])
+        self.assertNotIn("boxes", paragraph())
 
     def test_font_diagnostic_paths_stay_in_the_manifest(self):
         report = mp.build_sample(self.root / "deck.pptx")

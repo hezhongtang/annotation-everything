@@ -217,12 +217,16 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+def _xfrm_of(shape: ET.Element) -> ET.Element | None:
+    for path in (_q(P, "spPr") + "/" + _q(A, "xfrm"), _q(P, "grpSpPr") + "/" + _q(A, "xfrm"), _q(P, "xfrm")):
+        node = shape.find(path)
+        if node is not None:
+            return node
+    return None
+
+
 def _rect(shape: ET.Element) -> tuple[int, int, int, int] | None:
-    transform = shape.find(_q(P, "spPr") + "/" + _q(A, "xfrm"))
-    if transform is None:
-        transform = shape.find(_q(P, "grpSpPr") + "/" + _q(A, "xfrm"))
-    if transform is None:
-        transform = shape.find(_q(P, "xfrm"))
+    transform = _xfrm_of(shape)
     if transform is None:
         return None
     try:
@@ -340,6 +344,67 @@ def _paragraphs(parent: ET.Element, path: str) -> list[dict]:
     return [_paragraph(p, index) for index, p in enumerate(parent.findall(path))]
 
 
+def _has_rotation_or_flip(shape: ET.Element) -> bool:
+    xfrm = _xfrm_of(shape)
+    if xfrm is None:
+        return False
+    return xfrm.get("rot", "0") != "0" or any(
+        xfrm.get(k, "0").lower() not in ("0", "false", "off") for k in ("flipH", "flipV")
+    )
+
+
+def _unsupported_text_layout(node: ET.Element) -> bool:
+    """画面选字只支持逐行从左到右的排版。文字方向可独立于形状变换。"""
+    off = ("0", "false", "off")
+    for prop in node.iter():
+        if prop.tag in (_q(A, "bodyPr"), _q(A, "tcPr")):
+            if prop.get("rot", "0") != "0" or prop.get("vert", "horz") != "horz" or prop.get("numCol", "1") != "1":
+                return True
+        if prop.get("rtl", "0").lower() not in off:
+            return True
+        if prop.tag == _q(A, "rtl") and prop.get("val", "1").lower() not in off:
+            return True
+    return False
+
+
+def _attach_table_cell_geometry(shape: ET.Element, cells: list[dict], transform, width: int, height: int) -> None:
+    """仅为完整且未合并的网格提供命中框，缺少行列尺寸时仍可在元素文本区选字。"""
+    tbl = next(shape.iter(_q(A, "tbl")), None)
+    rect = _rect(shape)
+    if tbl is None or rect is None or transform is None or not cells:
+        return
+    props = tbl.find(_q(A, "tblPr"))
+    if props is not None and props.get("rtl", "0").lower() not in ("0", "false", "off"):
+        return  # 从右向左排版的表格不能套用自左向右累加的列坐标
+    rows = tbl.findall(_q(A, "tr"))
+    cols = tbl.findall(_q(A, "tblGrid") + "/" + _q(A, "gridCol"))
+    try:
+        col_w = [int(c.get("w", "")) for c in cols]
+        row_h = [int(r.get("h", "")) for r in rows]
+    except ValueError:
+        return
+    if not rows or not cols or len(cells) != len(rows) * len(cols) or min(col_w + row_h) <= 0:
+        return
+    if abs(sum(col_w) - rect[2]) > len(cols) or abs(sum(row_h) - rect[3]) > len(rows):
+        return
+    for row in rows:
+        tcs = row.findall(_q(A, "tc"))
+        if len(tcs) != len(cols):
+            return
+        for tc in tcs:
+            if tc.get("gridSpan", "1") != "1" or tc.get("rowSpan", "1") != "1":
+                return
+            if any(tc.get(k, "0") not in ("0", "false") for k in ("hMerge", "vMerge")):
+                return
+    top = rect[1]
+    for r, h in enumerate(row_h):
+        left = rect[0]
+        for c, w in enumerate(col_w):
+            cells[r * len(cols) + c]["geometry"] = _geometry((left, top, w, h), transform, width, height)
+            left += w
+        top += h
+
+
 def _capabilities(kind: str, geometry: dict | None, shape: ET.Element, parent: str | None) -> dict:
     has_text = shape.find(_q(P, "txBody")) is not None
     unsupported = shape.find(".//" + _q(A, "extLst") + "/" + _q(A, "ext")) is not None or any(
@@ -421,6 +486,7 @@ def _elements(
                             "text": cell_text,
                             "digest": _digest(cell_text),
                             "paragraphs": cell_paragraphs,
+                            **({"unsupportedTextLayout": True} if _unsupported_text_layout(cell) else {}),
                             "capabilities": {
                                 "display": True,
                                 "select": True,
@@ -432,13 +498,28 @@ def _elements(
                         }
                     )
             text = "\n".join(cell["text"] for cell in cells)
+            _attach_table_cell_geometry(shape, cells, transform, width, height)
+            paragraphs = []
+            for cell in cells:
+                position = {"row": cell["row"], "column": cell["column"]}
+                for p in cell["paragraphs"]:
+                    paragraphs.append(
+                        {**p, **position, "index": len(paragraphs), "cell": {**position, "paragraph": p["index"]}}
+                    )
         elif kind == "unknown":
             paragraphs = _paragraphs(shape, ".//" + _q(A, "p"))
             text = "\n".join(p["text"] for p in paragraphs)
         else:
             text = "\n".join(p["text"] for p in paragraphs)
         evidence_text = text
-        if kind == "group":
+        if kind == "table":
+            # 展示文字中的换行无法区分换格和分段。把行列、段落边界纳入证据，
+            # 防止换了网格后再次重建时，待确认的批注被另一格同文重新认领。
+            evidence_text = json.dumps(
+                [[c["row"], c["column"], [p["digest"] for p in c["paragraphs"]]] for c in cells],
+                separators=(",", ":"),
+            )
+        elif kind == "group":
             evidence_text = "\n".join(
                 "".join(t.text or "" for t in p.iter(_q(A, "t"))) for p in shape.findall(".//" + _q(A, "p"))
             )
@@ -468,6 +549,10 @@ def _elements(
             element["placeholderType"] = placeholder.get("type", "obj")
         if cells:
             element["cells"] = cells
+        if _has_rotation_or_flip(shape):
+            element["rotated"] = True
+        if kind == "shape" and _unsupported_text_layout(shape):
+            element["unsupportedTextLayout"] = True
         result.append(element)
         if kind == "unknown":
             diagnostics.append(
@@ -616,10 +701,37 @@ def _target_of(element: dict) -> dict:
     return out
 
 
-def _relocate_text(selection: dict, element: dict) -> dict:
+def _table_layout(table: dict, cell: dict | None) -> list[tuple[int, int, int]]:
+    """核对行列和目标格的段落数。旧锚点依赖展平序号，任一格增减段落都会影响定位。"""
+    layout = []
+    for c in table.get("cells") or []:
+        row, column = c["row"], c["column"]
+        check_count = cell is None or (row, column) == (cell.get("row"), cell.get("column"))
+        layout.append((row, column, len(c.get("paragraphs") or []) if check_count else 0))
+    return layout
+
+
+def _relocate_text(selection: dict, element: dict, target: dict, previous_table: dict | None) -> dict:
     """元素内文本选区：先按逻辑段落摘要找回段落；文字已变时引用原文在段内唯一出现才算找回。"""
     paragraphs = [p for p in element.get("paragraphs") or [] if isinstance(p.get("digest"), str)]
     want = selection.get("paraDigest")
+    if element.get("kind") == "table":
+        # 表格中相同的文字可能属于不同单元格。先核对网格，再把后续的摘要和引用匹配限定在原格原段。
+        ambiguous = {"para": None, "changed": False, "why": "textAmbiguous"}
+        cell = selection.get("cell")
+        if "cell" in selection and not isinstance(cell, dict):
+            return ambiguous
+        if target.get("digest") != element.get("evidenceDigest"):
+            if previous_table is None or target.get("digest") != previous_table.get("evidenceDigest"):
+                return ambiguous  # 必须有与批注匹配的上一版证据，不能只比较最近两次重建。
+            if _table_layout(previous_table, cell) != _table_layout(element, cell):
+                return ambiguous
+            if cell is None and previous_table["textDigest"] != element["textDigest"]:
+                return ambiguous  # 无格坐标的旧版只在文字和网格都未变时沿用原序号。
+        if cell is not None:
+            paragraphs = [p for p in paragraphs if p.get("cell") == cell]
+        else:
+            paragraphs = [p for p in paragraphs if p["index"] == selection.get("para") and p["digest"] == want]
     same = [p for p in paragraphs if p["digest"] == want] if want else []
     if len(same) == 1:
         return {"para": same[0]["index"], "changed": False, "why": None}
@@ -627,8 +739,9 @@ def _relocate_text(selection: dict, element: dict) -> dict:
     if hit is not None:  # 摘要撞车（重复段落）：序号一致才认
         return {"para": hit["index"], "changed": False, "why": None}
     quote = str(selection.get("quote") or "")
-    hits = [p for p in paragraphs if quote and p.get("text", "").count(quote) == 1]
-    if len(same) > 1 or not quote:
+    hits = [p for p in paragraphs if quote and quote in p.get("text", "")]
+    # count 不计重叠的候选，例如「哈哈哈」中有两处「哈哈」。
+    if len(same) > 1 or not quote or any(p["text"].find(quote) != p["text"].rfind(quote) for p in hits):
         return {"para": None, "changed": False, "why": "textAmbiguous"}
     if len(hits) == 1:
         return {"para": hits[0]["index"], "changed": True, "why": None}
@@ -659,13 +772,14 @@ def _relocate_element(target: dict, elements: list[dict]) -> dict:
     return {"element": None, "how": None, "why": "elementGone"}
 
 
-def relocate(anchor: dict, slides: list[dict]) -> dict:
+def relocate(anchor: dict, slides: list[dict], *, previous_tables: dict | None = None) -> dict:
     """按批注的幻灯片定位，在当前版本的幻灯片模型里找回目标。
 
     幻灯片按持久幻灯片键找回；带元素目标的定位再按形状标识找回元素——标识在幻灯片内唯一时直接认
     （重命名、顺序与文本变化不改变身份），标识缺失或重复时用证据摘要（名称、类型、几何与文本摘要
     的组合）消歧：唯一命中才认，证据冲突标 ambiguous，不猜相近对象。文本选区另按逻辑段落摘要核对，
-    段落文字已变时引用原文在段内唯一出现才算找回并标 changed。
+    段落文字已变时引用原文在段内唯一出现才算找回并标 changed。表格文字用 previous_tables 中
+    (幻灯片键, 元素键) 对应的上一版表格核对结构，按原行列及格内段号定位。
     返回 {"status": ok / ambiguous / missing, "how": 找回方式, "why": 没有按上一级证据认的原因,
     "slide": 幻灯片或 None, "page": 现在的页码或 None, "changed": 文本是否已变,
     "targets": 刷新后的元素目标或 None, "text": {"para", "changed"} 或 None}。
@@ -687,6 +801,9 @@ def relocate(anchor: dict, slides: list[dict]) -> dict:
     matched = None
     for target in elements:
         got = _relocate_element(target, slide["elements"])
+        if got["element"] and (target.get("kind") == "table") != (got["element"]["kind"] == "table"):
+            # 复用形状 ID 的普通文本框不能接管只读表格批注，反之亦然。
+            got = {"element": None, "why": "elementGone"}
         if got["element"] is None:
             return {
                 "status": "ambiguous" if got["why"] in ("duplicateShapeId", "duplicateEvidence") else "missing",
@@ -703,7 +820,9 @@ def relocate(anchor: dict, slides: list[dict]) -> dict:
         how, why = got["how"], got["why"]
     text = None
     if isinstance(anchor.get("text"), dict):
-        got = _relocate_text(anchor["text"], matched or {})
+        target = elements[0] if elements else {}
+        previous_table = (previous_tables or {}).get((slide["key"], target.get("key")))
+        got = _relocate_text(anchor["text"], matched or {}, target, previous_table)
         if got["para"] is None:
             return {
                 "status": "ambiguous" if got["why"] == "textAmbiguous" else "missing",

@@ -107,7 +107,9 @@ For PPTX inputs, run `check_pptx_fonts.py input.pptx --locale en` before convers
 
 `--report deck.pptx` shows one page per slide in the original order, size and orientation. Page names prefer slide titles. The default 150 DPI images come from local LibreOffice and Poppler. Line breaks and character spacing may differ from PowerPoint. Speaker notes appear on the script side unless you supply `--script`. An external script replaces the speaker notes and leaves page titles unchanged.
 
-For PowerPoint or WPS layout, ask the reviewer to export a PDF in the same order with one slide per page. Run `python3 "$S/build_viewer.py" --report deck.pptx --pptx-pdf slides.pdf --out deck-review --locale en`. Only Poppler is required for these images. Elements, text, notes and write-back still use the PPTX. Private reviews copy external materials into the vault first.
+For PowerPoint or WPS layout, ask the reviewer to export a PDF in the same order with one slide per page. Run `python3 "$S/build_viewer.py" --report deck.pptx --pptx-pdf slides.pdf --out deck-review --locale en`. Poppler supplies the images and, when available, character positions. Elements, source text, notes and write-back still use the PPTX. Private reviews copy external materials into the vault first.
+
+Reviewers can drag across text within one paragraph on the slide to quote it, including in full screen. If the position is uncertain, AE exits full screen and opens **Element text**. Check table comments by row and column. Table cells and other read-only elements support quotations. Make any changes to them in PowerPoint or WPS.
 
 `--rebuild deck-review` reuses the recorded PDF. If the banner warns that images may be out of date, export again and run `python3 "$S/build_viewer.py" --rebuild deck-review --pptx-pdf updated.pdf`. For a private review, supply the new external file explicitly. **Check the banner and font evidence, then compare the images, order and text page by page.** Group interiors, charts, SmartArt and media can be selected and annotated as read-only elements. See the [format reference](formats.en.md) under PPTX for write-back limits.
 

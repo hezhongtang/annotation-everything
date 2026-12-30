@@ -936,6 +936,11 @@ def _clean_pptx_text(v: Any) -> dict[str, Any]:
         "paraDigest": v["paraDigest"],
         "quote": quote[:MAX_PPTX_QUOTE],
     }
+    if "cell" in v:
+        cell = v["cell"]
+        if not isinstance(cell, dict):
+            raise NoteError("pptx.text.cell 须为对象")
+        out["cell"] = {k: _pptx_nat(cell.get(k), f"text.cell.{k}") for k in ("row", "column", "paragraph")}
     # start / end / runs 成对给出：选区与段内唯一反查带字符偏移与样式边界；
     # 段内重复文字反查只记元素与逻辑段落，不猜偏移
     has_range = any(k in v for k in ("start", "end"))
@@ -969,7 +974,8 @@ def _clean_pptx(v: Any) -> dict[str, Any] | None:
     """PPT 幻灯片定位。v1：{"v", "slide", "kind", "via", "fp"?, "elements"?, "text"?, "point"?, "region"?}——
     slide 是持久幻灯片键；elements 是有序元素目标列表（每个带读取层的稳定身份与只读限制），
     多元素批注不可以用一个区域坐标代替目标身份；text 是元素内逻辑段落的 Unicode 码点选区，
-    run 边界只用于保留样式，不作为唯一定位；point / region 是相对幻灯片画布的归一化坐标。
+    表格文字可附 cell（从 0 起的行、列、格内段号）。run 边界只用于保留样式，不作为唯一定位；
+    point / region 是相对幻灯片画布的归一化坐标。
     版本更高的字段读不懂：原样保留（限大小），不清洗、不用于定位。"""
     if v in (None, "", {}):
         return None
@@ -1005,6 +1011,8 @@ def _clean_pptx(v: Any) -> dict[str, Any] | None:
         if kind != "text" or len(out.get("elements") or []) != 1:
             raise NoteError("pptx.text 只属于落在一个元素上的文本定位")
         out["text"] = _clean_pptx_text(v["text"])
+        if "cell" in out["text"] and out["elements"][0]["kind"] != "table":
+            raise NoteError("pptx.text.cell 只属于表格文字")
     elif kind == "text":
         raise NoteError("pptx.text 须与文本定位一起给出")
     if v.get("point") is not None:
@@ -5073,7 +5081,7 @@ def _remap_docx(n: dict[str, Any], ctx: dict[str, Any], new_titles: dict[int, st
 def _remap_pptx(n: dict[str, Any], ctx: dict[str, Any], new_titles: dict[int, str], result: dict[str, Any]) -> bool:
     """按幻灯片定位把一条批注归到目标现在所在的页；返回这条批注有没有被改动。"""
     anchor, page = n["pptx"], int(n.get("page", 0) or 0)
-    got = pptx_reader.relocate(anchor, ctx["slides"])
+    got = pptx_reader.relocate(anchor, ctx["slides"], previous_tables=ctx.get("previousTables"))
     before = _dumps(n)
     if got["status"] == "ok":
         to = got["page"]
