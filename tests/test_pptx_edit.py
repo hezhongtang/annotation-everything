@@ -321,6 +321,32 @@ class PptxEditTests(unittest.TestCase):
                 )
                 self.assertEqual(errors[0].detail, kind)
 
+    def test_table_cell_text_selection_is_readonly_refused(self):
+        self.build()
+        model = pr.read(self.source)
+        table = next(e for e in model["slides"][1]["elements"] if e["key"] == "e10")
+        self.assertEqual(str(table["id"]), "10")
+        self.assertEqual(table["kind"], "table")
+        self.assertFalse(table["capabilities"]["textWrite"])
+        self.assertEqual([p["text"] for p in table["paragraphs"]], ["合成单元格", "第二列", "第二行"])
+        slide_part = member(self.original, "ppt/slides/slide2.xml")
+        for para, before, start, end in ((1, "二列", 1, 3), (2, "二行", 1, 3)):
+            with self.subTest(para=para, quote=before):
+                self.assertEqual(table["paragraphs"][para]["text"][start:end], before)
+                nid = self.shape_note(
+                    before,
+                    "改写",
+                    slide_n=2,
+                    elem_id="10",
+                    para=para,
+                    start=start,
+                    end=end,
+                    quote=before,
+                )
+                self.assert_refused("readonly", lambda: self.writeback(ids=[nid]))
+                self.assertEqual(self.source.read_bytes(), self.original)
+                self.assertEqual(member(self.source.read_bytes(), "ppt/slides/slide2.xml"), slide_part)
+
     def test_stale_or_future_anchor_is_refused(self):
         for over in ({"fp": "0" * 64}, {"changed": True}, {"v": 2}):
             with self.subTest(over=over):

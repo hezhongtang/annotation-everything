@@ -7384,6 +7384,7 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
         parts["ppt/slides/slide13.xml"] = ET.tostring(long_slide, encoding="unicode")
         parts["ppt/slides/slide14.xml"] = mp.slide_xml()
         parts["ppt/slides/slide15.xml"] = mp.slide_xml("   ")
+        parts["ppt/slides/slide16.xml"] = mp.table_slide_xml()
         parts["ppt/slides/slide10.xml"] = (
             parts["ppt/slides/slide10.xml"]
             .replace("合成标题", "Title 1")
@@ -7460,6 +7461,158 @@ for n in range(1, int(os.environ["AE_FAKE_PAGES"]) + 1):
             f"() => {{const s={STAGE}.querySelector('section.page').getBoundingClientRect();"
             f"return {{x:s.left,y:s.top,width:s.width,height:s.height}}}}"
         )
+
+    # #299：在独立页面注入单个段落的合成码点 boxes，验证画布直接文字选择且不触碰原场景状态
+    canvas_page = browser.new_page(viewport={"width": 1512, "height": 860})
+    canvas_page.goto((d / "index.html").as_uri())
+    boxes = [[0.1 + i * 0.05, 0.175, 0.14 + i * 0.05, 0.215] for i in range(5)]
+
+    def hl_matches(indices):
+        cb = canvas_box(canvas_page)
+        rects = canvas_page.locator(".pptx-sel-hl:visible").evaluate_all(
+            "els => els.map(el => {const r = el.getBoundingClientRect(); return [r.left,r.top,r.right,r.bottom]})"
+        )
+        if len(rects) != len(indices):
+            return False
+        for rect, index in zip(rects, indices):
+            x0, y0, x1, y1 = boxes[index]
+            want = [
+                cb["x"] + x0 * cb["width"],
+                cb["y"] + y0 * cb["height"],
+                cb["x"] + x1 * cb["width"],
+                cb["y"] + y1 * cb["height"],
+            ]
+            if any(abs(actual - expected) > 1.5 for actual, expected in zip(rect, want)):
+                return False
+        return True
+
+    def drag_char_centers(start_idx, end_idx):
+        b0, b1 = boxes[start_idx], boxes[end_idx]
+        p0 = slide_point(canvas_page, (b0[0] + b0[2]) / 2, (b0[1] + b0[3]) / 2)
+        p1 = slide_point(canvas_page, (b1[0] + b1[2]) / 2, (b1[1] + b1[3]) / 2)
+        canvas_page.mouse.move(p0["x"], p0["y"])
+        canvas_page.mouse.down()
+        canvas_page.mouse.move(p1["x"], p1["y"], steps=20)
+        if canvas_page.locator(".pptx-sel-hl").count():
+            ok(hl_matches(range(min(start_idx, end_idx), max(start_idx, end_idx) + 1)), "松开前高亮跟随拖选范围")
+        canvas_page.mouse.up()
+
+    def native_sel_empty():
+        return canvas_page.evaluate("""() => {
+            const sr = document.getElementById('host').shadowRoot;
+            const ss = sr && sr.getSelection ? sr.getSelection() : null;
+            return [window.getSelection(), ss].filter(Boolean)
+                .every(s => (s.rangeCount === 0 || s.isCollapsed) && s.toString() === '');
+        }""")
+
+    def save_sel_comment(label):
+        ok(canvas_page.is_visible("#selbar"), f"{label}显示选区工具栏")
+        canvas_page.click("#selbar [data-sel='comment']")
+        canvas_page.fill("#ntext", label)
+        canvas_page.click("#addBtn")
+        return (
+            wait_until(
+                lambda: next((n for n in (local_notes(canvas_page) or []) if n["text"] == label), None),
+                canvas_page,
+                5,
+                condition=f"{label}保存到本地",
+            )
+            or {}
+        )
+
+    try:
+        para = canvas_page.evaluate(
+            """bs => {
+            const p=PPTX.slides[0].elements[0].paragraphs[0];
+            if(p.boxes)throw new Error("合成空白页意外带有文字坐标");
+            p.boxes=bs; return p;
+        }""",
+            boxes,
+        )
+        for start, end, label in ((1, 2, "普通模式正向"), (4, 0, "全屏反向")):
+            if start > end:
+                canvas_page.click("#focusBtn")
+                ok(
+                    wait_dom(
+                        canvas_page,
+                        "() => document.body.classList.contains('focus-mode')",
+                        5,
+                        condition="进入全屏专注模式",
+                    ),
+                    "全屏后按新画布测量",
+                )
+            width = canvas_box(canvas_page)["width"]
+            drag_char_centers(start, end)
+            lo, hi = min(start, end), max(start, end) + 1
+            ok(hl_matches(range(lo, hi)) and native_sel_empty(), f"{label}拖选高亮与字框逐一对齐")
+            ok(
+                canvas_page.is_hidden("#pptxTextList") and abs(canvas_box(canvas_page)["width"] - width) < 1,
+                f"{label}选字不展开文本区或挤压画面",
+            )
+            note = save_sel_comment(label)
+            a = note.get("pptx") or {}
+            text = a.get("text") or {}
+            expected = "相同😀&<"[lo:hi]
+            ok(
+                note.get("quote") == text.get("quote") == expected
+                and a.get("v") == 1
+                and a.get("kind") == "text"
+                and a.get("via") == "selection"
+                and a.get("slide") == "s260"
+                and [e["key"] for e in a.get("elements", [])] == ["e2"]
+                and text.get("para") == 0
+                and text.get("paraDigest") == para["digest"]
+                and (text.get("start"), text.get("end")) == (lo, hi)
+                and text.get("runs") == [{"start": 0, "end": 2}, {"start": 2, "end": 5}],
+                f"{label}保存原文、元素身份、段落、码点偏移与两个 run",
+            )
+        dbl = slide_point(canvas_page, 0.22, 0.195)
+        canvas_page.mouse.dblclick(dbl["x"], dbl["y"])
+        ok(native_sel_empty(), "双击后窗口与 Shadow DOM 都没有原生选区")
+        # 保留一份草稿，在全屏内先选中再触发无位置回退，不能错用上次引用。
+        canvas_page.fill("#ntext", "未提交的草稿")
+        drag_char_centers(0, 3)
+        ok(canvas_page.is_visible("#selbar"), "回退之前存在已选文字")
+        canvas_page.evaluate("() => {delete PPTX.slides[0].elements[0].paragraphs[0].boxes}")
+        drag_char_centers(0, 4)
+        ok(
+            wait_toast(canvas_page, "元素文本")
+            and canvas_page.is_visible("#pptxTextList")
+            and not canvas_page.evaluate("() => document.body.classList.contains('focus-mode')")
+            and canvas_page.is_hidden("#selbar")
+            and canvas_page.is_hidden("#qbox")
+            and canvas_page.locator(".pptx-sel-hl").count() == 0
+            and canvas_page.input_value("#ntext") == "未提交的草稿",
+            "全屏回退自动退出并临时展开，保留草稿、清除旧选区与引用",
+        )
+        canvas_page.click("#addBtn")
+        fallback = next(n for n in local_notes(canvas_page) if n["text"] == "未提交的草稿")
+        ok(not fallback.get("quote") and fallback["pptx"]["kind"] == "elements", "回退后的批注只定位元素")
+        go_page(canvas_page, 6)
+        ok(canvas_page.is_hidden("#pptxTextList"), "临时回退没有改变手动折叠偏好")
+        # 第六页为无遮挡表格。第二列与首格同文，第二列的段落编号为 2。
+        boxes = [[0.43, 0.15, 0.45, 0.18], [0.45, 0.15, 0.47, 0.18]]
+        canvas_page.evaluate("bs => {PPTX.slides[5].elements[0].paragraphs[2].boxes=bs}", boxes)
+        drag_char_centers(0, 1)
+        ok(wait_toast(canvas_page, "只读"), "画面选中单元格后提示只读")
+        cell = save_sel_comment("表格画面")
+        canvas_page.evaluate("() => {delete PPTX.slides[5].elements[0].paragraphs[2].boxes}")
+        drag_char_centers(0, 1)
+        ok(canvas_page.is_visible("#pptxTextList"), "普通模式无字框时也自动定位到元素文本")
+        line = canvas_page.locator('#pptxTextList [data-pptx-p="2"] span').first
+        line.scroll_into_view_if_needed()
+        drag_select(canvas_page, line)
+        text_cell = save_sel_comment("表格元素文本")
+        for saved in (cell, text_cell):
+            anchor = saved.get("pptx") or {}
+            ok(
+                saved.get("quote") == "相同"
+                and anchor.get("text", {}).get("para") == 2
+                and "text" in anchor["elements"][0]["ro"],
+                "同文单元格从两个入口均引用第二列且带只读限制",
+            )
+    finally:
+        canvas_page.close()
 
     def check_text_panel(page):
         toggle = page.locator("#pptxTextToggle")

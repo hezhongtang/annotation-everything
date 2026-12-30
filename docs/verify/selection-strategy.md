@@ -99,6 +99,8 @@ cat .verify/runs/<run ID>/shadow.json
 
 策略 v26 同步撤销 SVG 资源的文档豁免（#265）。完整单元中的 `EnabledTextRulesTests` 读取受控 SVG 并核实末尾 LF。截图等非 SVG 资源仍沿用原策略。#260 把本机 PowerPoint 导出加入 PPTX 审阅选测，用合成替身覆盖导出与清理。共用的写入回滚用例也随协议和服务页面运行。真实 PowerPoint 另作实机验收。
 
+策略 v27（#299）把画面文字定位模块 `pptx_text.py` 加入 `pptx-review`，沿用 PPTX 的构建、定位、回写与浏览器场景。
+
 ## 文档允许列表核实
 
 自选测策略 v24（#267）起，选测与复用策略 v4 共用同一匹配逻辑。只接受规范的仓库相对路径，目录名中的空段、`.` 或 `..` 会取消豁免。当前允许列表只含双语 README 和 `docs/assets/` 下的非 SVG 资源。核实覆盖根目录的 `ae.py`、`verify*.py`、`host_isolation.py`，以及 `tests/`、`tools/`、`.github/` 和 `skill/annotation-everything/scripts/` 下的程序。技能指引、运行协议、安装资源、词典、fixture 和其他 `docs/` 文档继续按原规则处理。

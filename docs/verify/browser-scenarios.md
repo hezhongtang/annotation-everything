@@ -60,6 +60,7 @@ uv run --no-project --with playwright python tests/e2e_browser.py --skills-only 
 | `vault_private_review_checks`（#235 隐私审阅对照页：浏览器存储为空、固定标题、关页提醒、断线批注只在内存排队、`file://` 只显示提示） | `vault-private-review` | — |
 | `vault_move_checks`（#238 总览首页移进、移出保险箱：卷外原件与站点数据提示、目标目录核对、两次确认与取消、上锁后清空对话框） | `vault-move` | — |
 | `docx_review_checks`（#135：DOCX 原分页、限制清单、点 / 框与只读提示；#136：段落定位、文本反查、保存重试、同文异段导入、旧服务阻断；#137：可回写提示及选区不可读时的只读结构提示） | `docx-review` | — |
+| `pptx_review_checks`（PPT 画面来源和幻灯片定位、元素与区域标注、画面拖选、双击、全屏与「元素文本」回退） | `pptx-review` | — |
 | `video_review_checks`（#198：从工程或 MP4 进入，逐帧框选、音段对照、选择性领取、删镜剪口、人工重定位与同一批注三版返工） | `video-review` | — |
 | main() 内联段 3–8（服务模式全流程、断线补传、写入失败、服务卡死、同一端口换审阅、恶意网页与导入） | `server-mode` | — |
 | `poll_repaint_checks`（#93 新增：轮询数据不变时不重画，其他触发点照旧立即更新） | `poll-repaint` | — |

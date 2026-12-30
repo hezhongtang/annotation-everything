@@ -107,7 +107,8 @@ python3 $S/build_viewer.py --report 报告.html --script 讲稿.md --out 审阅�
 - 用户选择在 Word 原页处理修订或批注时，按[在 Word 中连接审阅](word-native.zh-CN.md)启动已核对的文档、专属审阅和侧栏。
 - `--report` 也可以直接给 Word 文档（`.docx`）：按 Word 保存的原分页、页面尺寸和方向直接生成对照页，不用先转 HTML。生成器会打印**分页可信度**（已校验 / 未校验 / 估算）并写进对照页横幅；估算分页的页码不是 Word 页码，提示用户用 Word 或 WPS 另存一次后重建即可得到原分页。结构与回写限制、支持矩阵见[输入与输出格式](formats.md)的「Word 文档（DOCX）」一节。**分页可信度与限制的警告要看一眼再交付。**
 - `--report 演示.pptx` 会按原始顺序、尺寸和方向逐页显示幻灯片。页名优先用标题文字，图片按 150 DPI 渲染。默认使用本机 LibreOffice 和 Poppler，折行和字距可能与 PowerPoint 不同。未给 `--script` 时演讲者备注进入讲稿侧。给了外部讲稿时只读该讲稿，页名仍取自幻灯片。
-- 需要对照 PowerPoint 或 WPS 的排版时，请审阅人按原顺序、每页一张幻灯片导出 PDF。运行 `python3 "$S/build_viewer.py" --report 演示.pptx --pptx-pdf 画面.pdf --out 演示审阅`。此时只需 Poppler。PDF 仅提供画面，元素、文本、备注与回写仍来自 PPTX。隐私审阅先将外部材料复制进保险箱。
+- 需要对照 PowerPoint 或 WPS 的排版时，请审阅人按原顺序、每页一张幻灯片导出 PDF。运行 `python3 "$S/build_viewer.py" --report 演示.pptx --pptx-pdf 画面.pdf --out 演示审阅`。此时只需 Poppler。PDF 提供画面和可用的字符位置，元素、原文、备注与回写仍来自 PPTX。隐私审阅先将外部材料复制进保险箱。
+- 审阅人可以在画面上拖选同一段的文字来引用，全屏也可操作。无法精确定位时，按提示在「元素文本」中选字。表格单元格和其他只读元素可引用，修改请在 PowerPoint 或 WPS 中完成。
 - `--rebuild 演示审阅` 沿用原 PDF。若出现「画面可能过期」，请先重新导出，再运行 `python3 "$S/build_viewer.py" --rebuild 演示审阅 --pptx-pdf 新画面.pdf`。隐私审阅更新时也要显式提供卷外新文件。**交付前查看横幅和字体证据，逐页核对画面、顺序与文本。** 组合内部、图表、SmartArt 和媒体等只读元素可选可批注，回写范围见[输入与输出格式](formats.md)的「PPTX」一节。
 - 本机装有 PowerPoint、新建 PPT 审阅时没有指定画面来源，命令会提示 `--pptx-renderer powerpoint`。**启用前先向用户说明：构建会打开 PowerPoint 导出画面；得到同意后再加这个参数。** 用户不同意就用默认画面或 `--pptx-pdf`。同意后运行 `python3 "$S/build_viewer.py" --report 演示.pptx --pptx-renderer powerpoint --out 演示审阅`。需要 macOS、Microsoft PowerPoint、Poppler，以及运行命令的应用对 PowerPoint 的自动化权限（首次使用时 macOS 会请求）；稿件须先在 PowerPoint 里保存并关闭。
 - `--rebuild 演示审阅` 沿用选定的画面来源：PPTX 变了就重新导出，没变就复用上次的导出、不启动 PowerPoint，命令行会说明是哪一种。改回默认画面加 `--pptx-renderer libreoffice`，改用外部 PDF 加 `--pptx-pdf 画面.pdf`，两个参数互斥。隐私审阅不支持 PowerPoint 来源。失败与中断的处置见第 8 节「排障」。

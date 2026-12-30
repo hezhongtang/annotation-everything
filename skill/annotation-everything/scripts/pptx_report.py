@@ -22,6 +22,7 @@ from pathlib import Path
 import fsutil
 import pptx_powerpoint
 import pptx_reader as pr
+import pptx_text
 from pptx_render import RENDER_DPI
 import vault
 import vault_reviews
@@ -409,6 +410,7 @@ def parts(report: Path, pptx_pdf: Path | None = None, *, powerpoint: dict | None
     renderer = {"source": "libreoffice", "tool": RENDER_TOOL, "pages": len(slides), "status": "ok"}
     with tempfile.TemporaryDirectory(prefix="ae-pptx-render-", dir=temp_root) as raw:
         workdir = Path(raw)
+        env = vault_reviews.subprocess_temp_env(workdir) if temp_root is not None else None
         if pptx_pdf is None and powerpoint is None:
             images = render_slides(report, workdir)
             pdf = _rendered_pdf(workdir, report.stem)
@@ -429,7 +431,6 @@ def parts(report: Path, pptx_pdf: Path | None = None, *, powerpoint: dict | None
                 )
             else:
                 renderer.update(source="external-pdf", tool="poppler", pdfFingerprint=_stage_pdf(pptx_pdf, pdf))
-            env = vault_reviews.subprocess_temp_env(workdir) if temp_root is not None else None
             # 不按 PDF 自报的纸张大小分配像素。多取一页即可发现额外页。
             long_edge = math.ceil(max(canvas["width"], canvas["height"]) * RENDER_DPI / 914400)
             images = _rasterize(pdf, workdir, env, "-scale-to", str(long_edge), "-l", str(len(slides) + 1))
@@ -441,6 +442,7 @@ def parts(report: Path, pptx_pdf: Path | None = None, *, powerpoint: dict | None
             _check_page_ratios(images, canvas, long_edge)
         # 渲染 PDF 留在受控临时目录里供字体证据读取；目录随即清理，产物不落盘到审阅目录
         fonts = font_evidence(report, pdf)
+        boxes = pptx_text.slide_boxes(pdf, model, workdir=workdir, env=env)
     width, height = _px(canvas["width"]), _px(canvas["height"])
     pages = []
     for slide, image in zip(slides, images):
@@ -477,6 +479,8 @@ def parts(report: Path, pptx_pdf: Path | None = None, *, powerpoint: dict | None
         ],
         "unverified": ["visual"] + (["fonts"] if fonts.get("warning") or fonts.get("installed") != "ok" else []),
     }
+    if boxes:
+        meta["_boxes"] = boxes
     if powerpoint is not None:
         meta["_pdf"] = None if reused else data
     title = pages[0]["title"] if pages else ""

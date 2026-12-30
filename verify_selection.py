@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Optional
 
 SCHEMA = "ae-verify-selection/1"
-STRATEGY_VERSION = 26
+STRATEGY_VERSION = 27
 
 # 覆盖映射的环境变量（只记「用了覆盖」这个事实，路径不进记录）
 OVERRIDE_ENV = "AE_SELECTION_MAP"
@@ -257,6 +257,7 @@ SELECTION_RULES = (
         prefixes=(
             "skill/annotation-everything/scripts/pptx_reader.py",
             "skill/annotation-everything/scripts/pptx_report.py",
+            "skill/annotation-everything/scripts/pptx_text.py",
             "skill/annotation-everything/scripts/pptx_edit.py",
             "skill/annotation-everything/scripts/pptx_powerpoint.py",
             "fixtures/pptx/",
@@ -433,7 +434,10 @@ SELECTION_RULES = (
 
 # 已生效策略版本 -> 规则映射指纹（selection_rules_fingerprint 的 SHA-256 hex），按版本严格递增。
 # 修改 SELECTION_RULES 时必须递增 STRATEGY_VERSION，并在末尾追加 (新版本号, 新规则指纹)。
-STRATEGY_RULE_FINGERPRINTS = ((26, "7b34e96a32bdb799e8aad9be71e2705b3ae85a65397808784c9ec30bfe19177b"),)
+STRATEGY_RULE_FINGERPRINTS = (
+    (26, "7b34e96a32bdb799e8aad9be71e2705b3ae85a65397808784c9ec30bfe19177b"),
+    (27, "9044bae6ebd28de1a0a4ea9fe5548fd84f3b226e8eb3cee506fd086c9eea7828"),
+)
 
 
 def selection_rules_fingerprint(rules) -> str:

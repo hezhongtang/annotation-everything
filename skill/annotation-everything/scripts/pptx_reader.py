@@ -217,12 +217,16 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+def _xfrm_of(shape: ET.Element) -> ET.Element | None:
+    for path in (_q(P, "spPr") + "/" + _q(A, "xfrm"), _q(P, "grpSpPr") + "/" + _q(A, "xfrm"), _q(P, "xfrm")):
+        node = shape.find(path)
+        if node is not None:
+            return node
+    return None
+
+
 def _rect(shape: ET.Element) -> tuple[int, int, int, int] | None:
-    transform = shape.find(_q(P, "spPr") + "/" + _q(A, "xfrm"))
-    if transform is None:
-        transform = shape.find(_q(P, "grpSpPr") + "/" + _q(A, "xfrm"))
-    if transform is None:
-        transform = shape.find(_q(P, "xfrm"))
+    transform = _xfrm_of(shape)
     if transform is None:
         return None
     try:
@@ -340,6 +344,50 @@ def _paragraphs(parent: ET.Element, path: str) -> list[dict]:
     return [_paragraph(p, index) for index, p in enumerate(parent.findall(path))]
 
 
+def _has_rotation_or_flip(shape: ET.Element) -> bool:
+    xfrm = _xfrm_of(shape)
+    if xfrm is None:
+        return False
+    return xfrm.get("rot", "0") != "0" or any(
+        xfrm.get(k, "0").lower() not in ("0", "false", "off") for k in ("flipH", "flipV")
+    )
+
+
+def _attach_table_cell_geometry(shape: ET.Element, cells: list[dict], transform, width: int, height: int) -> None:
+    """仅为完整且未合并的网格提供命中框，缺少行列尺寸时仍可在元素文本区选字。"""
+    tbl = next(shape.iter(_q(A, "tbl")), None)
+    rect = _rect(shape)
+    if tbl is None or rect is None or transform is None or not cells:
+        return
+    rows = tbl.findall(_q(A, "tr"))
+    cols = tbl.findall(_q(A, "tblGrid") + "/" + _q(A, "gridCol"))
+    try:
+        col_w = [int(c.get("w", "")) for c in cols]
+        row_h = [int(r.get("h", "")) for r in rows]
+    except ValueError:
+        return
+    if not rows or not cols or len(cells) != len(rows) * len(cols) or min(col_w + row_h) <= 0:
+        return
+    if sum(col_w) > rect[2] + len(cols) or sum(row_h) > rect[3] + len(rows):
+        return
+    for row in rows:
+        tcs = row.findall(_q(A, "tc"))
+        if len(tcs) != len(cols):
+            return
+        for tc in tcs:
+            if tc.get("gridSpan", "1") != "1" or tc.get("rowSpan", "1") != "1":
+                return
+            if any(tc.get(k, "0") not in ("0", "false") for k in ("hMerge", "vMerge")):
+                return
+    top = rect[1]
+    for r, h in enumerate(row_h):
+        left = rect[0]
+        for c, w in enumerate(col_w):
+            cells[r * len(cols) + c]["geometry"] = _geometry((left, top, w, h), transform, width, height)
+            left += w
+        top += h
+
+
 def _capabilities(kind: str, geometry: dict | None, shape: ET.Element, parent: str | None) -> dict:
     has_text = shape.find(_q(P, "txBody")) is not None
     unsupported = shape.find(".//" + _q(A, "extLst") + "/" + _q(A, "ext")) is not None or any(
@@ -432,6 +480,11 @@ def _elements(
                         }
                     )
             text = "\n".join(cell["text"] for cell in cells)
+            _attach_table_cell_geometry(shape, cells, transform, width, height)
+            paragraphs = []
+            for cell in cells:
+                for p in cell["paragraphs"]:
+                    paragraphs.append({**p, "index": len(paragraphs), "row": cell["row"], "column": cell["column"]})
         elif kind == "unknown":
             paragraphs = _paragraphs(shape, ".//" + _q(A, "p"))
             text = "\n".join(p["text"] for p in paragraphs)
@@ -468,6 +521,8 @@ def _elements(
             element["placeholderType"] = placeholder.get("type", "obj")
         if cells:
             element["cells"] = cells
+        if _has_rotation_or_flip(shape):
+            element["rotated"] = True
         result.append(element)
         if kind == "unknown":
             diagnostics.append(

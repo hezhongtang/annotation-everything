@@ -26,6 +26,7 @@ REQUIRED_FILES = (
     "scripts/word_taskpane.py",
     "scripts/export_format.py",
     "scripts/pptx_reader.py",
+    "scripts/pptx_text.py",
     "scripts/pptx_build.py",
     "scripts/pptx_powerpoint.py",
     "scripts/pptx_render.py",

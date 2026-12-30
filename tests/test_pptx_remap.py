@@ -497,6 +497,34 @@ class PptxBuildRemapTests(unittest.TestCase):
     """公开构建入口的重建重映射：构建 → 批注 → 改源文件 → 重建。"""
 
     @mock.patch("pptx_report.font_evidence", return_value={"installed": "ok"})
+    def test_same_text_in_two_cells_stays_on_second_cell_after_slide_reorder(self, _fonts):
+        parts = mp.sample_parts()
+        slide = "ppt/slides/slide2.xml"
+        parts[slide] = parts[slide].replace("第二列", "合成单元格")
+        source, out = deck(parts), tmp() / "rv"
+        code, _, err = build(source, out)
+        self.assertEqual(code, 0, err)
+        model = manifest(out)["pptx"]
+        table = element_of(model, "s257", "e10")
+        selection = {
+            "para": 1,
+            "paraDigest": para_digest("合成单元格"),
+            "quote": "单元格",
+            "start": 2,
+            "end": 5,
+            "runs": [{"start": 0, "end": 5}],
+        }
+        loc = anchor("text", "selection", "s257", elements=[target_of(table)], text=selection, fp=model["fingerprint"])
+        store.add(out, {"page": 2, "key": "s257", "text": "只改右边这一格", "quote": "单元格", "pptx": loc})
+        mp.write_package(source, reorder(parts))
+        code, _, err = build(source, out, rebuild=True)
+        self.assertEqual(code, 0, err)
+        note = store.load(out)["notes"][0]
+        self.assertEqual((note["page"], note.get("orphan")), (1, None))
+        self.assertEqual(note["pptx"]["text"], selection)
+        self.assertIn("text", note["pptx"]["elements"][0]["ro"])
+
+    @mock.patch("pptx_report.font_evidence", return_value={"installed": "ok"})
     def test_manual_ranges_after_adding_and_removing_slides(self, _fonts):
         source, out = deck(mp.sample_parts()), tmp() / "rv"
         self.assertEqual(build(source, out, "--sections", "正文:2")[0], 0)
