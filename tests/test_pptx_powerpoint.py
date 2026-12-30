@@ -1181,6 +1181,8 @@ sys.exit(tool.main(sys.argv[1:]))
 
     def test_normal_run_with_empty_document_list_keeps_running_state(self):
         self.write_scene(running=True, open_decks=[])
+        unrelated_file = self.container_tmp / "ae-unrelated.txt"
+        unrelated_file.write_text("keep", encoding="utf-8")
 
         code, stdout, stderr, _ = self.cli()
 
@@ -1188,6 +1190,9 @@ sys.exit(tool.main(sys.argv[1:]))
         self.assert_all_checks_ok(stdout)
         self.assertIn("metric docs_total_before=0", stdout)
         self.assertIn("metric docs_total_after=0", stdout)
+        self.assertIn("metric ae_tmp_dirs_before=0", stdout)
+        self.assertIn("metric ae_tmp_dirs_after=0", stdout)
+        self.assertEqual(unrelated_file.read_text(encoding="utf-8"), "keep")
         self.assertTrue(self.read_state()["running"])
 
     def test_powerpoint_started_by_script_quits_when_idle(self):

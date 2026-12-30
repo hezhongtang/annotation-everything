@@ -324,10 +324,8 @@ def _wrap_timeout(script: str, timeout: float) -> str:
     return f"with timeout of {seconds} seconds\n{script}\nend timeout"
 
 
-def _count_prefix_entries(directory: Path, prefix: str) -> int:
-    if not directory.is_dir():
-        return 0
-    return sum(1 for name in os.listdir(directory) if name.startswith(prefix))
+def _count_temp_dirs(directory: Path) -> int:
+    return sum(1 for item in directory.iterdir() if item.name.startswith(PREFIX) and item.is_dir())
 
 
 def _find_powerpoint(override: str | None) -> Path | None:
@@ -539,7 +537,7 @@ class AcceptanceRunner:
         tmp_dir.mkdir(parents=True, exist_ok=True)
         self.container_tmp = tmp_dir
         self.metrics["sandbox_tmp_available"] = tmp_dir.is_dir()
-        self.metrics["ae_tmp_dirs_before"] = _count_prefix_entries(tmp_dir, PREFIX)
+        self.metrics["ae_tmp_dirs_before"] = _count_temp_dirs(tmp_dir)
 
     def _read_state_counts(self, step: str, timeout: float | None = None) -> tuple[bool, int, int]:
         out = self._call(step, script_state_counts(self.bundle), timeout=timeout).strip()
@@ -677,7 +675,7 @@ class AcceptanceRunner:
             other_docs_delta=-1,
         )
         if self.container_tmp is not None:
-            self.metrics["ae_tmp_dirs_after"] = _count_prefix_entries(self.container_tmp, PREFIX)
+            self.metrics["ae_tmp_dirs_after"] = _count_temp_dirs(self.container_tmp)
         if not self.state_known:
             raise _StepFailed("state_after", "missing_baseline")
         running, total, ae_count = self._read_state_counts("state_after", self.cleanup_call_timeout)
