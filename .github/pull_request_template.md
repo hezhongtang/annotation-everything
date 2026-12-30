@@ -36,8 +36,8 @@ Closes #
 
 PR 存在合并冲突时，GitHub 不运行 `pull_request` 事件触发的工作流（此时 `gh pr checks` 可能显示 `no checks reported`，不代表在排队）。开发 Agent 在开 PR 或推送后、结束交接前核对以下两项（「CI 已触发」指当前 head 已有运行记录，不等于「CI 全部通过」，排队中 `queued` 或运行中 `in_progress` 即算已触发）：
 
-- [ ] 交接前核对·无合并冲突：`gh pr view --json mergeable,headRefOid` 的 `mergeable` 不是 `CONFLICTING`（`UNKNOWN` 时稍后重查）。若为 `CONFLICTING`，在本分支合并 `origin/main` 解决冲突后再推送、核对；已推送分支不 rebase、不 force push。核对结果：
-- [ ] 交接前核对·当前 head 已触发 CI：当前 `headRefOid` 对应提交已有 CI 运行记录——`gh run list --branch <分支> --limit 5 --json databaseId,headSha,status` 中 `headSha` 与 `headRefOid` 一致的记录（或 `gh run list --branch <分支> --limit 5` / `gh pr checks <PR号>`），不能只有旧提交的运行记录。运行 ID 与状态：
+- [ ] 交接前核对·无合并冲突：`gh pr view --json mergeable,headRefOid` 返回 `MERGEABLE`。若为 `UNKNOWN`，稍后重查。若为 `CONFLICTING`，在本分支合并 `origin/main` 解决冲突后再推送、核对。已推送分支不 rebase、不 force push。核对结果：
+- [ ] 交接前核对·当前 head 已触发 CI：用 `gh run list --workflow ci.yml --event pull_request --branch <分支> --commit <headRefOid> --limit 5 --json databaseId,headSha,status,url` 确认本 PR 的正式 CI 已有运行记录，`headSha` 与当前 `headRefOid` 一致。旧提交或仅有独立试行时保持未勾选。运行 ID 与状态：
 
 <!-- 若因环境阻塞无法完成上述交接前核对，保持未勾选，并在下方「待验证范围 / 已知阻塞」写明未完成交接及阻塞原因；没有 CI 运行记录时如实写未触发，不能写成「CI 在跑」。以上核对不要求等待 CI 全部通过。 -->
 
