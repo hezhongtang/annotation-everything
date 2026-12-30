@@ -2939,6 +2939,8 @@ async function videoComparePlay(side){
   const url=el.getAttribute("src"),spec=url===info.url?info.spec:null,ver=info.version;
   videoLoadMedia(el,url);
   return videoAfterMetadata(el,()=>{
+    // readyState 可能先于 loadedmetadata 就绪，不能让尚在排队的预览稍后暂停播放。
+    videoPendingPositions.get(el)?.();
     el.muted=false;
     if(spec&&spec.playRange)return videoPlayInterval(el,spec.playRange,ver);
     videoIntervals.delete(el);

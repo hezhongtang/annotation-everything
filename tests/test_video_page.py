@@ -1035,9 +1035,14 @@ class VideoPlaybackTests(unittest.TestCase):
             const started=[after.paused,positions.slice()];
             after.seeking=true;after.emit('seeking');after.seeking=false;after.emit('seeked');
             after.currentTime=1.6;after.emit('timeupdate');
-            return [started,after.paused,after.currentTime,before.paused];
+            const stopped=[after.paused,after.currentTime,before.paused];
+
+            // 另一侧 readyState 已就绪，但打开对照时排队的 loadedmetadata 尚未送达。
+            before.readyState=1;get('videoComparePlayBefore').click();
+            before.metadata();
+            return [started,stopped,before.paused,before.currentTime];
         """)
-        self.assertEqual(result, [[False, [0.5]], True, 1.5, True])
+        self.assertEqual(result, [[False, [0.5]], [True, 1.5, True], False, 0.4])
 
     def test_late_start_seek_does_not_drop_interval_or_relocate_past_179(self):
         result = playback_page("""
