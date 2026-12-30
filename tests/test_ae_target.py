@@ -151,7 +151,7 @@ class TargetCliTests(unittest.TestCase):
         record = {
             "repo": str(ROOT),
             "commit": "0" * 40,
-            "version": "0.0.0",
+            "version": ae.read_version(ROOT),
             "installed_at": "2026-12-01T00:00:00+00:00",
             "links": [],
             "tree": cm.snapshot(self.target_copy, include_evals=True),
@@ -163,7 +163,7 @@ class TargetCliTests(unittest.TestCase):
         sync = next(r for r in before["results"] if r["code"] == "skill-copy-sync")
         self.assertEqual(sync["status"], "pass", "doctor 比对不因旧副本残留 evals/ 误报漂移")
         version = next(r for r in before["results"] if r["code"] == "skill-copy-version")
-        self.assertEqual(version["status"], "fail", "旧版本安装触发 repair 重新同步")
+        self.assertEqual(version["status"], "pass", "同版本旧安装也可通过 repair 移除样例")
 
         p = self.run_ae("repair", "--target", str(self.target))
         self.assertIn(p.returncode, (0, 1), p.stdout + p.stderr)

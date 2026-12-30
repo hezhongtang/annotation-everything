@@ -249,6 +249,19 @@ class SkillUpdateTests(unittest.TestCase):
         self.assertEqual((self.copy / "references" / "evals" / "keep.txt").read_text(encoding="utf-8"), "nested keep")
 
     @_POSIX_AUTO_UPDATE
+    def test_missing_tree_uses_source_scope_of_current_copy(self):
+        record_path = self.copy / ".install-record.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record.pop("tree")
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        # 旧记录没有 tree 时，来源检出仍须对应本地安装版本。
+        self.publish("0.10.0")
+        self.git("-C", str(self.repo), "checkout", "--detach", "v0.9.0")
+        result = self.run_command(self.copy / "scripts" / "update.py", "now", "--locale", "en")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self._assert_updated_clean("0.10.0")
+
+    @_POSIX_AUTO_UPDATE
     def test_auto_update_from_legacy_evals_record_retires_unmodified_samples(self):
         self._write_legacy_evals_state()
         future = self.repo / "skill" / SKILL / "evals" / "future-release-case" / "SKILL.md"
@@ -555,6 +568,14 @@ sys.exit(update.main(['now', '--locale', 'en']))
 
     @_POSIX_AUTO_UPDATE
     def test_concurrent_edit_during_exchange_is_backed_up_and_reported(self):
+        self.assert_concurrent_edit_reported("late-change.txt")
+
+    @_POSIX_AUTO_UPDATE
+    def test_concurrent_edit_to_retiring_evals_is_backed_up_and_reported(self):
+        self._write_legacy_evals_state()
+        self.assert_concurrent_edit_reported("evals/discovery-cases.json")
+
+    def assert_concurrent_edit_reported(self, relative):
         self.publish("0.10.0")
         runner = """
 import sys
@@ -563,13 +584,13 @@ sys.path.insert(0, sys.argv[1])
 import update
 exchange = update.exchange_directories
 def exchange_with_edit(old, new):
-    (Path(old) / 'late-change.txt').write_text('keep this change')
+    (Path(old) / sys.argv[2]).write_text('keep this change')
     exchange(old, new)
 update.exchange_directories = exchange_with_edit
 sys.exit(update.main(['now', '--locale', 'en']))
 """
         result = subprocess.run(
-            [sys.executable, "-c", runner, str(self.copy / "scripts")],
+            [sys.executable, "-c", runner, str(self.copy / "scripts"), relative],
             env=self.env,
             capture_output=True,
             text=True,
@@ -578,7 +599,7 @@ sys.exit(update.main(['now', '--locale', 'en']))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("Updated annotation-everything", result.stdout)
         self.assertIn("changed while updating", result.stderr)
-        backup = list(self.skills.glob(".ae-update-*/annotation-everything/late-change.txt"))
+        backup = list(self.skills.glob(f".ae-update-*/annotation-everything/{relative}"))
         self.assertEqual(len(backup), 1, result.stderr)
         self.assertEqual(backup[0].read_text(), "keep this change")
 
@@ -596,10 +617,10 @@ def exchange_then_mark(*args):
     global swapped
     exchange(*args)
     swapped = True
-def read_tree(path):
+def read_tree(path, **kwargs):
     if swapped:
         raise PermissionError('synthetic read failure')
-    return snapshot(path)
+    return snapshot(path, **kwargs)
 update.exchange_directories = exchange_then_mark
 update.content_manifest.snapshot = read_tree
 sys.exit(update.main(['now', '--locale', 'en']))

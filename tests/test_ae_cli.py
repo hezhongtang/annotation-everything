@@ -374,6 +374,7 @@ class AeUpgradeTests(unittest.TestCase):
             "HOME": str(self.home),
             "USERPROFILE": str(self.home),
             "CLAUDE_SKILLS_DIR": str(self.skills),
+            "CODEX_HOME": str(self.home / ".codex"),
             "AE_HOME": str(self.ledger),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -494,6 +495,22 @@ class AeUpgradeTests(unittest.TestCase):
         p = self.run_repo_ae("install")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assert_install_clean()
+
+    def test_reinstall_and_repair_do_not_remove_unverified_evals(self):
+        self.write_legacy_install()
+        self.bump_repo_version("9.9.9")
+        sample = self.copy / "evals" / "discovery-cases.json"
+        original = sample.read_bytes()
+        for path in (sample, sample.parent / "unknown.md"):
+            with self.subTest(entry=path.name):
+                path.write_bytes(b"local edits")
+                for operation in ("install", "repair"):
+                    result = self.run_repo_ae(operation, "--locale", "en")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("evals", result.stderr)
+                    self.assertEqual(path.read_bytes(), b"local edits")
+                    self.assertFalse((self.copy / "upgrade-marker.txt").exists())
+                sample.write_bytes(original)
 
     def test_upgrade_blocks_unexpected_evals_added_to_new_record_copy(self):
         self.assertEqual(self.run_repo_ae("install").returncode, 0)

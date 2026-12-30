@@ -96,37 +96,26 @@ def _excluded_key(rel: str) -> bool:
     return rel.split("/", 1)[0] in TOP_LEVEL_EXCLUDED_DIRS
 
 
-def snapshot(root: Path, include_evals: bool = False) -> dict:
-    """目录内容快照；默认排除顶层 evals/（与正式分发一致），include_evals=True 时保留。
-
-    只跳过传入 root 直属的 evals 条目；若 root 本身就是 evals/ 目录，其内部照常登记。
-    """
-    return _snapshot(root, include_evals)
-
-
-def without_evals(tree: dict) -> dict:
-    """去掉快照或安装记录 tree 里顶层评测目录的条目，统一两侧的分发范围口径。"""
-    return {key: value for key, value in tree.items() if not _excluded_key(key)}
+def has_evals(root: Path) -> bool:
+    """包括断开的链接，避免把未知条目当作不存在。"""
+    return any(os.path.lexists(root / name) for name in TOP_LEVEL_EXCLUDED_DIRS)
 
 
 def matches_installed_tree(root: Path, expected: dict) -> bool:
-    """核对安装副本与安装记录 tree 是否一致，同时保护旧副本里的 evals/ 本地改动。
-
-    非评测部分在两侧同时剔除 evals 条目后精确比对。评测部分：旧记录登记过 evals/ 时，
-    要求磁盘上的 evals/ 与旧记录完全一致（无本地修改、删除或混入未知文件）才允许退出；
-    记录不含 evals/ 时，副本里也不得多出 evals/ 内容。
-    """
-    actual = _snapshot(root, True)
-    if without_evals(actual) != without_evals(expected):
-        return False
-    expected_evals = {key: value for key, value in expected.items() if _excluded_key(key)}
-    actual_evals = {key: value for key, value in actual.items() if _excluded_key(key)}
-    if expected_evals:
-        return actual_evals == expected_evals
-    return not actual_evals
+    """新旧记录均核对完整磁盘内容，避免漏掉未登记的样例或并发改动。"""
+    return snapshot(root, include_evals=True) == expected
 
 
-def _snapshot(root: Path, include_evals: bool) -> dict:
+def matches_installed_evals(root: Path, expected: dict) -> bool:
+    """重装和修复可重建运行文件，只允许移除与旧记录相符的样例。"""
+    actual = snapshot(root, include_evals=True)
+    return {k: v for k, v in actual.items() if _excluded_key(k)} == {
+        k: v for k, v in expected.items() if _excluded_key(k)
+    }
+
+
+def snapshot(root: Path, include_evals: bool = False) -> dict:
+    """默认跳过技能根直属的 evals/。校验旧副本时保留它，直接快照 evals/ 时仍遍历其内容。"""
     result = {".": ["dir", stat.S_IMODE(root.stat().st_mode)]}
 
     def visit(directory: Path) -> None:

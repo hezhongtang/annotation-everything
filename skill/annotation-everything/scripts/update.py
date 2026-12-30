@@ -493,7 +493,7 @@ def install_release(copy: Path, record: dict, release: Path, tag: str, commit: s
         previous = Path(record["repo"]) / "skill" / SKILL
         if not previous.is_dir():
             raise UpdateError("cli.update.modified", latest=tag[1:])
-        expected = content_manifest.snapshot(previous, include_evals=True)
+        expected = content_manifest.snapshot(previous, include_evals=content_manifest.has_evals(copy))
     if not content_manifest.matches_installed_tree(copy, expected):
         raise UpdateError("cli.update.modified", latest=tag[1:])
 
@@ -521,10 +521,10 @@ def install_release(copy: Path, record: dict, release: Path, tag: str, commit: s
         exchange_started = True
         exchange_directories(copy, stage)
         try:
-            old_tree = content_manifest.snapshot(stage)
+            unchanged = content_manifest.matches_installed_tree(stage, expected)
         except OSError:
             raise UpdateError("cli.update.concurrentChanges", path=stage, latest=tag[1:]) from None
-        if old_tree != content_manifest.without_evals(expected):
+        if not unchanged:
             raise UpdateError("cli.update.concurrentChanges", path=stage, latest=tag[1:])
     finally:
         if not exchange_started:

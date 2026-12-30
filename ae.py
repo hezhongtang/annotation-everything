@@ -587,6 +587,12 @@ def copy_skill(src: Path, dst: Path) -> None:
         return [name for name in names if name not in kept]
 
     if dst.exists():
+        manifest = skill_module("content_manifest")
+        if manifest.has_evals(dst):
+            # 重装和 repair 会重建运行文件。对退出分发的样例，先单独核实归属和内容。
+            tree = (read_record(dst) or {}).get("tree")
+            if not isinstance(tree, dict) or not manifest.matches_installed_evals(dst, tree):
+                raise CommandError(T("cli.ae.copy.unverifiedEvals", path=dst / "evals"))
         shutil.rmtree(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dst, ignore=ignore)
@@ -1032,6 +1038,9 @@ def cmd_upgrade(args) -> int:
             missing = manifest_mod.missing_required(stage)
             if missing:
                 return incomplete(missing)
+            if not force and not manifest_mod.matches_installed_tree(dst, expected):
+                print(T("cli.ae.upgrade.modified", path=dst), file=sys.stderr)
+                return 1
             try:
                 os.replace(dst, backup)
                 moved_old = True
@@ -3033,6 +3042,10 @@ def cmd_repair(args) -> int:
     ctx = _fresh_context(getattr(args, "target", None))
     results = run_doctor(ctx)
     plan = plan_from_results(results)
+    # 旧更新器可能已安装同版本运行文件，同时仍分发了样例。这种迁移不算运行文件漂移。
+    if ctx.repo and not any(item.kind == "resync-copy" for item in plan):
+        if skill_module("content_manifest").has_evals(ctx.skill_copy):
+            plan.insert(0, PlanItem("resync-copy", T("cli.ae.plan.retireEvals"), T("cli.ae.plan.resync")))
     print_plan(
         plan,
         forget_stale=args.forget_stale,
