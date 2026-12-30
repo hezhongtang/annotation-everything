@@ -128,6 +128,7 @@ main{flex:1;display:grid;grid-template-columns:var(--ae-rail) var(--ae-sidebar) 
 .pptx-text{padding:var(--ae-space);border:1px solid var(--ae-line);border-radius:var(--ae-radius);margin-bottom:var(--ae-space);color:var(--ae-ink);background:var(--ae-panel);font:var(--ae-body)/1.5 sans-serif;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;cursor:text}
 .pptx-text.on{border-color:var(--ae-accent)}
 .pptx-text h4{color:var(--ae-mut)}
+.pptx-cell-label{margin-top:var(--ae-gap-4);color:var(--ae-mut);font-size:var(--ae-small);user-select:none;-webkit-user-select:none}
 .pptx-text p{margin:0;min-height:1.5em}
 .pptx-text span::selection{background:var(--ae-selected)}
 .docx-banner{display:flex;align-items:flex-start;flex-wrap:wrap;gap:var(--ae-gap-4) var(--ae-gap-14);padding:var(--ae-gap-10) var(--ae-gap-24);background:var(--ae-warm);border-bottom:1px solid var(--ae-warm-line);color:var(--ae-ink);font-size:var(--ae-small);line-height:1.7}
@@ -1167,12 +1168,13 @@ document.addEventListener("fullscreenchange",()=>{
   if(keepFocusOnExit||focusLayerOpen()){keepFocusOnExit=false;if(focusLayerOpen())closeFocusLayer();return}
   applyFocus(false);
 });
-function focusLayerOpen(){return !!document.querySelector(".modal.on,#skillList.on,#selbar.on,#repbox.on,#pinpop.on,#stylemenu.on")||Presenter.isMenuOpen()||markMode||focusComposer}
+function focusLayerOpen(){return (typeof pptxCanvasDrag!=="undefined"&&!!pptxCanvasDrag)||!!document.querySelector(".modal.on,#skillList.on,#selbar.on,#repbox.on,#pinpop.on,#stylemenu.on")||Presenter.isMenuOpen()||markMode||focusComposer}
 function closeFocusLayer(){
+  if(typeof pptxCanvasDrag!=="undefined"&&pptxCanvasDrag){pptxCancelDrag();return}
   if($("skillList").classList.contains("on")){hideSkillList();return}
   const modal=[...document.querySelectorAll(".modal.on")].pop();
   if(modal){modal.classList.remove("on");return}
-  if($("selbar").classList.contains("on")||$("repbox").classList.contains("on")){hideSelbar();sel=null;clearSelection();if(document.activeElement)document.activeElement.blur();return}
+  if($("selbar").classList.contains("on")||$("repbox").classList.contains("on")){if(sel?.canvas)pptxCancelDrag();hideSelbar();sel=null;clearSelection();if(document.activeElement)document.activeElement.blur();return}
   if($("pinpop").classList.contains("on")){closePinPop();return}
   if($("stylemenu").classList.contains("on")){closeStyleMenu();return}
   if(Presenter.isMenuOpen()){Presenter.closeMenu();return}
@@ -1461,6 +1463,11 @@ function pptxHit(slide,fx,fy){let hit=null;
     if(fx>=g.x&&fx<=g.x+g.width&&fy>=g.y&&fy<=g.y+g.height){
       if(!hit||el.z>hit.z||(el.z===hit.z&&g.width*g.height<hit.geo.width*hit.geo.height))hit=el}});
   return hit}
+// 画面、文本区、按文字反查三条入口使用同一份位置，包括表格中的行、列与格内段落。
+function pptxTextRef(p,quote){
+  const text={para:p.n,paraDigest:p.digest,quote:clip(quote,300)};
+  if(p.cell)text.cell=p.cell;
+  return text}
 // 拿不到 Shadow DOM 选区（非 Chromium）时按文本反查：只有唯一元素唯一段落才认；
 // 段内只出现一次才写字符偏移与样式边界，否则只记元素与逻辑段落
 function pptxFromText(text,slideRef){
@@ -1479,18 +1486,20 @@ function pptxFromText(text,slideRef){
       end:Number.isInteger(to)?to+1:null})}));
   if(hits.length!==1)return null;   // 同页多处出现相同文字：只匹配文字会选错目标，不写定位
   const {el,p,once,start,end}=hits[0];
-  const t={para:p.n,paraDigest:p.digest,quote:clip(text,300)};
+  const t=pptxTextRef(p,text);
   if(once){t.start=start;t.end=end;
     t.runs=(p.runs||[]).filter(r=>r.start<end&&r.end>start)}
   return pptxAnchor("text","text",{elements:[pptxTargetOf(el)],text:t})}
 // 卡片与提示用的定位摘要：目标类型 + 引用 / 目标 / 坐标（坐标按画布百分比展示）
+function pptxCellLabel(cell){return tMsg("viewer.pptx.cell",{row:cell.row+1,column:cell.column+1})}
 function pptxLocText(a){let body="";
   const els=a.elements||[];
   if(a.kind==="page")body=tMsg("viewer.pptx.loc.page");
   else if(a.kind==="elements")body=tMsg("viewer.pptx.loc.elements",{count:els.length,names:clip(els.map(e=>e.name||e.key).join("、"),120)});
   else if(a.kind==="text"){const t=a.text||{};
     body=tMsg("viewer.pptx.loc.text",{quote:t.quote||"",name:(els[0]&&els[0].name)||els[0].key||"",para:(t.para||0)+1,
-      start:t.start!=null?t.start:"-",end:t.end!=null?t.end:"-"})}
+      start:t.start!=null?t.start:"-",end:t.end!=null?t.end:"-"});
+    if(t.cell)body+=" · "+pptxCellLabel(t.cell)}
   else if(a.kind==="point"&&a.point)body=tMsg("viewer.pptx.loc.point",{x:Math.round(a.point.x*100),y:Math.round(a.point.y*100)});
   else if(a.kind==="region"&&a.region)body=tMsg("viewer.pptx.loc.region",{x:Math.round(a.region.x*100),y:Math.round(a.region.y*100),
     w:Math.round(a.region.w*100),h:Math.round(a.region.h*100)});
@@ -1551,14 +1560,20 @@ function pptxCanvasTextSelect(slide,x0,y0,x1,y1){
     if(p.boxes[k])rects.push({i:k,box:p.boxes[k]});
     else if(!/\s/.test(cps[k]))return{ok:false,reason:"no-map"}}
   const anchor=pptxAnchor("text","selection",{elements:[pptxTargetOf(el)],
-    text:{para:p.n,paraDigest:p.digest,quote:clip(slice,300),start,end,runs}});
+    text:{...pptxTextRef(p,slice),start,end,runs}});
   anchor.slide=slide.key;
   return{ok:true,key:el.key,para:p.n,start,end,quote:slice,runs,rects,ro:pptxRoList(el),anchor}}
 // ---------- PPT 幻灯片定位结束 ----------
 // 画面选字只按后端字形 boxes 定位，不用浏览器排版猜渲染图字符；缺映射、跨段或相叠难定时回退到元素目标与「元素文本」区。
 let pptxCanvasDrag=null;
 function pptxClearHighlight(){stage.querySelector(".pptx-sel-layer")?.remove()}
-function pptxCancelDrag(){if(PPTX){pptxCanvasDrag=null;pptxClearHighlight()}}
+// 画面拖选在点「批注」或开始填写前只是预览，取消时不能覆盖下次选中的目标。
+function pptxResetQuote(){
+  quote="";quoteFrom="";quotePair=null;quotePptx=null;$("ntarget").value="报告";showQuote()}
+function pptxCancelDrag(){
+  if(!PPTX)return;
+  pptxCanvasDrag=null;pptxClearHighlight();
+  if(sel?.canvas){hideSelbar();sel=null;pptxResetQuote()}}
 function pptxDrawHighlight(rects){
   pptxClearHighlight();
   if(!rects.length)return;
@@ -1580,7 +1595,10 @@ stage.addEventListener("mousedown",e=>{
   e.preventDefault();clearSelection();
   if(e.metaKey||e.ctrlKey||e.detail>1||pptxBlocked())return;
   const slide=pptxSlide(),start=pptxSlidePoint(e),hit=slide&&pptxHit(slide,...start);
-  if(hit?.paragraphs?.some(p=>p.text.trim()))pptxCanvasDrag={slide,hit,start,x:e.clientX,y:e.clientY}
+  // 继承母版位置的占位符可能有原文却没有页面坐标。允许打开列表，不猜元素。
+  const hasText=el=>el.paragraphs?.some(p=>p.text.trim());
+  if(hit?hasText(hit):slide?.elements.some(el=>(!el.geo||!el.cap?.select)&&hasText(el))){
+    pptxCanvasDrag={slide,hit,start,x:e.clientX,y:e.clientY}}
 });
 stage.addEventListener("dragstart",e=>{if(PPTX)e.preventDefault()});
 stage.addEventListener("dblclick",e=>{if(PPTX)e.preventDefault()});
@@ -1591,10 +1609,10 @@ function pptxDragSelection(e){
     if(Math.abs(e.clientX-d.x)+Math.abs(e.clientY-d.y)<=6)return null;
     d.active=true;
     if($("nform").contains(document.activeElement))document.activeElement.blur();
-    hideSelbar();sel=null;quote="";quotePair=null;quotePptx=null;showQuote();
+    hideSelbar();sel=null;pptxResetQuote();
     pptxSel=[];pptxPageOn=false;updatePptxChip();pptxPaintSelection()}
   let r=pptxCanvasTextSelect(d.slide,...d.start,...pptxSlidePoint(e));
-  if(r.ok&&r.key!==d.hit.key)r={ok:false,reason:"ambiguous"};
+  if(r.ok&&r.key!==d.hit?.key)r={ok:false,reason:"ambiguous"};
   const span=r.ok?r.key+":"+r.para+":"+r.start+":"+r.end:"";
   if(d.span!==span){pptxDrawHighlight(r.ok?r.rects:[]);d.span=span}
   return r}
@@ -1602,7 +1620,7 @@ window.addEventListener("mousemove",e=>{
   if(!pptxCanvasDrag)return;
   if(!(e.buttons&1)){pptxCancelDrag();return}
   pptxDragSelection(e)});
-window.addEventListener("blur",()=>{if(PPTX)pptxCancelDrag()});
+window.addEventListener("blur",()=>{if(pptxCanvasDrag)pptxCancelDrag()});
 function pptxEndDrag(e){
   const d=pptxCanvasDrag,r=pptxDragSelection(e);
   pptxCanvasDrag=null;
@@ -1611,7 +1629,8 @@ function pptxEndDrag(e){
   if(r.ok)showTextSelection(e,{text:r.quote,from:"报告",pptx:r.anchor});
   else{
     if(focusMode)toggleFocus(false);
-    pptxSel=[d.hit];pptxTargetChanged();revealPptxText(d.hit);
+    pptxSel=d.hit?[d.hit]:[];pptxTargetChanged();
+    if(d.hit)revealPptxText(d.hit);else showPptxText(true);
     toast(tMsg(pptxFallbackKey(r.reason)),7000)}
   return true}
 function showPptxText(open){
@@ -1642,7 +1661,12 @@ function pptxBuildLayer(){const sec=stage.querySelector("section.page");if(!sec)
     if(el.paragraphs&&el.paragraphs.some(p=>p.text.trim())){   // 可见的源文本；按元素与逻辑段落保留精确偏移
       const t=document.createElement("div");t.className="pptx-text";t.dataset.key=el.key;
       const title=document.createElement("h4");title.textContent=pptxElName(el);t.appendChild(title);
-      el.paragraphs.forEach(p=>{const pp=document.createElement("p");
+      let lastCell=null;
+      el.paragraphs.forEach(p=>{
+        if(p.cell&&(lastCell?.row!==p.cell.row||lastCell?.column!==p.cell.column)){
+          const label=document.createElement("div");label.className="pptx-cell-label";
+          label.textContent=pptxCellLabel(p.cell);t.appendChild(label);lastCell=p.cell}
+        const pp=document.createElement("p");
         pp.dataset.pptxP=p.n;pp.dataset.pptxD=p.digest;
         (p.runs||[]).forEach(r=>{const sp=document.createElement("span");
           sp.dataset.pptxRs=r.start;sp.dataset.pptxRe=r.end;
@@ -1719,15 +1743,15 @@ function pptxQuoteAnchor(text){
     if(para&&para===endPara){
       const host=para.closest(".pptx-text"),slide=pptxSlide();
       const el=slide&&(slide.elements||[]).find(x=>x.key===host.dataset.key);
-      if(el){const start=pptxOffset(para,r.startContainer,r.startOffset),end=pptxOffset(endPara,r.endContainer,r.endOffset);
+      const p=el?.paragraphs?.find(p=>p.n===+para.dataset.pptxP);
+      if(p){const start=pptxOffset(para,r.startContainer,r.startOffset),end=pptxOffset(endPara,r.endContainer,r.endOffset);
         if(end>start){const runs=[];
           para.querySelectorAll("span[data-pptx-rs]").forEach(sp=>{
             const rs=+sp.dataset.pptxRs,re=+sp.dataset.pptxRe;
             if(rs<end&&re>start)runs.push({start:rs,end:re})});
           if(!runs.length||runs.length>64)return null;
           return pptxAnchor("text","selection",{elements:[pptxTargetOf(el)],
-            text:{para:+para.dataset.pptxP,paraDigest:para.dataset.pptxD,start,end,
-                  quote:clip(s.toString(),300),runs}})}}}}
+            text:{...pptxTextRef(p,s.toString()),start,end,runs}})}}}}
   return pptxFromText(text)}
 // 改动已有批注的标注（重新标注、拖动、去掉）：幻灯片定位跟着换；引用文本的定位更精确，不动
 function pptxPatch(id,mk){if(!PPTX)return{};const x=notes.find(n=>n.id===id);
@@ -3322,7 +3346,9 @@ function clearSelection(){try{getSelection().removeAllRanges();if(sr.getSelectio
 document.addEventListener("pointerdown",e=>{
   // 切换元素文本时保留正在改写的文字和定位，仍可在改写框里确认或取消。
   const keepRewrite=PPTX&&$("pptxTextToggle").contains(e.target)&&$("repbox").classList.contains("on");
-  if(!keepRewrite&&!$("selbar").contains(e.target)&&!$("repbox").contains(e.target)){hideSelbar();if(PPTX)pptxCancelDrag()}
+  if(!keepRewrite&&!$("selbar").contains(e.target)&&!$("repbox").contains(e.target)){
+    if(sel?.canvas&&$("selbar").classList.contains("on")&&e.target.closest("#ntext,#nskills,#addBtn,#ntarget"))sel=null;
+    hideSelbar();if(PPTX)pptxCancelDrag()}
   if(!$("pinpop").contains(e.target))closePinPop();
   if(!$("stylemenu").contains(e.target)&&e.target.id!=="styleBtn"&&!e.target.closest("#styleBtn"))closeStyleMenu()});
 let presenterPressOnBar=false;
@@ -3333,7 +3359,7 @@ document.addEventListener("mousedown",e=>{
 document.addEventListener("mouseup",e=>{
   // 按下和松开都在工具栏上，才是点击工具栏。旧选区不能因此把选区条再弹出来，否则 R / B / M 会被接走。
   // 从稿件拖选、只是在工具栏上松开，这一次新选区仍要弹出选区条。
-  if(pptxCanvasDrag&&e.button===0&&pptxEndDrag(e))return;
+  if(PPTX&&e.button===0&&pptxCanvasDrag&&pptxEndDrag(e))return;
   if(presenterPressOnBar&&$("presenterBar").contains(e.target))return;
   if(Presenter.getTool()!=="off"&&$("slide").contains(e.target))return;
   if($("selbar").contains(e.target)||$("repbox").contains(e.target)||markMode)return;
@@ -3345,7 +3371,7 @@ function showTextSelection(e,got){
   setQuote(got.text,got.from);
   sel={text:got.pptx?got.text:got.text.replace(/\s+/g," "),from:got.from,x:e.clientX,y:e.clientY};
   if(got.from==="报告"){sel.docxRo=docxReadonly(got.text);sel.docx=docxQuoteAnchor(got.text);
-    if(PPTX){sel.pptx=got.pptx||pptxQuoteAnchor(got.text);sel.pptxRo=sel.pptx?sel.pptx.elements[0].ro||[]:null;
+    if(PPTX){sel.canvas=!!got.pptx;sel.pptx=got.pptx||pptxQuoteAnchor(got.text);sel.pptxRo=sel.pptx?sel.pptx.elements[0].ro||[]:null;
       if(sel.pptxRo&&sel.pptxRo.indexOf("text")>=0)toast(tMsg("viewer.pptx.readonlySel",{name:sel.pptx.elements[0].name||sel.pptx.elements[0].key}),7000);
       else if(!sel.pptx)toast(tMsg("viewer.pptx.quoteTextFallback"),7000)}}
   quoteDocx=sel.docx?{text:quote,page:P[i].n,a:sel.docx}:null;
@@ -3394,13 +3420,14 @@ function selAction(a){if(!sel)return;
   if(a==="delete")addEdit("delete");
   else if(a==="replace"){const r=$("repbox"),t=$("repText");$("selbar").classList.remove("on");r.classList.add("on");place(r,sel.x,sel.y);
     t.value=sel.text;t.focus();t.select()}
-  else{hideSelbar();clearSelection();openComposer()}}
+  else{hideSelbar();clearSelection();sel=null;openComposer()}}
 $("selbar").addEventListener("click",e=>{const b=e.target.closest("[data-sel]");if(b)selAction(b.dataset.sel)});
 function repOk(){const to=$("repText").value.trim();if(!sel)return hideSelbar();
   if(to===sel.text.trim()){toast(tMsg("viewer.unchanged"));return}addEdit("replace",to)}
-$("repOk").onclick=repOk;$("repCancel").onclick=()=>{hideSelbar();sel=null;if(PPTX)pptxCancelDrag()};
+function cancelSelection(){if(sel?.canvas)pptxCancelDrag();hideSelbar();sel=null}
+$("repOk").onclick=repOk;$("repCancel").onclick=cancelSelection;
 $("repText").addEventListener("keydown",e=>{e.stopPropagation();if(e.isComposing||e.keyCode===229)return;
-  if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();repOk()}else if(e.key==="Escape"){hideSelbar();sel=null;if(PPTX)pptxCancelDrag()}});
+  if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();repOk()}else if(e.key==="Escape")cancelSelection()});
 stage.addEventListener("click",e=>{
   if(swallowClick){swallowClick=false;e.preventDefault();return}   // 刚放完标注：这次点击不再当成点链接
   const a=e.target.closest("a");if(a&&!markMode){e.preventDefault();const h=(a.getAttribute("href")||"").replace(/^#/,""),ref=(a.getAttribute("data-page-ref")||"").trim();let k=SECT_KEYS.indexOf(h);if(k<0&&ref)k=P.findIndex(p=>p.key===ref);if(k>=0)go(k);return}
@@ -4888,7 +4915,7 @@ function render(){
   LS.set(K.page,i+1);updateNavBack();Presenter.syncPage()}
 const navHistory=[];let skipNavHistory=false;
 function updateNavBack(){const b=$("prevBack");if(b)b.disabled=!navHistory.length}
-function go(k){k=Math.max(0,Math.min(N-1,k));if(k===i)return;if(!skipNavHistory&&P[i]){if(navHistory[navHistory.length-1]!==i)navHistory.push(i);if(navHistory.length>40)navHistory.shift()}if(focusMode)closeComposer();else saveDraft();i=k;render()}
+function go(k){k=Math.max(0,Math.min(N-1,k));if(k===i)return;if(PPTX)pptxCancelDrag();if(!skipNavHistory&&P[i]){if(navHistory[navHistory.length-1]!==i)navHistory.push(i);if(navHistory.length>40)navHistory.shift()}if(focusMode)closeComposer();else saveDraft();i=k;render()}
 function goBackVisited(){if(!navHistory.length)return;skipNavHistory=true;try{go(navHistory.pop())}finally{skipNavHistory=false}}
 $("prevBack").onclick=goBackVisited;$("prev").onclick=()=>go(i-1);$("next").onclick=()=>go(i+1);addEventListener("resize",()=>{fit();if(VIDEO)videoLayout()});
 if(DOCX){renderDocx();if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fit)}   // 字体就绪后页高可能变，重量一次
@@ -4919,7 +4946,8 @@ document.addEventListener("keydown",e=>{
     if(k==="r"||k==="c"){e.preventDefault();selAction(k==="r"?"replace":"comment");return}
     if(delArmed&&k.length===1){armDelete(false)}   // 按了别的字母：取消待确认
     if(k==="b"&&sel&&sel.pair){e.preventDefault();$("pairOn").checked=!$("pairOn").checked;syncPair();return}
-    if(e.key==="Escape"){hideSelbar();sel=null;if(PPTX)clearSelection();return}}
+    if(e.key==="Escape"){if(sel?.canvas)pptxCancelDrag();hideSelbar();sel=null;
+      if(typeof PPTX!=="undefined"&&PPTX)clearSelection();return}}
   if(document.querySelector(".modal.on")&&e.key!=="Escape")return;
   if(typeof Presenter!=="undefined"&&Presenter.keydown(e,k))return;
   if(k==="["||k==="]"||k==="\\"){e.preventDefault();const name=k==="["?"side":k==="]"?"script":"panel";setDrawer(name,!drawerOpen(name));return}
@@ -6506,7 +6534,6 @@ const Presenter=(()=>{
     if(id!=="off"&&markMode)setMarkMode(false);
     const from=tool;
     if(from!==id)cancel("tool-change");
-    if(from!==id&&PPTX)pptxCancelDrag();
     tool=id;
     layer.style.setProperty("pointer-events",id==="off"?"none":"auto","important");
     layer.style.setProperty("cursor",tools.get(id)?.cursor||"auto","important");
@@ -6543,6 +6570,7 @@ const Presenter=(()=>{
     setTool,toggleTool,getTool:()=>tool,getPageKey:()=>pageKey,getCanvas:name=>canvases.get(name),on,clientToNorm,normToCanvas};
 })();
 // ---------- Presenter core end ----------
+if(PPTX)Presenter.on("tool-change",pptxCancelDrag);
 // ---------- Presenter pointer trail (#247) ----------
 // 指针拖线：按下即从箭尖起笔并随拖动延伸；松手后停留 600 ms，再用 900 ms 淡出并移除。
 // 每笔各按自己的松手时刻计算，互不打断。只画在 trail 画布，只存页面内存。

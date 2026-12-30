@@ -406,6 +406,7 @@ var __out = {
   absent: pptxFromText('本页没有的文字 zqxj'),
   secondParaOnly: (i = 0, pptxFromText('相同')),
   hitTable: (i = 1, pptxHit(pptxSlide(), 0.04, 0.07)),
+  tableText: pptxFromText('第二列'),
   hitMedia: pptxHit(pptxSlide(), 0.45, 0.07),
   hitGroupOverPicture: pptxHit(pptxSlide(), 0.15, 0.12),
   targetShape: (i = 0, pptxTargetOf(pptxSlide().elements[0])),
@@ -468,6 +469,11 @@ var __out = {
         )
         self.assertEqual(p["fp"], model["fp"])
 
+    def test_table_text_lookup_preserves_cell_and_flattened_paragraph(self):
+        loc = self.out["tableText"]
+        self.assertEqual((loc["slide"], loc["elements"][0]["key"], loc["text"]["para"]), ("s257", "e10", 1))
+        self.assertEqual(loc["text"]["cell"], {"row": 0, "column": 1, "paragraph": 0})
+
     def test_location_summaries_name_target_type_and_quote(self):
         self.assertIn("viewer.pptx.loc.text", self.out["locText"])
         self.assertIn("相同😀", self.out["locText"])
@@ -524,7 +530,14 @@ var __out = {
             "key": "s260",
             "elements": [
                 element(2, [para(0, text, boxes, runs)]),
-                element(18, [para(2, "相同字", cell_a), para(7, "相同字", cell_b)], table=True),
+                element(
+                    18,
+                    [
+                        {**para(2, "相同字", cell_a), "cell": {"row": 0, "column": 0, "paragraph": 2}},
+                        {**para(7, "相同字", cell_b), "cell": {"row": 0, "column": 1, "paragraph": 0}},
+                    ],
+                    table=True,
+                ),
                 element(30, [para(0, "甲乙", [[0.8, 0.1, 0.84, 0.16], [0.81, 0.13, 0.85, 0.17]])]),
                 element(31, [para(0, "甲乙", [[0.8, 0.8, 0.84, 0.86], [0.82, 0.8, 0.86, 0.86]])]),
                 element(40, [para(0, "甲\n乙", row_boxes("甲\n乙", 0.1, 0.7, nulls={1}))]),
@@ -620,6 +633,7 @@ var __out = {
         cell_sel = out["inCellB"]
         self.assertTrue(cell_sel["ok"])
         self.assertEqual(cell_sel["para"], 7, "表格段落用同元素下唯一编号区分不同单元格")
+        self.assertEqual(cell_sel["anchor"]["text"]["cell"], {"row": 0, "column": 1, "paragraph": 0})
         self.assertEqual((cell_sel["start"], cell_sel["end"], cell_sel["quote"]), (1, 3, "同字"))
         self.assertIn("text", cell_sel["anchor"]["elements"][0]["ro"], "只读单元格目标带 text 只读限制")
         self.assertEqual(out["textOnlyAmbiguous"], None, "两个单元格同文时纯文本反查不可靠")

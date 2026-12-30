@@ -2,7 +2,7 @@
 
 fixture 由 fixtures/pptx/make_pptx.py 现场合成；渲染与字体工具输出全部受控注入
 （伪造图像字节 / 假工具脚本），不依赖本机 LibreOffice、Poppler 或 fontconfig。
-仅逐字矩形用例在有 Poppler GLib 时额外覆盖其原生接口。真实渲染工具链留待 PR review 与 #153。
+仅逐字矩形用例在有 Poppler GLib 和 pdfinfo 时额外覆盖其原生接口。真实渲染工具链留待 PR review 与 #153。
 只用标准库：python3 -m unittest tests.test_pptx_report
 """
 
@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -220,6 +221,30 @@ class PartsTests(ControlledRenderMixin, unittest.TestCase):
                     self.assertNotIn("boxes", build_viewer.pptx_view(meta)["slides"][0]["elements"][0]["paragraphs"][0])
         self.assertEqual(worker.call_count, 3)
 
+    def test_layout_limits_source_text_including_whitespace_independently_of_pdf(self):
+        parts = mp.sample_parts()
+        parts["ppt/slides/slide10.xml"] = mp.slide_xml("A")
+        model = pr.read(mp.write_package(self.root / "deck.pptx", parts))
+        pages = [{"width": 960, "height": 540, "chars": [{"ch": "A", "rect": [80, 80, 90, 100]}]}, None]
+        self.assertTrue(pp.pptx_text.model_boxes(model, pages))
+        model["slides"][0]["elements"][0]["paragraphs"][0]["text"] += " " * pp.pptx_text.MAX_LAYOUT_PER_PAGE
+        self.assertEqual(pp.pptx_text.model_boxes(model, pages), {})
+
+    def test_layout_requires_matching_page_frames_and_explicit_zero_rotation(self):
+        def pdfinfo(cmd, *, stdout, **kwargs):
+            self.assertEqual(cmd[:6], ["pdfinfo", "-box", "-f", "1", "-l", "5"])
+            for n in range(1, 6):
+                stdout.write(f"Page   {n} MediaBox: 0 0 960 540\n".encode())
+                size = "480 270" if n == 2 else "960 540"
+                stdout.write(f"Page   {n} CropBox:  0 0 {size}\n".encode())
+                if n != 4:
+                    stdout.write(f"Page   {n} rot: {180 if n == 3 else 0}\n".encode())
+            stdout.write(b"Page   5 rot: 0\n")
+            return pp.pptx_text.subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(pp.pptx_text.subprocess, "run", side_effect=pdfinfo):
+            self.assertEqual(pp.pptx_text._aligned_pages(self.root / "demo.pdf", 5), {0})
+
     def test_optional_extractor_failures_keep_element_text(self):
         import subprocess
 
@@ -333,10 +358,19 @@ class BuildIntegrationTests(ControlledRenderMixin, unittest.TestCase):
                 self.skipTest("未安装 Poppler GLib")
         elif not sys.platform.startswith("linux") or not ctypes.util.find_library("poppler-glib"):
             self.skipTest("本机无受支持的 Poppler GLib")
+        pdfinfo = shutil.which("pdfinfo")
+        if not pdfinfo:
+            self.skipTest("本机无 pdfinfo")
         parts = mp.sample_parts()
         parts["ppt/slides/slide10.xml"] = mp.slide_xml("ABCD")
         report = mp.write_package(self.root / "deck.pptx", parts)
         pdf = self.external_pdf()
+        (self.bin / "pdfinfo").symlink_to(Path(pdfinfo).resolve())
+        model = pr.read(report)
+        for case in ({"cropped": True}, {"rotated": True}):
+            with self.subTest(case=case):
+                pdf.write_bytes(text_pdf(**case))
+                self.assertEqual(pp.pptx_text.slide_boxes(pdf, model, workdir=self.root, env=None), {})
         pdf.write_bytes(text_pdf())
         out = self.root / "rv"
 

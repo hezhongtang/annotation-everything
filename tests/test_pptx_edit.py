@@ -104,6 +104,8 @@ class PptxEditTests(unittest.TestCase):
             target["ro"] = ro
         p = el["paragraphs"][para]
         text = {"para": para, "paraDigest": p["digest"], "quote": p["text"] if quote is None else quote}
+        if "cell" in p:
+            text["cell"] = p["cell"]
         if start is not None:
             text["start"], text["end"] = start, end
             text["runs"] = [

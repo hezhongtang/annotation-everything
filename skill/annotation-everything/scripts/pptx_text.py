@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -162,6 +163,9 @@ def model_boxes(model: dict, pages: list) -> dict:
             continue
         # 限制极端页面的区域扫描量。一个矩形同时归属于多个对象时，不能按层级猜测原文。
         elements = [e for e in slide["elements"] if e.get("paragraphs")]
+        # PDF 可能缺字，不能用它的字数约束原文匹配和空白占位的内存。
+        if sum(len(p["text"]) for e in elements for p in e["paragraphs"]) > MAX_LAYOUT_PER_PAGE:
+            continue
         if len(chars) * sum(len(e.get("cells") or [None]) for e in elements) > 5_000_000:
             continue
         by_element = {}
@@ -216,6 +220,41 @@ def slide_boxes(pdf: Path | None, model: dict, *, workdir: Path, env: dict | Non
 
 # 以下只在独立子进程加载 GLib。PopplerRectangle 是四个 gdouble，文字另取并单独释放。
 _Rectangle = ctypes.c_double * 4
+
+
+def _aligned_pages(pdf: Path, page_count: int) -> set[int]:
+    """pdftoppm 默认按 MediaBox 出图，GLib 按 CropBox 定位。只接受两框相同、未旋转的页。"""
+    with tempfile.TemporaryFile(dir=pdf.parent) as output:
+        proc = subprocess.run(
+            ["pdfinfo", "-box", "-f", "1", "-l", str(page_count), str(pdf)],
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=5,
+        )
+        if proc.returncode or output.seek(0, 2) > MAX_OUTPUT_BYTES:
+            return set()
+        output.seek(0)
+        frames = {}
+        for line in output:
+            if len(line) > 256:
+                continue
+            fields = line.split(maxsplit=3)
+            if len(fields) != 4 or fields[0] != b"Page" or not fields[1].isdigit():
+                continue
+            index, key = int(fields[1]) - 1, fields[2]
+            if 0 <= index < page_count and key in (b"rot:", b"MediaBox:", b"CropBox:"):
+                frame = frames.setdefault(index, {})
+                # 重复字段也视为证据不足（文档元数据可能含换行）。
+                frame[key] = fields[3].split() if key not in frame else []
+    return {
+        i
+        for i, frame in frames.items()
+        if frame.get(b"rot:") == [b"0"]
+        and len(frame.get(b"MediaBox:", ())) == 4
+        and frame[b"MediaBox:"] == frame.get(b"CropBox:")
+    }
 
 
 def _poppler_apis():
@@ -278,6 +317,9 @@ def _worker_main(pdf: Path, page_count: int) -> int:
     limit = resource.getrlimit(resource.RLIMIT_FSIZE)[0]
     if limit == resource.RLIM_INFINITY or limit > MAX_OUTPUT_BYTES:
         resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES))
+    aligned = _aligned_pages(pdf, page_count)
+    if not aligned:
+        return 1
     lib = _poppler_apis()
     doc = lib.poppler_document_new_from_file(pdf.as_uri().encode(), None, None)
     if not doc:
@@ -287,7 +329,7 @@ def _worker_main(pdf: Path, page_count: int) -> int:
             return 1
         sys.stdout.write("[")
         for index in range(page_count):
-            page = lib.poppler_document_get_page(doc, index)
+            page = lib.poppler_document_get_page(doc, index) if index in aligned else None
             try:
                 entry = _extract_page(lib, page) if page else None
             finally:

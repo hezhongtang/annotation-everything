@@ -3026,6 +3026,7 @@
     "viewer.pptx.kind.unknown": "unknown structure",
     "viewer.pptx.elTitle": "{name} ({kind}): click to target this element",
     "viewer.pptx.elTitleRo": "{name} ({kind}): read-only element; click to target it",
+    "viewer.pptx.cell": "Row {row}, column {column}",
     "viewer.pptx.elTitleText": "{name} ({kind}) · Drag to select text or click to select the element",
     "viewer.pptx.elTitleTextRo": "{name} ({kind}) · Drag to quote read-only text. Apply changes manually.",
     "viewer.pptx.inputPlaceholder": "Write a comment, or drag over slide text to quote, delete or replace it.",

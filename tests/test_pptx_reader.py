@@ -123,6 +123,28 @@ class PptxReaderTests(unittest.TestCase):
         self.assertEqual(result["fingerprint"], hashlib.sha256(portrait.read_bytes()).hexdigest())
         self.assertFalse((self.root / "ppt").exists())
 
+    def test_table_grid_geometry_requires_reliable_column_positions(self):
+        parts = mp.sample_parts()
+        xml = mp.table_slide_xml()
+        for case, variant in (
+            ("regular", xml),
+            ("rtl", xml.replace("<a:tblPr/>", '<a:tblPr rtl="1"/>')),
+            ("narrow", xml.replace('w="3657600"', 'w="3000000"')),
+            ("short", xml.replace('h="600000"', 'h="500000"')),
+            ("merged", xml.replace("<a:tc>", '<a:tc gridSpan="2">', 1)),
+        ):
+            with self.subTest(case=case):
+                parts["ppt/slides/slide2.xml"] = variant
+                table = pr.read(mp.write_package(self.root / "table.pptx", parts))["slides"][1]["elements"][0]
+                self.assertEqual(
+                    [p["cell"] for p in table["paragraphs"]],
+                    [
+                        {"row": r, "column": c, "paragraph": p}
+                        for r, c, p in [(0, 0, 0), (0, 0, 1), (0, 1, 0), (1, 0, 0), (1, 1, 0)]
+                    ],
+                )
+                self.assertEqual(["geometry" in c for c in table["cells"]], [case == "regular"] * 4)
+
     def test_complex_elements_expose_geometry_text_relationships_and_read_only_capabilities(self):
         result = pr.read(mp.build_sample(self.root / "sample.pptx"))
         elements = result["slides"][1]["elements"]

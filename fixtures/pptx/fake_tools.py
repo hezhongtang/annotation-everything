@@ -18,15 +18,19 @@ def blank_pdf(sizes=((960, 540), (960, 540))) -> bytes:
     return _pdf(objects)
 
 
-def text_pdf() -> bytes:
+def text_pdf(*, cropped: bool = False, rotated: bool = False) -> bytes:
     """两页合成 PDF。首个文本框内两行，框外有一段仅在 PDF 中出现的文字。"""
     content = "BT /F1 16 Tf 80 450 Td (AB) Tj 0 -24 Td (CD) Tj 500 -200 Td (PDF-ONLY) Tj ET\n"
+    frame = "/MediaBox [0 0 1920 1080] /CropBox [0 0 960 540]" if cropped else "/MediaBox [0 0 960 540]"
+    if rotated:
+        # 反转内容，抵消页面旋转，让字框位置仍和原文匹配。
+        frame += " /Rotate 180"
+        content = f"q -1 0 0 -1 960 540 cm {content}Q\n"
     return _pdf(
         [
             "<< /Type /Catalog /Pages 2 0 R >>",
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 960 540] "
-            "/Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>",
+            f"<< /Type /Page /Parent 2 0 R {frame} /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 960 540] /Resources <<>> >>",
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
             f"<< /Length {len(content)} >>\nstream\n{content}endstream",

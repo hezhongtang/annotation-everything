@@ -2788,6 +2788,7 @@
     "viewer.pptx.kind.unknown": "未知结构",
     "viewer.pptx.elTitle": "{name}（{kind}）：点击作为批注目标",
     "viewer.pptx.elTitleRo": "{name}（{kind}）：只读元素，点击作为批注目标",
+    "viewer.pptx.cell": "第 {row} 行，第 {column} 列",
     "viewer.pptx.elTitleText": "{name}（{kind}） · 拖选文字，单击选中元素",
     "viewer.pptx.elTitleTextRo": "{name}（{kind}） · 拖选文字可引用，修改需手动处理",
     "viewer.pptx.inputPlaceholder": "写批注，或在幻灯片上拖选文字后引用、删除或改写。",

@@ -1418,6 +1418,7 @@ def _pptx_view_element(e: dict, boxes: dict | None = None) -> dict:
             "text": p["text"],
             "digest": p["digest"],
             "runs": [{"start": r["start"], "end": r["end"]} for r in p["runs"]],
+            **({"cell": p["cell"]} if "cell" in p else {}),
             **({"boxes": boxes[p["index"]]} if boxes and p["index"] in boxes else {}),
         }
         for p in e.get("paragraphs") or []
@@ -2198,6 +2199,12 @@ def _build(
         if pptx_meta is None
         else {
             "slides": pptx_meta["slides"],
+            "previousTables": {
+                (s["key"], e["key"]): e
+                for s in (preview.get("pptx") or {}).get("slides") or []
+                for e in s.get("elements") or []
+                if e.get("kind") == "table"
+            },
             "fingerprint": pptx_meta["fingerprint"],
             "keys": {pg["n"]: pg["key"] for pg in pages if pg["key"] not in dup},
         }
